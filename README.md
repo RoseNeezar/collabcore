@@ -13,7 +13,20 @@ status, pull requests and the agent's latest line. Teammates see the cards updat
 - Drag cards around; everyone sees the move. The board still works when T3 Code isn't connected. You just can't
   launch or attach until it is.
 
-## Run it
+## Install
+
+The desktop app is native (Rust and GPUI) and runs on Apple silicon Macs.
+
+```sh
+brew install --cask roseneezar/collabcore/collabcore
+```
+
+Then open CollabCore from Applications. To update, run `brew upgrade --cask collabcore`.
+
+The app connects to a board room at `http://127.0.0.1:8787` unless `COLLABCORE_ROOM_URL` says otherwise.
+Until a hosted room exists, start one locally with `npm run service:dev` (see below).
+
+## Run the web client from source
 
 Needs Node 22 and, for launching and status, T3 Code running on this machine.
 
