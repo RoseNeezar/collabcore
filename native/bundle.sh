@@ -3,7 +3,8 @@
 set -eu
 HERE="$(dirname "$0")"
 APP="$HERE/dist/CollabCore.app"
-cargo +1.100.1 build --release --manifest-path "$HERE/Cargo.toml"
+# Keeps this machine's home path out of the shipped binary.
+RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo +1.100.1 build --release --manifest-path "$HERE/Cargo.toml"
 /bin/rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$HERE/target/release/collabcore" "$APP/Contents/MacOS/CollabCore"
