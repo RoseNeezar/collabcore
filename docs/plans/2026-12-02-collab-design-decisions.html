@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Graph T3 design decisions</title>
+<style>
+:root{--bg:#f4f3ee;--panel:#fff;--ink:#1b1c20;--mute:#5d6069;--line:#dcdad2;--pick:#1e7a3c;--pickbg:#e9f6ec;--you:#d6336c;--mate:#1864ab;--cloud:#4338ca;--t3:#22232a;--src:#8a8a82;--warn:#8a5a00;--warnbg:#fff4d6;--bad:#b3261e;--code:#eef0ff}
+@media (prefers-color-scheme:dark){:root{--bg:#101114;--panel:#191a1f;--ink:#ececf0;--mute:#a2a5b0;--line:#30323a;--pick:#5fd183;--pickbg:#15281b;--you:#f783ac;--mate:#74c0fc;--cloud:#a5b4fc;--t3:#c9c9d1;--src:#9a9a92;--warn:#f0c060;--warnbg:#2b2410;--bad:#ff8a80;--code:#1f2133}}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif}
+button,textarea{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--cloud);outline-offset:2px}
+.wrap{display:grid;grid-template-columns:230px minmax(0,1fr);max-width:1500px;margin:0 auto}
+nav{position:sticky;top:0;align-self:start;height:100vh;overflow:auto;padding:22px 14px;border-right:1px solid var(--line)}
+nav b{display:block;font-size:16px;margin-bottom:10px}
+nav a{display:flex;gap:8px;padding:5px 8px;border-radius:7px;color:var(--ink);text-decoration:none;font-size:13.5px}
+nav a:hover{background:var(--panel)}
+nav a span{color:var(--mute);width:22px;flex:none}
+nav .sep{height:1px;background:var(--line);margin:10px 0}
+main{padding:26px 30px 120px;min-width:0}
+h1{font-size:28px;margin:0 0 4px;letter-spacing:-.01em}
+h2{font-size:21px;margin:46px 0 4px;letter-spacing:-.01em;scroll-margin-top:16px}
+h2 small{font-size:13px;color:var(--mute);font-weight:500;margin-left:8px}
+h3{font-size:14px;margin:18px 0 6px;color:var(--mute);font-weight:650}
+p{margin:6px 0;max-width:76ch}
+.lead{color:var(--mute)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.grid{display:grid;gap:12px}
+.g3{grid-template-columns:repeat(3,minmax(0,1fr))}.g4{grid-template-columns:repeat(4,minmax(0,1fr))}.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.opt{position:relative;cursor:pointer;display:flex;flex-direction:column;gap:6px}
+.opt.rec{border-color:var(--pick)}
+.opt.sel{box-shadow:0 0 0 2px var(--cloud)}
+.opt h4{margin:0;font-size:15.5px;display:flex;gap:8px;align-items:center}
+.letter{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:6px;background:var(--ink);color:var(--bg);font-size:12px;font-weight:700;flex:none}
+.badge{font-size:11.5px;font-weight:700;border-radius:6px;padding:1px 7px;background:var(--pickbg);color:var(--pick);white-space:nowrap}
+.opt ul{margin:0;padding:0;list-style:none;font-size:13.5px}
+.opt li{padding-left:18px;position:relative;margin:2px 0}
+.opt li::before{position:absolute;left:0;font-weight:700}
+.opt li.p::before{content:"+";color:var(--pick)}
+.opt li.c::before{content:"−";color:var(--bad)}
+.opt .pickme{margin-top:auto;font-size:12.5px;color:var(--mute)}
+.opt.sel .pickme{color:var(--cloud);font-weight:650}
+svg.dia{width:100%;height:auto;display:block;background:var(--bg);border-radius:8px}
+.why{background:var(--pickbg);border:1px solid var(--pick);border-radius:10px;padding:10px 14px;margin-top:12px}
+.why b{color:var(--pick)}
+.facts{margin:10px 0 12px;font-size:13.5px}
+.facts div{display:flex;gap:8px;padding:3px 0;align-items:baseline}
+.ev{font-size:10.5px;font-weight:700;border-radius:5px;padding:0 6px;flex:none;border:1px solid var(--line);color:var(--mute);min-width:44px;text-align:center}
+.ev.code{background:var(--code);color:var(--cloud);border-color:transparent}
+.ev.docs{background:var(--pickbg);color:var(--pick);border-color:transparent}
+.ev.open{background:var(--warnbg);color:var(--warn);border-color:transparent}
+.facts small{color:var(--mute)}
+textarea{width:100%;min-height:54px;margin-top:10px;border:1px solid var(--line);border-radius:8px;padding:7px 10px;background:var(--panel);resize:vertical}
+table{border-collapse:collapse;width:100%;font-size:13.5px}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;color:var(--mute);font-weight:650}
+code{font:12.5px ui-monospace,Menlo,monospace;background:var(--code);padding:1px 5px;border-radius:4px}
+.pill{display:inline-block;border-radius:999px;padding:1px 9px;font-size:12px;font-weight:650;border:1px solid var(--line)}
+.bar{position:fixed;left:0;right:0;bottom:0;background:var(--panel);border-top:1px solid var(--line);padding:9px 20px;display:flex;gap:10px;align-items:center;z-index:9}
+.bar span{color:var(--mute);font-size:13.5px}
+.btn{border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:6px 13px;font-weight:650;cursor:pointer}
+.btn.p{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.sp{flex:1}
+.wrong{border-left:4px solid var(--warn);background:var(--warnbg);border-radius:8px;padding:10px 14px}
+.phase{display:grid;grid-template-columns:54px 1fr 1fr;gap:12px;align-items:start;padding:10px 0;border-bottom:1px solid var(--line)}
+.phase .n{font-weight:700;font-size:22px;color:var(--cloud)}
+.phase small{color:var(--mute);display:block}
+@media (max-width:1000px){.wrap{grid-template-columns:1fr}nav{display:none}.g3,.g4,.g2{grid-template-columns:1fr}.phase{grid-template-columns:40px 1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav id="nav"></nav>
+<main>
+<h1>Graph T3: eight decisions before we rebuild</h1>
+<p class="lead">Every claim below is tagged with where it came from. Click an option to choose it, add a note, then press Copy my decisions.</p>
+<div class="facts" style="margin-top:8px"><div><span class="ev code">code</span><span>read in the T3 Code source on this machine (commit 05bd8e5, 30 Nov). Read, not run.</span></div><div><span class="ev docs">docs</span><span>read on the vendor's official documentation.</span></div><div><span class="ev">3rd</span><span>third-party source or search summary.</span></div><div><span class="ev open">open</span><span>not confirmed. Needs a spike before we rely on it.</span></div></div>
+
+<h2 id="summary">The recommendation in one picture</h2>
+<div class="card" id="arch"></div>
+<div class="card" style="margin-top:12px"><table id="picks"></table></div>
+
+<h2 id="wrong">What I got wrong last time</h2>
+<div class="wrong">
+<div><b>"Sessions" do not exist in T3 Code.</b> I invented them. A T3 Code thread already holds a list of PRs. The design below drops sessions.</div>
+<div><b>"Goal" already exists in T3 Code.</b> You type <code>/goal</code> in a thread. It has a status. Your goal idea maps onto a real feature.</div>
+<div><b>Opening a local thread is already possible.</b> <code>t3code://threads/&lt;machine&gt;/&lt;thread&gt;</code> opens it in the desktop app.</div>
+<div><b>Slack is not "just Slack MCP".</b> The official server needs workspace admin approval and a published or internal app.</div>
+</div>
+
+<div id="decisions"></div>
+
+<h2 id="flow">How one thread lives, start to finish</h2>
+<div class="card" id="flowdia"></div>
+
+<h2 id="status">Status words, mapped to real T3 Code fields</h2>
+<div class="card"><table>
+<tr><th>Card shows</th><th>Comes from</th><th>Who sets it</th><th>Evidence</th></tr>
+<tr><td><span class="pill">Working</span></td><td>run status <code>preparing | queued | starting | running</code></td><td>automatic</td><td><span class="ev code">code</span></td></tr>
+<tr><td><span class="pill">Needs someone</span></td><td>run <code>waiting</code> with a pending request, goal <code>blocked</code>, or the agent calls <code>board.raise_hand</code></td><td>automatic, or owner</td><td><span class="ev code">code</span></td></tr>
+<tr><td><span class="pill">In review</span></td><td>a linked PR is open. Shows <code>review-required | changes-requested | approved</code> and checks</td><td>automatic</td><td><span class="ev code">code</span></td></tr>
+<tr><td><span class="pill">Ready to finish</span></td><td>every linked PR has <code>mergedAt</code>, or goal is <code>complete</code></td><td>automatic suggestion</td><td><span class="ev code">code</span></td></tr>
+<tr><td><span class="pill">Done</span></td><td>owner confirms the goal is met</td><td>owner</td><td>board</td></tr>
+<tr><td><span class="pill">Idle</span></td><td>status <code>idle</code> and no open PR</td><td>automatic</td><td><span class="ev code">code</span></td></tr>
+<tr><td><span class="pill">Out of quota</span></td><td>goal <code>usage_limited</code> or <code>usageLimitResetAt</code> set</td><td>automatic</td><td><span class="ev code">code</span></td></tr>
+<tr><td><span class="pill">Dropped</span></td><td>owner drops it with a reason</td><td>owner</td><td>board</td></tr>
+</table></div>
+
+<h2 id="sources">Context sources, one by one</h2>
+<div class="card"><table>
+<tr><th>Source</th><th>How it gets onto the board</th><th>What was verified</th><th>The catch</th></tr>
+<tr><td><b>Notion</b></td><td>Paste a link. Your agent fetches it once and stores a Markdown snapshot.</td><td><span class="ev docs">docs</span> <code>notion-fetch</code> by URL returns Markdown. Each user signs in as themselves. <code>notion-get-comments</code> reads comments.</td><td>Sub-pages are not included. The card lists them and you tick which to add. <span class="ev open">open</span></td></tr>
+<tr><td><b>Figma</b></td><td>Paste a frame or file link.</td><td><span class="ev docs">docs</span> Remote server, sign-in only. <code>get_design_context</code> takes a link. <code>get_comments</code> reads comment threads.</td><td>Seat needed for the remote server is not stated. <span class="ev open">open</span></td></tr>
+<tr><td><b>GitHub</b></td><td>Paste an issue or PR link.</td><td><span class="ev docs">docs</span> <code>issue_read</code> gives comments and sub-issues. <code>pull_request_read</code> gives reviews and checks.</td><td>None found.</td></tr>
+<tr><td><b>Linear</b></td><td>Paste an issue link.</td><td><span class="ev docs">docs</span> Official server at <code>mcp.linear.app</code>. <span class="ev code">code</span> T3 Code also links issues itself (title, description, comments).</td><td>T3 Code's own link does not fetch sub-issues.</td></tr>
+<tr><td><b>Slack</b></td><td>Paste the text.</td><td><span class="ev docs">docs</span> Official server exists but needs admin approval and a published or internal app. Unlisted apps read 1 request per minute.</td><td>A connector is a later, per-customer setup.</td></tr>
+<tr><td><b>Email</b></td><td>Paste the text.</td><td><span class="ev docs">docs</span> A Gmail server exists and reads the signed-in person's own mailbox.</td><td>You ruled it out. I agree.</td></tr>
+<tr><td><b>Files</b></td><td>Drop on the canvas.</td><td><span class="ev docs">docs</span> Stored in the board's file storage.</td><td>This is the one thing that must live on a server.</td></tr>
+</table></div>
+
+<h2 id="prior">Who else does this</h2>
+<div class="card"><table>
+<tr><th>Product</th><th>What a teammate sees</th><th>Agent runs</th><th>Lesson</th></tr>
+<tr><td>Amp</td><td>Full thread, shared with the workspace by default</td><td>local</td><td>Removed public threads in June 2026 as "just too risky". <span class="ev">3rd</span></td></tr>
+<tr><td>Cursor</td><td>Read-only transcript by share link</td><td>local or cloud</td><td>Users report they cannot continue a shared cloud agent. <span class="ev">3rd</span></td></tr>
+<tr><td>GitHub Agent HQ</td><td>Dashboard of every agent session</td><td>vendor cloud</td><td>A list, not a map. No context wiring. <span class="ev">3rd</span></td></tr>
+<tr><td>Linear</td><td>Agent progress on the issue</td><td>vendor cloud</td><td>Puts agent state where the team already looks. <span class="ev docs">docs</span></td></tr>
+<tr><td>Conductor, Superset, Emdash</td><td>Nothing shared, or Slack messages</td><td>local, own plan</td><td>Same "own plan" model as ours, with no team layer. <span class="ev">3rd</span></td></tr>
+<tr><td>Vibe Kanban</td><td>Kanban of agent tasks</td><td>local</td><td>The company shut down in April 2026 citing free users. Charge from the start. <span class="ev">3rd</span></td></tr>
+</table>
+<p style="margin-top:10px"><b>The gap.</b> I found no product with a shared canvas of threads and context wired into them. The search was 15 lookups, so treat this as "not found", not "does not exist".</p></div>
+
+<h2 id="build">Build order</h2>
+<div class="card" id="phases"></div>
+
+<h2 id="unknowns">What a two-day spike must prove first</h2>
+<div class="card"><table>
+<tr><th>#</th><th>Unknown</th><th>If it fails</th></tr>
+<tr><td>1</td><td>An outside app can open T3 Code's live stream (<code>subscribeShell</code>) and read goal and status. <span class="ev open">open</span></td><td>Poll <code>t3_thread_read</code> every few seconds, which graph-t3 already does. The board then owns the goal text.</td></tr>
+<tr><td>2</td><td>The thread link opens the right thread on a real install. <span class="ev open">open</span> Read in code, never run.</td><td>Fall back to showing the thread title to search for.</td></tr>
+<tr><td>3</td><td>An agent in T3 Code reliably calls <code>board.report_progress</code> at the end of a turn.</td><td>Use the last visible message as the progress line.</td></tr>
+<tr><td>4</td><td>Notion fetch on a page with sub-pages returns their links.</td><td>Sub-pages are added one link at a time.</td></tr>
+</table></div>
+</main>
+</div>
+<div class="bar"><span id="count"></span><span class="sp"></span><button class="btn" id="reset">Reset to recommendations</button><button class="btn p" id="copy">Copy my decisions</button></div>
+<script>
+"use strict";
+var TONE={you:"var(--you)",mate:"var(--mate)",cloud:"var(--cloud)",t3:"var(--t3)",src:"var(--src)",ghost:"none"};
+function clip(b,tx,ty){var cx=b[0]+b[2]/2,cy=b[1]+b[3]/2,dx=tx-cx,dy=ty-cy;if(!dx&&!dy)return[cx,cy];var s=Math.min(dx?(b[2]/2)/Math.abs(dx):1e9,dy?(b[3]/2)/Math.abs(dy):1e9);return[cx+dx*s,cy+dy*s];}
+function dia(d){var h='<svg class="dia" viewBox="0 0 '+d.w+' '+d.h+'" role="img" aria-label="'+(d.alt||"diagram")+'"><defs><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="context-stroke"/></marker></defs>';
+(d.g||[]).forEach(function(g){h+='<rect x="'+g[0]+'" y="'+g[1]+'" width="'+g[2]+'" height="'+g[3]+'" rx="12" fill="none" stroke="var(--line)" stroke-dasharray="5 5" stroke-width="1.5"/><text x="'+(g[0]+10)+'" y="'+(g[1]+16)+'" font-size="11" fill="var(--mute)" font-weight="600">'+g[4]+'</text>';});
+var lab="";(d.a||[]).forEach(function(a){var A=d.b[a[0]],B=d.b[a[1]],ac=[A[0]+A[2]/2,A[1]+A[3]/2],bc=[B[0]+B[2]/2,B[1]+B[3]/2],p=clip(A,bc[0],bc[1]),q=clip(B,ac[0],ac[1]),o=a[3]||{};
+h+='<line x1="'+p[0]+'" y1="'+p[1]+'" x2="'+q[0]+'" y2="'+q[1]+'" stroke="var(--mute)" stroke-width="1.6"'+(o.dash?' stroke-dasharray="4 4"':'')+' marker-end="url(#m)"'+(o.both?' marker-start="url(#m)"':'')+'/>';
+if(a[2])lab+='<text x="'+((p[0]+q[0])/2+(o.dx||0))+'" y="'+((p[1]+q[1])/2-4+(o.dy||0))+'" font-size="10.5" text-anchor="middle" fill="var(--ink)" stroke="var(--bg)" stroke-width="4" paint-order="stroke" font-weight="600">'+a[2]+'</text>';});
+d.b.forEach(function(b){var t=TONE[b[5]||"t3"],gh=b[5]==="ghost";h+='<rect x="'+b[0]+'" y="'+b[1]+'" width="'+b[2]+'" height="'+b[3]+'" rx="8" fill="var(--panel)" stroke="'+(gh?"var(--line)":t)+'" stroke-width="2"'+(gh?' stroke-dasharray="4 4"':'')+'/>';
+var cy=b[1]+b[3]/2+(b[6]?-3:4);h+='<text x="'+(b[0]+b[2]/2)+'" y="'+cy+'" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ink)">'+b[4]+'</text>';if(b[6])h+='<text x="'+(b[0]+b[2]/2)+'" y="'+(cy+14)+'" text-anchor="middle" font-size="10.5" fill="var(--mute)">'+b[6]+'</text>';});
+return h+lab+'</svg>';}
+
+document.getElementById("arch").innerHTML=dia({w:1100,h:370,alt:"Recommended architecture",
+g:[[10,10,330,350,"Your Mac"],[760,10,330,350,"Sam's Mac"],[385,10,330,350,"Board service (the only server)"]],
+b:[[30,40,290,52,"T3 Code, unchanged","t3","your threads, your AI plan"],[30,292,290,52,"Board app","you","the shared canvas + a small bridge"],[30,160,124,58,"Your sign-ins","src","Notion, Figma, GitHub"],
+[405,170,290,58,"One room per board","cloud","cards, wires, positions, notes"],[405,46,135,58,"Board tools","cloud","context in, progress out"],[560,46,135,58,"Files","cloud","PDFs, images"],[405,292,290,52,"Accounts, teams, share links","cloud"],
+[780,40,290,52,"T3 Code, unchanged","t3","Sam's threads, Sam's AI plan"],[780,292,290,52,"Board app","mate","the shared canvas + a small bridge"],[946,160,124,58,"Sam's sign-ins","src","his own access"]],
+a:[[1,0,"reads status, opens threads",{both:1,dx:84}],[2,0,"agent fetches pages",{dash:1,dx:-44,dy:4}],[1,3,"live card updates",{both:1,dx:-16,dy:26}],[0,4,"agent reports",{dash:1,dy:-2}],
+[8,7,"",{both:1}],[9,7,"",{dash:1}],[8,3,"live card updates",{both:1,dx:16,dy:26}]]});
+
+var D=[
+{id:"where",n:1,q:"Where does the collaboration layer live?",from:"your comments 8, 22",
+facts:[["code","T3 Code is MIT. You may fork and sell it. You may not use the name \"T3 Code\"."],["code","Outside feature PRs are closed. \"Extensions, plugins, new connection methods\" are auto-closed. So it cannot be contributed upstream."],["3rd","Upstream published five nightly builds in two days. A fork must keep merging them."],["code","graph-t3 already signs in to T3 Code from outside and launches, reads and messages threads."],["code","A thread can be launched from outside with its first message already filled in."]],
+opts:[
+{name:"Companion app beside T3 Code",d:{w:300,h:150,b:[[10,16,96,46,"T3 Code","t3","unchanged"],[180,16,110,46,"Board app","you","graph-t3, rebuilt"],[180,92,110,42,"Board service","cloud"]],a:[[1,0,"tools + link",{both:1}],[1,2,"",{both:1}]]},
+pros:["No fork to maintain","graph-t3 already connects this way","Opens your local T3 Code by link"],cons:["Two windows","No button inside T3 Code itself","Reading the goal needs the live stream (spike 1)"]},
+{name:"Fork T3 Code, board inside it",d:{w:300,h:150,g:[[10,8,180,132,"Your fork"]],b:[[24,34,152,40,"Chat screens","t3"],[24,86,152,40,"Board screen","you"],[206,86,84,40,"Service","cloud"],[206,22,84,40,"Upstream","ghost","merge forever"]],a:[[1,2,"",{both:1}],[3,0,"",{dash:1}]]},
+pros:["One window, the feel you described","Every field available directly"],cons:["You merge upstream changes indefinitely","Teammates must switch to your build","Needs its own name, icon and relay"]},
+{name:"Web board plus a tiny helper",d:{w:300,h:150,b:[[14,16,120,46,"T3 Code","t3","unchanged"],[14,92,120,42,"Helper","you","runs quietly"],[166,16,120,46,"Browser tab","you","the board"],[166,92,120,42,"Board service","cloud"]],a:[[1,0,"",{both:1}],[1,3,"",{both:1}],[2,3,"",{both:1}]]},
+pros:["A share link opens in any browser","Almost nothing to install"],cons:["Still two surfaces","Helper must run in the background"]}],
+pick:0,because:"Build A, with the canvas written as a web page inside a thin shell so C comes almost free. Everything version one needs is reachable without forking. You said you want collaboration inside T3 Code, which is B. I would earn that later, once paying users ask for one window, because B's cost never ends."},
+
+{id:"see",n:2,q:"What does a teammate see when they open your thread?",from:"your comments 11, 12",
+facts:[["3rd","Amp shares the full thread with the workspace by default. It removed public sharing in June 2026 over sensitive file content."],["code","T3 Code already has guest links: the full live transcript of one thread, for 24 hours, through its relay."],["code","T3 Code has no users, teams or presence. That part is ours to build."]],
+opts:[
+{name:"A summary card only",d:{w:300,h:150,b:[[10,20,96,110,"Your thread","t3","full chat"],[180,20,110,110,"Card","mate","goal, progress"]],a:[[0,1,"summary only"]]},
+pros:["Matches what you asked for","Nothing private leaves your machine"],cons:["No way to dig deeper when needed"]},
+{name:"The full conversation, live",d:{w:300,h:150,b:[[10,20,96,110,"Your thread","t3","full chat"],[180,20,110,110,"Same chat","mate","read-only"]],a:[[0,1,"everything"]]},
+pros:["Total transparency"],cons:["Noise. You said you do not want this","Secrets and file contents leak","Much more data to sync"]},
+{name:"Summary, plus a deep-dive link on request",d:{w:300,h:150,b:[[10,20,96,110,"Your thread","t3","full chat"],[176,20,110,48,"Card","mate","always"],[176,82,110,48,"Guest link","ghost","when you choose"]],a:[[0,1,"summary"],[0,2,"24 h",{dash:1}]]},
+pros:["Summary by default","Deep dive uses a feature T3 Code already has","Owner decides each time"],cons:["Guest links need T3 Connect switched on"]}],
+pick:2,because:"The card is the product. The deep-dive link costs us nothing to add because it already exists, and it covers the rare \"show me exactly what happened\" case without making transcripts a default."},
+
+{id:"progress",n:3,q:"Who writes the progress line on the card?",from:"your comment 12",
+facts:[["code","The live stream carries a \"latest visible message\" per thread."],["docs","T3 Code lets you add your own tool servers per project in settings. This is a supported extension point."],["docs","Tool servers are not supported for two of T3 Code's providers (Muse Code and Pi)."]],
+opts:[
+{name:"Use the agent's last message as is",d:{w:300,h:150,b:[[14,50,110,50,"Last message","t3"],[176,50,110,50,"Card","mate"]],a:[[0,1,"copied"]]},
+pros:["Free. No setup"],cons:["Often says \"Done, tests pass\", not progress toward the goal"]},
+{name:"The agent reports through a board tool",d:{w:300,h:150,b:[[14,20,110,46,"Your agent","t3","your AI plan"],[176,20,110,46,"Board tools","cloud"],[176,90,110,44,"Card","mate","progress vs goal"]],a:[[0,1,"reports",{}],[1,2,""]]},
+pros:["Runs on each developer's own plan","Structured: progress, decisions, blockers","Same tools also hand context to the agent"],cons:["One setup step per project","Agent may forget (fall back to A)"]},
+{name:"Our server summarises with its own AI",d:{w:300,h:150,b:[[14,50,110,50,"Transcript","t3"],[176,20,110,46,"Our AI","cloud","we pay"],[176,90,110,44,"Card","mate"]],a:[[0,1,"uploaded"],[1,2,""]]},
+pros:["Works with any provider"],cons:["We pay for every update","The transcript leaves the machine"]}],
+pick:1,because:"B, with A as the automatic fallback. The board tools are the piece that makes the rest work: the agent asks the board for its context and tells the board its progress, on the developer's own plan."},
+
+{id:"context",n:4,q:"How does context on the board reach a thread's agent?",from:"your comments 2 to 7, 10, 13",
+facts:[["docs","Notion, Figma, GitHub and Linear each have an official server where every person signs in as themselves."],["docs","Notion returns a page as Markdown. Sub-page content needs separate fetches."],["docs","Figma's remote server can read comment threads from a link."]],
+opts:[
+{name:"Link only. Each agent fetches it",d:{w:300,h:150,b:[[14,20,110,44,"Card","cloud","just a link"],[176,20,110,44,"Sam's agent","mate"],[176,92,110,44,"Notion","src","Sam's sign-in"]],a:[[0,1,"link"],[1,2,"fetch",{both:1}]]},
+pros:["Always current","Board stores nothing sensitive"],cons:["A teammate without access gets nothing","Every thread refetches"]},
+{name:"We connect to each service centrally",d:{w:300,h:150,b:[[14,54,110,44,"Notion","src","team sign-in"],[176,20,110,44,"Our server","cloud","stores copies"],[176,92,110,44,"Any agent","mate"]],a:[[0,1,"sync"],[1,2,""]]},
+pros:["Everyone gets the same content","Can detect changes"],cons:["Whose account connects? Your own objection","We hold customer documents and tokens","Slowest to build"]},
+{name:"Link plus a snapshot taken by whoever adds it",d:{w:300,h:150,b:[[8,20,98,44,"Your agent","you","fetches once"],[8,92,98,44,"Notion","src","your sign-in"],[186,20,106,44,"Card","cloud","link + snapshot"],[186,92,106,44,"Sam's agent","mate"]],a:[[1,0,"",{both:1}],[0,2,"Markdown"],[2,3,"reads snapshot"]]},
+pros:["Everyone works from the same text","No central connector or tokens","Refresh button re-fetches; card shows its age"],cons:["Can go stale between refreshes","We store document text"]}],
+pick:2,because:"C. It gives \"the context remains the same\" for everyone, uses the sign-ins people already have, and avoids holding anyone's tokens. Slack and email come in as pasted text. Wiring a card to a thread adds it to the list the agent receives from the board tools."},
+
+{id:"unit",n:5,q:"What is one card, and when is it done?",from:"your comments 14, 19, 20",
+facts:[["code","A T3 Code thread holds a list of PRs, each with review state, checks and merged time."],["code","A T3 Code goal has a status: active, paused, blocked, out of quota, complete."],["docs","Linear can close a parent automatically when all sub-issues are done. It is a per-team setting."]],
+opts:[
+{name:"Card = ticket. Sub-tickets are child cards",d:{w:300,h:150,b:[[100,10,100,36,"Ticket","you","the goal"],[10,84,84,52,"Child","mate","PR #1"],[108,84,84,52,"Child","mate","PR #2, #3"],[206,84,84,52,"Child","mate","no PR yet"]],a:[[0,1,""],[0,2,""],[0,3,""]]},
+pros:["Matches your Linear example","A card may have several PRs","Owner confirms Done; app suggests it"],cons:["One manual click to finish"]},
+{name:"Card = exactly one PR",d:{w:300,h:150,b:[[30,50,100,50,"Card","you"],[170,50,100,50,"PR","t3","merged = done"]],a:[[0,1,"1 to 1"]]},
+pros:["Done is fully automatic"],cons:["Breaks for discussion or context-only threads","Breaks when a ticket needs two PRs"]},
+{name:"Done when the agent says the goal is met",d:{w:300,h:150,b:[[30,50,100,50,"Goal","you"],[170,50,100,50,"Agent","t3","\"complete\""]],a:[[1,0,"judges"]]},
+pros:["No human step"],cons:["Agents call things complete too early","\"Correctly\" is yours to define, as you said"]}],
+pick:0,because:"A. The app suggests Done when every PR is merged or the goal reads complete, and the owner confirms. Each card is one T3 Code thread. Sessions are gone."},
+
+{id:"tree",n:6,q:"Who owns the tree of threads?",from:"your comment 9",
+facts:[["code","T3 Code records a parent only for forks and sub-agents. You cannot set an arbitrary parent."],["code","Threads have tags (64 characters), but no outside tool can set them."],["code","Nesting has no depth cap that I could find."]],
+opts:[
+{name:"The board owns it",d:{w:300,h:150,b:[[14,16,120,46,"Board","cloud","parent links"],[14,92,120,42,"Card","you"],[176,92,110,42,"T3 thread","t3","machine + id"]],a:[[0,1,""],[1,2,"linked",{both:1}]]},
+pros:["Any thread under any parent, any depth","Works across people and machines","Attach an existing thread from a list"],cons:["The tree is not visible inside T3 Code"]},
+{name:"Use T3 Code's own parent field",d:{w:300,h:150,b:[[30,16,100,44,"Parent","t3"],[30,92,100,44,"Fork","t3"],[176,54,110,44,"Board","cloud","mirrors"]],a:[[0,1,"fork only"],[1,2,""]]},
+pros:["Visible in T3 Code"],cons:["Only forks and sub-agents","Cannot span two people's machines"]},
+{name:"Mark threads with a tag",d:{w:300,h:150,b:[[30,54,100,44,"T3 thread","t3","board:42"],[176,54,110,44,"Board","cloud","reads tags"]],a:[[0,1,""]]},
+pros:["Survives if the board is lost"],cons:["No outside tool can write tags today","Still cannot express a parent"]}],
+pick:0,because:"A is the only one that can put Sam's thread under yours. A thread joins the board in two ways: created from the board, or picked from the list of your existing threads."},
+
+{id:"git",n:7,q:"Does the board impose a branching rule?",from:"your comment 21",
+facts:[["code","T3 Code tracks each PR's stack, review decision, checks and merge time."],["code","A thread has one branch or worktree, or shares the main checkout."]],
+opts:[
+{name:"Yes: no parent PR, everything to main",d:{w:300,h:150,b:[[100,12,100,36,"main","t3"],[10,92,84,42,"PR","mate"],[108,92,84,42,"PR","mate"],[206,92,84,42,"PR","mate"]],a:[[1,0,""],[2,0,""],[3,0,""]]},
+pros:["Simple"],cons:["Forces flags on every team","We become a git workflow tool"]},
+{name:"Yes: one integration branch per parent",d:{w:300,h:150,b:[[100,8,100,32,"main","t3"],[100,58,100,32,"parent branch","you"],[30,108,84,34,"PR","mate"],[186,108,84,34,"PR","mate"]],a:[[1,0,""],[2,1,""],[3,1,""]]},
+pros:["Safer for big features"],cons:["Second merge step","Again prescribes how teams work"]},
+{name:"No. The board mirrors whatever PRs exist",d:{w:300,h:150,b:[[14,54,110,44,"Any PRs","t3","any workflow"],[176,54,110,44,"Card","mate","shows them"]],a:[[0,1,"read"]]},
+pros:["Works with every team's habits","Nothing to build beyond reading","A parent can be context-only with no PR"],cons:["No protection against two PRs colliding"]}],
+pick:2,because:"C. Threads run in any order and none waits for another. A parent with no PR is a normal card that the owner closes when the work under it is done. Closing a parent never touches its children."},
+
+{id:"sync",n:8,q:"What runs the shared board?",from:"\"just share a link\"",
+facts:[["docs","tldraw's multiplayer runs one Cloudflare room object per document, with file storage beside it."],["docs","Supabase Pro is $25 a month flat and includes sign-in, database, file storage and live channels."],["docs","Liveblocks Pro allows 10 connections per room. Too tight for 20 developers."],["3rd","Syncing through the git repo is free but not live."]],
+opts:[
+{name:"Cloudflare rooms + file storage",d:{w:220,h:120,b:[[60,10,100,40,"One room","cloud","per board"],[60,70,100,40,"Files","cloud"]],a:[]},
+pros:["Pennies at this size","A share link maps to a room","Proven by tldraw"],cons:["We write sync and sign-in ourselves"]},
+{name:"Supabase",d:{w:220,h:120,b:[[20,10,80,40,"Sign-in","cloud"],[120,10,80,40,"Database","cloud"],[20,70,80,40,"Files","cloud"],[120,70,80,40,"Live","cloud"]],a:[]},
+pros:["Accounts, teams and files ready-made","Least code to a paid product"],cons:["Cursor movement eats the message quota","No offline queue"]},
+{name:"Liveblocks",d:{w:220,h:120,b:[[60,40,100,40,"Hosted rooms","cloud"]],a:[]},
+pros:["Presence and storage done for us"],cons:["10 per room on Pro","Per-room pricing grows with boards"]},
+{name:"The team's git repo",d:{w:220,h:120,b:[[60,40,100,40,"JSON in git","t3"]],a:[]},
+pros:["No server at all","Full history"],cons:["Not live","Merge conflicts on the board file"]}],
+pick:0,because:"A is my lean, not a strong pick. You already have Cloudflare tooling on this machine and the room model fits a share link exactly. Choose B if you would rather buy sign-in and a database than write them. Both work; D does not."}
+];
+
+var KEY="gt3-decisions-v1",ST={};
+try{ST=JSON.parse(localStorage.getItem(KEY)||"{}");}catch(e){}
+function st(d){return ST[d.id]||(ST[d.id]={sel:d.pick,note:""});}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(ST));}catch(e){}}
+function esc(s){return String(s).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c];});}
+var L="ABCD";
+function render(){var h="";D.forEach(function(d){var s=st(d);
+h+='<h2 id="'+d.id+'">'+d.n+'. '+esc(d.q)+'<small>'+esc(d.from)+'</small></h2><div class="facts">'+d.facts.map(function(f){return '<div><span class="ev '+(f[0]==="3rd"?"":f[0])+'">'+f[0]+'</span><span>'+esc(f[1])+'</span></div>';}).join("")+'</div><div class="grid g'+d.opts.length+'">'+
+d.opts.map(function(o,i){return '<div class="card opt'+(i===d.pick?' rec':'')+(i===s.sel?' sel':'')+'" data-d="'+d.id+'" data-i="'+i+'" tabindex="0" role="radio" aria-checked="'+(i===s.sel)+'"><h4><span class="letter">'+L[i]+'</span>'+esc(o.name)+(i===d.pick?'<span class="badge">my pick</span>':'')+'</h4>'+dia(o.d)+'<ul>'+o.pros.map(function(p){return '<li class="p">'+esc(p)+'</li>';}).join("")+o.cons.map(function(p){return '<li class="c">'+esc(p)+'</li>';}).join("")+'</ul><div class="pickme">'+(i===s.sel?'✓ Your choice':'Click to choose')+'</div></div>';}).join("")+
+'</div><div class="why"><b>Why '+L[d.pick]+'.</b> '+esc(d.because)+'</div><textarea data-note="'+d.id+'" placeholder="Your note on decision '+d.n+' (optional)" aria-label="Note on decision '+d.n+'">'+esc(s.note)+'</textarea>';});
+document.getElementById("decisions").innerHTML=h;
+document.getElementById("picks").innerHTML='<tr><th>#</th><th>Decision</th><th>My pick</th><th>Your choice</th></tr>'+D.map(function(d){var s=st(d);return '<tr><td>'+d.n+'</td><td><a href="#'+d.id+'" style="color:inherit">'+esc(d.q)+'</a></td><td>'+L[d.pick]+'. '+esc(d.opts[d.pick].name)+'</td><td>'+(s.sel===d.pick?'<span style="color:var(--pick)">same</span>':'<b>'+L[s.sel]+'. '+esc(d.opts[s.sel].name)+'</b>')+'</td></tr>';}).join("");
+var diff=D.filter(function(d){return st(d).sel!==d.pick;}).length,notes=D.filter(function(d){return st(d).note.trim();}).length;
+document.getElementById("count").textContent=diff+" changed from my picks, "+notes+" notes";}
+document.getElementById("nav").innerHTML='<b>Graph T3</b><a href="#summary"><span>→</span>Recommendation</a><a href="#wrong"><span>!</span>What I got wrong</a><div class="sep"></div>'+D.map(function(d){return '<a href="#'+d.id+'"><span>'+d.n+'</span>'+esc(d.q)+'</a>';}).join("")+'<div class="sep"></div><a href="#flow"><span>→</span>One thread\'s life</a><a href="#status"><span>→</span>Status words</a><a href="#sources"><span>→</span>Context sources</a><a href="#prior"><span>→</span>Who else does this</a><a href="#build"><span>→</span>Build order</a><a href="#unknowns"><span>?</span>Spike first</a>';
+
+document.getElementById("flowdia").innerHTML=dia({w:1100,h:250,alt:"Life of one thread",
+b:[[10,20,160,70,"1. New thread","you","on the board: parent, goal"],[196,20,160,70,"2. Wire context","you","drag cards to it"],[382,20,160,70,"3. Open","t3","launches in your T3 Code"],[568,20,160,70,"4. Agent works","t3","asks board for context"],[754,20,160,70,"5. Agent reports","cloud","progress vs goal"],[940,20,150,70,"6. Card updates","mate","for everyone"],
+[382,160,160,60,"First message","ghost","goal + context list"],[568,160,160,60,"Your own sign-ins","src","fetch only if stale"],[754,160,160,60,"PRs, status","t3","read by the bridge"],[940,160,150,60,"Owner confirms Done","you"]],
+a:[[0,1,""],[1,2,""],[2,3,""],[3,4,""],[4,5,""],[6,2,"",{dash:1}],[7,3,"",{dash:1}],[8,5,"",{dash:1}],[5,9,""]]});
+
+var PH=[["0","Spike","Prove the four unknowns on two real machines.","A script on machine B prints machine A's thread status within 5 seconds."],
+["1","Two people see each other's threads","Bridge (reusing graph-t3's T3 client), one room, canvas of thread cards.","End-to-end: start a thread on machine A; its card appears on machine B."],
+["2","Goal, status, tree","Goal and progress on the card, statuses from the table, parent links, New thread, open by link, attach existing.","End-to-end: create a child from the board; it opens in T3 Code with the goal as its first message."],
+["3","Context","Paste, file and link cards; snapshots; wiring; board tools for the agent.","End-to-end: wire a Notion link; the agent quotes a sentence from that page."],
+["4","Sharing","Accounts, teams, share link, notes, raise hand, deep-dive link.","End-to-end: a new person opens the link, signs in, and sees the board."],
+["5","Paid product","Billing, limits, onboarding.","A card payment unlocks a second board."]];
+document.getElementById("phases").innerHTML=PH.map(function(p){return '<div class="phase"><div class="n">'+p[0]+'</div><div><b>'+p[1]+'</b><small>'+p[2]+'</small></div><div><small>Check</small>'+p[3]+'</div></div>';}).join("")+'<p style="margin-top:10px"><b>What survives from graph-t3.</b> The T3 Code client and sign-in, the thread card, the transcript panel, the "add an existing thread" picker. <b>What goes.</b> The branch and roll-up model, the build queue, the local JSON store, and the every-2-seconds polling of each thread.</p>';
+
+function md(){var o="# My decisions on the Graph T3 design\n\n";D.forEach(function(d){var s=st(d);o+=d.n+". **"+d.q+"** "+L[s.sel]+". "+d.opts[s.sel].name+(s.sel===d.pick?" (agree with your pick)":" (your pick was "+L[d.pick]+")")+(s.note.trim()?"\n   Note: "+s.note.trim():"")+"\n";});return o;}
+function choose(e){var c=e.target.closest(".opt");if(!c)return;ST[c.getAttribute("data-d")].sel=+c.getAttribute("data-i");save();var y=scrollY;render();scrollTo(0,y);}
+document.addEventListener("click",choose);
+document.addEventListener("keydown",function(e){if((e.key==="Enter"||e.key===" ")&&e.target.classList&&e.target.classList.contains("opt")){e.preventDefault();choose(e);}});
+document.addEventListener("input",function(e){var id=e.target.getAttribute&&e.target.getAttribute("data-note");if(id){ST[id].note=e.target.value;save();var n=D.filter(function(d){return st(d).note.trim();}).length,df=D.filter(function(d){return st(d).sel!==d.pick;}).length;document.getElementById("count").textContent=df+" changed from my picks, "+n+" notes";}});
+document.getElementById("copy").addEventListener("click",function(){var t=md(),b=this;function ok(){b.textContent="Copied. Paste it back to Claude";setTimeout(function(){b.textContent="Copy my decisions";},2200);}
+if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(t).then(ok,function(){prompt("Copy this:",t);});else prompt("Copy this:",t);});
+document.getElementById("reset").addEventListener("click",function(){ST={};save();render();});
+render();
+</script>
+</body>
+</html>

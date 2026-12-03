@@ -1,0 +1,378 @@
+<title>Graph T3 Design Review</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+/* Layout: a drafting table. One column of white drawing sheets on a toned desk, a sticky frame index on top. */
+:root {
+  --desk: #eceae6; --panel: #f7f6f3; --ink: #1d1c1a; --soft: #625e57; --line: #d3cfc7;
+  --mark: #d6336c; --mark-soft: #fbe3ec; --sheet: #ffffff; --focus: #1971c2;
+  --display: "Space Grotesk", "Avenir Next", "Segoe UI", sans-serif;
+  --body: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --desk: #191817; --panel: #232220; --ink: #f0eee9; --soft: #a9a49b; --line: #3a3835;
+  --mark: #f783ac; --mark-soft: #3d2530; --sheet: #ffffff; --focus: #74c0fc; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --desk: #191817; --panel: #232220; --ink: #f0eee9; --soft: #a9a49b; --line: #3a3835;
+  --mark: #f783ac; --mark-soft: #3d2530; --sheet: #ffffff; --focus: #74c0fc; color-scheme: dark }
+
+body { background: var(--desk); color: var(--ink); font-family: var(--body); font-size: 15px; line-height: 1.55; }
+.wrap { max-width: 1240px; margin: 0 auto; padding-block: 28px 80px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); display: flex; flex-direction: column; gap: 36px; }
+h1, h2, h3 { font-family: var(--display); text-wrap: balance; margin: 0; }
+h1 { font-size: 30px; font-weight: 600; letter-spacing: -0.01em; }
+h2 { font-size: 24px; font-weight: 600; }
+h3 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--soft); }
+p { margin: 0; }
+.eyebrow { font-size: 12px; text-transform: uppercase; letter-spacing: 0.09em; color: var(--soft); font-variant-numeric: tabular-nums; }
+.lead { color: var(--soft); max-width: 65ch; }
+
+.intro { display: flex; flex-direction: column; gap: 14px; }
+.how { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; counter-reset: step; }
+.how li { counter-increment: step; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; min-width: 0; }
+.how li::before { content: counter(step); display: inline-grid; place-items: center; width: 22px; height: 22px; margin-right: 8px; border-radius: 50%; background: var(--mark); color: var(--sheet); font: 600 12px var(--display); }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.status { color: var(--soft); font-size: 13px; }
+
+.btn { font: 500 14px var(--body); color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+.btn:hover { border-color: var(--mark); }
+.btn.primary { background: var(--mark); border-color: var(--mark); color: var(--sheet); }
+.btn:focus-visible, .index a:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+.index { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5; display: flex; gap: 6px; overflow-x: auto; padding: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+.index a { flex: none; color: var(--ink); text-decoration: none; font-size: 13px; padding: 6px 10px; border-radius: 7px; white-space: nowrap; }
+.index a b { font-family: var(--display); color: var(--mark); margin-right: 4px; }
+.index a:hover, .index a.on { background: var(--mark-soft); }
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--desk); }
+
+.frame { display: flex; flex-direction: column; gap: 14px; scroll-margin-top: 70px; }
+.frame-head { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; align-items: end; }
+.frame-head > * { grid-column: 1; min-width: 0; }
+.frame-head .comment-btn { grid-column: 2; grid-row: 1 / span 3; }
+@media (max-width: 620px) { .frame-head { grid-template-columns: 1fr; } .frame-head .comment-btn { grid-column: 1; grid-row: auto; justify-self: start; margin-top: 6px; } }
+.scroller { overflow-x: auto; border-radius: 12px; border: 1px solid var(--line); background: var(--sheet); }
+.sheet { position: relative; margin: 0; min-width: 820px; max-width: 100%; }
+@media (min-width: 900px) { .sheet { min-width: 0; } }
+.sheet img { display: block; width: 100%; height: auto; }
+.spot { position: absolute; border-radius: 8px; }
+.spot:hover { outline: 2px solid var(--mark); outline-offset: 2px; background: color-mix(in srgb, var(--mark) 8%, transparent); }
+.asks { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px; display: flex; flex-direction: column; gap: 8px; }
+.asks ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; max-width: 75ch; }
+</style>
+
+<div class="wrap">
+  <header class="intro">
+    <p class="eyebrow">Graph T3 · design review · drawn in Excalidraw</p>
+    <h1>Graph T3 Design Review</h1>
+    <p class="lead">Frames 1 to 6 cover the app. Frames 7 to 9 show a team building a YouTube clone. Frames 10 to 14 replay two finished projects, Omoide and Sojutsu Spirits, as five-person builds with their full history. Comment on any part of any drawing, the way you would in Figma. Everyone with this link sees the same comments.</p>
+    <ol class="how">
+      <li>Turn on comment mode in the bar above this page.</li>
+      <li>Click any box, arrow or question and write what you think.</li>
+      <li>Reply to each other in the thread. Claude reads every comment from here.</li>
+    </ol>
+    <div class="actions">
+      <button class="btn" id="get-file" type="button" hidden>Download the Excalidraw file</button>
+      <span class="status" id="status" role="status"></span>
+    </div>
+  </header>
+
+  <nav class="index" aria-label="Frames"><a href="#frame-1"><b>1</b> The whole app</a><a href="#frame-2"><b>2</b> A thread card</a><a href="#frame-3"><b>3</b> The board around a thread</a><a href="#frame-4"><b>4</b> Many threads</a><a href="#frame-5"><b>5</b> Collaboration</a><a href="#frame-6"><b>6</b> Files and storage</a><a href="#frame-7"><b>7</b> Example: building a YouTube clone</a><a href="#frame-8"><b>8</b> Context: files and links stay with their thread</a><a href="#frame-9"><b>9</b> Who joins, and what they do</a><a href="#frame-10"><b>10</b> Omoide, finished: every thread and who owned it</a><a href="#frame-11"><b>11</b> Omoide: the history, phase by phase</a><a href="#frame-12"><b>12</b> Sojutsu Spirits, finished: every thread and who owned it</a><a href="#frame-13"><b>13</b> Sojutsu Spirits: the history, phase by phase</a><a href="#frame-14"><b>14</b> Going back to a finished project</a></nav>
+
+<section class="frame" id="frame-1">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 1 of 14</p>
+    <h2>The whole app</h2>
+    <p class="lead">The whole screen: top bar, left rail, canvas, thread panel, tools.</p>
+    <button class="btn comment-btn" type="button" data-frame="1" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-1" style="aspect-ratio:1560/1038">
+      <img src="frames/1.svg" alt="Excalidraw drawing: The whole app" width="1560" height="1038">
+      <div class="spot" id="f1-synced" title="● Synced" style="left:23.077%;top:10.983%;width:5.769%;height:2.890%"></div><div class="spot" id="f1-3-open-marks" title="3 open marks" style="left:29.487%;top:10.983%;width:9.615%;height:2.890%"></div><div class="spot" id="f1-plan-agents-agree-3-of-4" title="Plan: agents agree 3 of 4" style="left:39.744%;top:10.983%;width:16.026%;height:2.890%"></div><div class="spot" id="f1-y" title="Y" style="left:84.615%;top:10.597%;width:2.436%;height:4.046%"></div><div class="spot" id="f1-s" title="S" style="left:87.500%;top:10.597%;width:2.436%;height:4.046%"></div><div class="spot" id="f1-invite" title="Invite" style="left:91.026%;top:10.983%;width:5.769%;height:2.890%"></div><div class="spot" id="f1-ember-cove" title="Ember Cove" style="left:2.692%;top:18.882%;width:13.205%;height:3.083%"></div><div class="spot" id="f1-1-tileset-dusk-a-running" title="1 · Tileset dusk A · running" style="left:2.692%;top:43.353%;width:13.205%;height:3.854%"></div><div class="spot" id="f1-2-jump-frame-4-queued" title="2 · Jump frame 4 · queued" style="left:2.692%;top:47.977%;width:13.205%;height:3.854%"></div><div class="spot" id="f1-art-direction" title="Art direction · Done · claude · you" style="left:19.872%;top:21.195%;width:16.026%;height:11.561%"></div><div class="spot" id="f1-sprite-sheet-tiles" title="Sprite sheet + tiles · Running · claude · you" style="left:19.872%;top:41.426%;width:16.026%;height:11.561%"></div><div class="spot" id="f1-hero-run-png-v2" title="hero_run.png · v2" style="left:40.385%;top:19.268%;width:13.462%;height:14.451%"></div><div class="spot" id="f1-frame-4-reads-late" title="frame 4 reads late. · more squash?" style="left:55.769%;top:20.231%;width:11.538%;height:9.634%"></div><div class="spot" id="f1-live-page-dev-build" title="Live page · dev build" style="left:40.385%;top:36.609%;width:26.923%;height:24.085%"></div><div class="spot" id="f1-the-running-game" title="the running game" style="left:41.667%;top:40.462%;width:24.359%;height:18.304%"></div><div class="spot" id="f1-player-controller" title="Player controller · Building · gpt · Sam" style="left:50.641%;top:65.511%;width:16.667%;height:11.561%"></div><div class="spot" id="f1-plan-card" title="Plan card · ✓ Tileset: dusk A · ✓ Jump frame 4: more squash · ✓ Coyote time 90 ms · ? Double jump in level 1 · [ Approve plan ]" style="left:19.872%;top:60.694%;width:26.923%;height:22.158%"></div><div class="spot" id="f1-on-art-direction" title="↖   ✎   ◯   ✕   ▣   ◱    |   on Art direction" style="left:32.051%;top:84.393%;width:30.769%;height:4.432%"></div><div class="spot" id="f1-thread" title="Thread" style="left:73.718%;top:20.039%;width:5.769%;height:2.890%"></div><div class="spot" id="f1-inbox-2" title="Inbox · 2" style="left:79.872%;top:20.039%;width:7.051%;height:2.890%"></div><div class="spot" id="f1-files" title="Files" style="left:87.308%;top:20.039%;width:5.128%;height:2.890%"></div><div class="spot" id="f1-you-pick-a-tileset-direction" title="you: pick a tileset direction" style="left:77.564%;top:25.048%;width:19.231%;height:6.744%"></div><div class="spot" id="f1-agent-two-options-saved" title="agent: two options saved · to the board. A is dusk, · B is night…" style="left:73.718%;top:33.719%;width:20.513%;height:12.524%"></div><div class="spot" id="f1-feedback-from-the-board" title="Feedback from the board: · 2 images, 1 note" style="left:77.564%;top:48.170%;width:19.231%;height:8.671%"></div><div class="spot" id="f1-agent-redrew-frame-4" title="agent: redrew frame 4 · with more squash (v2)" style="left:73.718%;top:58.767%;width:20.513%;height:9.634%"></div><div class="spot" id="f1-message-the-agent" title="Message the agent…" style="left:73.718%;top:81.888%;width:23.077%;height:6.744%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f1-question-1">Does the left sidebar earn its place, or should the canvas take that room?</li><li id="f1-question-2">Should a thread be read in the right panel, or opened in place on the canvas?</li><li id="f1-question-3">Should the plan be a card you can drag next to the art, or a fixed panel?</li><li id="f1-question-4">Proposal: replace the thread list with one “Needs you” list (approvals, marks from Sam, unsent marks, votes, PRs ready to merge).</li></ul>
+  </div>
+</section>
+<section class="frame" id="frame-2">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 2 of 14</p>
+    <h2>A thread card</h2>
+    <p class="lead">One thread card: what it shows, its states, and how someone else's card differs.</p>
+    <button class="btn comment-btn" type="button" data-frame="2" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-2" style="aspect-ratio:1366.0875244140625/1000">
+      <img src="frames/2.svg" alt="Excalidraw drawing: A thread card" width="1366" height="1000">
+      <div class="spot" id="f2-running" title="● Running" style="left:9.516%;top:23.000%;width:9.516%;height:3.400%"></div><div class="spot" id="f2-claude-opus-5-5-your-subscription" title="claude-opus-5-5 · your subscription" style="left:19.764%;top:23.000%;width:20.496%;height:3.400%"></div><div class="spot" id="f2-latest-answer-first-lines" title="Latest answer, first lines: · “Redrew frame 4 with a deeper squash. Saved as v2…”" style="left:9.516%;top:28.000%;width:37.333%;height:10.000%"></div><div class="spot" id="f2-branch-gt3-i2-jump-squash" title="branch gt3/i2-jump-squash" style="left:9.516%;top:39.600%;width:18.300%;height:3.200%"></div><div class="spot" id="f2-pr-14-open" title="PR #14 · open" style="left:28.549%;top:39.600%;width:9.516%;height:3.200%"></div><div class="spot" id="f2-open" title="Open" style="left:9.516%;top:45.000%;width:8.052%;height:4.000%"></div><div class="spot" id="f2-branch" title="Branch" style="left:18.300%;top:45.000%;width:8.052%;height:4.000%"></div><div class="spot" id="f2-send-3-to-thread" title="Send 3 to thread" style="left:27.085%;top:45.000%;width:10.980%;height:4.000%"></div><div class="spot" id="f2-from-sam-2" title="From Sam · 2" style="left:38.797%;top:45.000%;width:8.784%;height:4.000%"></div><div class="spot" id="f2-running-2" title="● Running" style="left:6.588%;top:66.000%;width:13.176%;height:7.000%"></div><div class="spot" id="f2-needs-you" title="● Needs you" style="left:21.229%;top:66.000%;width:13.176%;height:7.000%"></div><div class="spot" id="f2-done" title="✓ Done" style="left:35.869%;top:66.000%;width:13.176%;height:7.000%"></div><div class="spot" id="f2-failed" title="✕ Failed" style="left:50.509%;top:66.000%;width:13.176%;height:7.000%"></div><div class="spot" id="f2-queued-2" title="Queued #2" style="left:65.150%;top:66.000%;width:13.176%;height:7.000%"></div><div class="spot" id="f2-player-controller" title="Player controller · Building · gpt-6 · Sam's subscription" style="left:6.588%;top:84.000%;width:30.745%;height:13.000%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f2-question-1">Is anything missing from the card, or is anything on it noise?</li><li id="f2-question-2">Proposal: show one main button per state and move the rest into a menu.</li></ul>
+  </div>
+</section>
+<section class="frame" id="frame-3">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 3 of 14</p>
+    <h2>The board around a thread</h2>
+    <p class="lead">The visual loop: the agent saves an image, you mark it, you send, it redraws as a new version.</p>
+    <button class="btn comment-btn" type="button" data-frame="3" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-3" style="aspect-ratio:1374.0897827148438/1012.5">
+      <img src="frames/3.svg" alt="Excalidraw drawing: The board around a thread" width="1374" height="1013">
+      <div class="spot" id="f3-sprite-sheet-tileset" title="Sprite sheet + tileset · Running · you" style="left:5.094%;top:35.556%;width:18.922%;height:14.815%"></div><div class="spot" id="f3-hero-run-png-v1" title="hero_run.png · v1" style="left:32.749%;top:15.802%;width:18.922%;height:19.753%"></div><div class="spot" id="f3-more-squash" title="more squash · on frame 4" style="left:54.582%;top:22.716%;width:14.555%;height:8.889%"></div><div class="spot" id="f3-reference-png-yours" title="reference.png · yours" style="left:54.582%;top:35.556%;width:14.555%;height:10.864%"></div><div class="spot" id="f3-send-3-to-thread" title="Send 3 to thread" style="left:32.749%;top:46.420%;width:18.922%;height:5.333%"></div><div class="spot" id="f3-hero-run-png-v2" title="hero_run.png · v2" style="left:76.414%;top:15.802%;width:18.922%;height:19.753%"></div><div class="spot" id="f3-localhost-5173-snapshot-clip" title="localhost:5173   ↻   [ Snapshot ]   [ Clip ]" style="left:32.749%;top:62.222%;width:33.477%;height:28.642%"></div><div class="spot" id="f3-the-running-game" title="the running game, · playable on the canvas" style="left:34.204%;top:66.667%;width:30.566%;height:22.222%"></div><div class="spot" id="f3-snapshot-png" title="snapshot.png · (markable like any image)" style="left:76.414%;top:66.173%;width:18.922%;height:19.753%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f3-question-1">Is “Send N to thread” the right moment to hand feedback over?</li><li id="f3-question-2">Do old versions stay beside the new one, or stack behind it?</li></ul>
+  </div>
+</section>
+<section class="frame" id="frame-4">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 4 of 14</p>
+    <h2>Many threads</h2>
+    <p class="lead">Many threads: branches, roll-ups, each person's build lane, one shared merge order.</p>
+    <button class="btn comment-btn" type="button" data-frame="4" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-4" style="aspect-ratio:1580/1001.25">
+      <img src="frames/4.svg" alt="Excalidraw drawing: Many threads" width="1580" height="1001">
+      <div class="spot" id="f4-root-art-direction" title="Root · Art direction · discussion" style="left:34.810%;top:12.984%;width:18.987%;height:9.988%"></div><div class="spot" id="f4-tangent-palette-options" title="Tangent · palette options · discussion" style="left:9.494%;top:34.956%;width:16.456%;height:9.988%"></div><div class="spot" id="f4-sprite-sheet-tileset" title="Sprite sheet + tileset · discussion" style="left:36.076%;top:34.956%;width:16.456%;height:9.988%"></div><div class="spot" id="f4-player-controller" title="Player controller · Sam · discussion" style="left:62.658%;top:34.956%;width:16.456%;height:9.988%"></div><div class="spot" id="f4-build-tileset-dusk-a" title="Build · tileset dusk A · gt3/i1-tileset · PR #12" style="left:27.215%;top:58.926%;width:16.456%;height:9.988%"></div><div class="spot" id="f4-build-jump-frame-4" title="Build · jump frame 4 · gt3/i2-jump · queued" style="left:46.203%;top:58.926%;width:16.456%;height:9.988%"></div><div class="spot" id="f4-build-coyote-time" title="Build · coyote time · Sam · gt3/i3-coyote · PR #15" style="left:65.190%;top:58.926%;width:16.456%;height:9.988%"></div><div class="spot" id="f4-your-build-lane" title="YOUR BUILD LANE ·  · 1 · tileset · running · 2 · jump · queued ·  · one at a time, · on your machine" style="left:84.177%;top:12.984%;width:13.924%;height:29.963%"></div><div class="spot" id="f4-sam-s-build-lane" title="SAM'S BUILD LANE ·  · 1 · coyote · running" style="left:84.177%;top:44.944%;width:13.924%;height:23.970%"></div><div class="spot" id="f4-shared-merge-order-pr-12-tileset-pr-14-j" title="SHARED MERGE ORDER      PR #12 tileset   →   PR #14 jump   →   PR #15 coyote      one at a time into main" style="left:9.494%;top:78.901%;width:88.608%;height:9.988%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f4-question-1">Should builds queue per person, or in one shared queue?</li><li id="f4-question-2">Who decides the merge order?</li></ul>
+  </div>
+</section>
+<section class="frame" id="frame-5">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 5 of 14</p>
+    <h2>Collaboration</h2>
+    <p class="lead">Two people: each machine stays local, the hosted board carries only what is listed.</p>
+    <button class="btn comment-btn" type="button" data-frame="5" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-5" style="aspect-ratio:1540/991.25">
+      <img src="frames/5.svg" alt="Excalidraw drawing: Collaboration" width="1540" height="991">
+      <div class="spot" id="f5-graph-t3-your-board-view" title="Graph T3 · your board view" style="left:4.545%;top:18.159%;width:24.675%;height:6.053%"></div><div class="spot" id="f5-t3-code-your-threads-transcripts" title="T3 Code · your threads + transcripts" style="left:4.545%;top:25.725%;width:24.675%;height:6.053%"></div><div class="spot" id="f5-your-agent-claude-your-subscription" title="Your agent · Claude · your subscription" style="left:4.545%;top:33.291%;width:24.675%;height:6.053%"></div><div class="spot" id="f5-your-checkout-of-the-repo" title="Your checkout of the repo" style="left:4.545%;top:40.858%;width:24.675%;height:6.053%"></div><div class="spot" id="f5-graph-t3-sam-s-board-view" title="Graph T3 · Sam's board view" style="left:72.078%;top:18.159%;width:24.675%;height:6.053%"></div><div class="spot" id="f5-t3-code-sam-s-threads-transcripts" title="T3 Code · Sam's threads + transcripts" style="left:72.078%;top:25.725%;width:24.675%;height:6.053%"></div><div class="spot" id="f5-sam-s-agent-gpt-sam-s-subscription" title="Sam's agent · GPT · Sam's subscription" style="left:72.078%;top:33.291%;width:24.675%;height:6.053%"></div><div class="spot" id="f5-sam-s-checkout-of-the-repo" title="Sam's checkout of the repo" style="left:72.078%;top:40.858%;width:24.675%;height:6.053%"></div><div class="spot" id="f5-hosted-board" title="HOSTED BOARD ·  · cards · items · marks · notes · images · plan + votes · who is online" style="left:38.312%;top:14.124%;width:24.675%;height:24.212%"></div><div class="spot" id="f5-crosses-title-status-latest-answer-marks" title="Crosses: title, status, latest answer, marks, notes, images, PR link" style="left:35.714%;top:40.353%;width:29.870%;height:5.044%"></div><div class="spot" id="f5-never-leaves-transcripts-sign-ins-file-p" title="Never leaves: transcripts, sign-ins, file paths, code, localhost pages" style="left:35.714%;top:46.204%;width:29.870%;height:5.044%"></div><div class="spot" id="f5-sam-circles" title="Sam circles · your image" style="left:3.247%;top:60.025%;width:18.831%;height:9.079%"></div><div class="spot" id="f5-your-inbox" title="Your inbox · “From Sam · 2”" style="left:27.273%;top:60.025%;width:18.831%;height:9.079%"></div><div class="spot" id="f5-you-read-it-and" title="You read it and · press Send" style="left:51.299%;top:60.025%;width:18.831%;height:9.079%"></div><div class="spot" id="f5-your-agent-gets-it" title="Your agent gets it, · labelled as Sam's" style="left:75.325%;top:60.025%;width:18.831%;height:9.079%"></div><div class="spot" id="f5-you-click-draft" title="You click Draft · your agent, you pay" style="left:3.247%;top:79.193%;width:15.584%;height:10.088%"></div><div class="spot" id="f5-sam-clicks-review" title="Sam clicks Review · his agent, he pays" style="left:22.468%;top:79.193%;width:15.584%;height:10.088%"></div><div class="spot" id="f5-objections-become" title="Objections become · “?” rows" style="left:41.688%;top:79.193%;width:15.584%;height:10.088%"></div><div class="spot" id="f5-you-both-vote" title="You both vote, · then both approve" style="left:60.909%;top:79.193%;width:15.584%;height:10.088%"></div><div class="spot" id="f5-builds-queue-on" title="Builds queue on · each owner's machine" style="left:80.130%;top:79.193%;width:15.584%;height:10.088%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f5-question-1">Is the list of what crosses right? Should anything else stay private?</li><li id="f5-question-2">Is one draft plus one review enough for the agents, or do you want more rounds?</li></ul>
+  </div>
+</section>
+<section class="frame" id="frame-6">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 6 of 14</p>
+    <h2>Files and storage</h2>
+    <p class="lead">Where things live: your machine, the hosted board, GitHub.</p>
+    <button class="btn comment-btn" type="button" data-frame="6" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-6" style="aspect-ratio:1560/931.25">
+      <img src="frames/6.svg" alt="Excalidraw drawing: Files and storage" width="1560" height="931">
+      <div class="spot" id="f6-ember-cove-main-checkout" title="~/ember-cove · main checkout" style="left:4.487%;top:20.403%;width:25.641%;height:6.443%"></div><div class="spot" id="f6-worktrees-gt3-i1-tileset" title="worktrees/gt3-i1-tileset · worktrees/gt3-i2-jump   (one per build)" style="left:4.487%;top:28.134%;width:25.641%;height:8.161%"></div><div class="spot" id="f6-t3-code-data-threads-transcripts" title="T3 Code data · threads, transcripts" style="left:4.487%;top:37.584%;width:25.641%;height:6.443%"></div><div class="spot" id="f6-board-cache-a-copy-of-the-shared-board" title="Board cache · a copy of the shared board" style="left:4.487%;top:45.315%;width:25.641%;height:6.443%"></div><div class="spot" id="f6-sign-ins-and-tokens-never-synced" title="Sign-ins and tokens (never synced)" style="left:4.487%;top:53.047%;width:25.641%;height:6.013%"></div><div class="spot" id="f6-change-log" title="Change log · every edit, in one agreed order" style="left:37.821%;top:20.403%;width:25.641%;height:8.161%"></div><div class="spot" id="f6-image-store" title="Image store · each version kept forever, by fingerprint" style="left:37.821%;top:30.067%;width:25.641%;height:8.161%"></div><div class="spot" id="f6-members-and-invite-codes" title="Members and invite codes" style="left:37.821%;top:39.732%;width:25.641%;height:6.443%"></div><div class="spot" id="f6-plan-votes-approvals" title="Plan, votes, approvals" style="left:37.821%;top:47.678%;width:25.641%;height:6.443%"></div><div class="spot" id="f6-main-protected" title="main · protected" style="left:71.154%;top:20.403%;width:25.641%;height:6.443%"></div><div class="spot" id="f6-gt3-i1-tileset-pr-12" title="gt3/i1-tileset → PR #12" style="left:71.154%;top:28.134%;width:25.641%;height:6.443%"></div><div class="spot" id="f6-gt3-i2-jump-pr-14" title="gt3/i2-jump → PR #14" style="left:71.154%;top:35.866%;width:25.641%;height:6.443%"></div><div class="spot" id="f6-gt3-i3-coyote-pr-15-sam" title="gt3/i3-coyote → PR #15 (Sam)" style="left:71.154%;top:43.597%;width:25.641%;height:6.443%"></div><div class="spot" id="f6-hero-run-png-v1" title="hero_run.png · v1 · 2 marks · addressed" style="left:3.205%;top:73.020%;width:16.667%;height:16.107%"></div><div class="spot" id="f6-hero-run-png-v2" title="hero_run.png · v2 · 1 mark · open" style="left:25.000%;top:73.020%;width:16.667%;height:16.107%"></div><div class="spot" id="f6-hero-run-png-v3" title="hero_run.png · v3 · clean" style="left:46.795%;top:73.020%;width:16.667%;height:16.107%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f6-question-1">Should old image versions be kept forever, or cleaned up after a plan is approved?</li></ul>
+  </div>
+</section>
+<section class="frame" id="frame-7">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 7 of 14</p>
+    <h2>Example: building a YouTube clone</h2>
+    <p class="lead">A normal product as the example: the root thread is the product, and each branch owns one part of it.</p>
+    <button class="btn comment-btn" type="button" data-frame="7" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-7" style="aspect-ratio:1500/970">
+      <img src="frames/7.svg" alt="Excalidraw drawing: Example: building a YouTube clone" width="1500" height="970">
+      <div class="spot" id="f7-youtube-clone" title="YouTube clone · product root · you" style="left:42.000%;top:14.433%;width:20.000%;height:10.309%"></div><div class="spot" id="f7-file-prd-md" title="file · PRD.md" style="left:42.000%;top:25.361%;width:20.000%;height:2.887%"></div><div class="spot" id="f7-link-notion-roadmap" title="link · Notion: roadmap" style="left:42.000%;top:28.866%;width:20.000%;height:2.887%"></div><div class="spot" id="f7-link-figma-app-shell" title="link · Figma: app shell" style="left:42.000%;top:32.371%;width:20.000%;height:2.887%"></div><div class="spot" id="f7-video-upload" title="Video upload · Sam · building" style="left:6.000%;top:44.330%;width:20.000%;height:10.309%"></div><div class="spot" id="f7-file-upload-flow-png" title="file · upload-flow.png" style="left:6.000%;top:55.258%;width:20.000%;height:2.887%"></div><div class="spot" id="f7-link-docs-storage-limits" title="link · Docs: storage limits" style="left:6.000%;top:58.763%;width:20.000%;height:2.887%"></div><div class="spot" id="f7-comments" title="Comments · you · building" style="left:42.000%;top:44.330%;width:20.000%;height:10.309%"></div><div class="spot" id="f7-file-comments-spec-md" title="file · comments-spec.md" style="left:42.000%;top:55.258%;width:20.000%;height:2.887%"></div><div class="spot" id="f7-link-figma-comments-v3" title="link · Figma: comments v3" style="left:42.000%;top:58.763%;width:20.000%;height:2.887%"></div><div class="spot" id="f7-watch-page" title="Watch page · Mia · discussing" style="left:78.000%;top:44.330%;width:20.000%;height:10.309%"></div><div class="spot" id="f7-link-figma-player" title="link · Figma: player" style="left:78.000%;top:55.258%;width:20.000%;height:2.887%"></div><div class="spot" id="f7-transcoding" title="Transcoding · Sam · queued" style="left:6.000%;top:74.227%;width:20.000%;height:10.309%"></div><div class="spot" id="f7-comment-filtering" title="Comment filtering · Mia · invited by you" style="left:30.000%;top:74.227%;width:20.000%;height:10.309%"></div><div class="spot" id="f7-file-filter-ideas-md" title="file · filter-ideas.md" style="left:30.000%;top:85.155%;width:20.000%;height:2.887%"></div><div class="spot" id="f7-moderation-queue" title="Moderation queue · you · discussing" style="left:54.000%;top:74.227%;width:20.000%;height:10.309%"></div><div class="spot" id="f7-recommendations" title="Recommendations · not started" style="left:78.000%;top:74.227%;width:20.000%;height:10.309%"></div><div class="spot" id="f7-p" title="P" style="left:64.000%;top:46.392%;width:2.933%;height:4.536%"></div><div class="spot" id="f7-priya-pm" title="Priya (PM): · “what's the · progress?”" style="left:64.667%;top:53.608%;width:10.000%;height:8.866%"></div><div class="spot" id="f7-file-held-by-the-thread" title="file · held by the thread" style="left:6.000%;top:93.814%;width:10.000%;height:3.093%"></div><div class="spot" id="f7-link-saved-as-a-link" title="link · saved as a link" style="left:17.000%;top:93.814%;width:10.000%;height:3.093%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f7-question-1">Is this the right way to split a product into threads: one thread per feature, branching into sub-features?</li><li id="f7-question-2">Should a thread have exactly one owner, or can two people share one?</li></ul>
+  </div>
+</section>
+<section class="frame" id="frame-8">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 8 of 14</p>
+    <h2>Context: files and links stay with their thread</h2>
+    <p class="lead">Files stay in the chat they were added to. Links are saved as links. A branch asks its parent when it needs one.</p>
+    <button class="btn comment-btn" type="button" data-frame="8" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-8" style="aspect-ratio:1540/875.25">
+      <img src="frames/8.svg" alt="Excalidraw drawing: Context: files and links stay with their thread" width="1540" height="875">
+      <div class="spot" id="f8-file-comments-spec-md" title="file · comments-spec.md" style="left:5.195%;top:23.536%;width:26.623%;height:4.570%"></div><div class="spot" id="f8-file-wireframe-png" title="file · wireframe.png" style="left:5.195%;top:29.020%;width:26.623%;height:4.570%"></div><div class="spot" id="f8-link-figma-comments-v3" title="link · Figma: comments v3" style="left:5.195%;top:34.504%;width:26.623%;height:4.570%"></div><div class="spot" id="f8-link-notion-moderation-policy-needs-perm" title="link · Notion: moderation policy  (needs permission)" style="left:5.195%;top:39.989%;width:26.623%;height:4.570%"></div><div class="spot" id="f8-comments-spec-md" title="comments-spec.md" style="left:70.130%;top:23.536%;width:26.623%;height:4.570%"></div><div class="spot" id="f8-wireframe-png" title="wireframe.png" style="left:70.130%;top:29.020%;width:26.623%;height:4.570%"></div><div class="spot" id="f8-figma-comments-v3" title="Figma: comments v3" style="left:70.130%;top:34.504%;width:26.623%;height:4.570%"></div><div class="spot" id="f8-notion-moderation-policy" title="Notion: moderation policy" style="left:70.130%;top:39.989%;width:26.623%;height:4.570%"></div><div class="spot" id="f8-file-filter-ideas-md" title="file · filter-ideas.md" style="left:70.130%;top:49.357%;width:26.623%;height:4.570%"></div><div class="spot" id="f8-mia-s-agent-asks-for" title="Mia's agent asks for · the Notion policy" style="left:3.247%;top:69.694%;width:16.234%;height:11.425%"></div><div class="spot" id="f8-parent-thread-says" title="Parent thread says: · needs permission" style="left:22.468%;top:69.694%;width:16.234%;height:11.425%"></div><div class="spot" id="f8-you-get-a-notification" title="You get a notification: · “Mia wants moderation policy”" style="left:41.688%;top:69.694%;width:16.234%;height:11.425%"></div><div class="spot" id="f8-you-choose-allow-once" title="You choose: allow once, · allow always, or deny" style="left:60.909%;top:69.694%;width:16.234%;height:11.425%"></div><div class="spot" id="f8-mia-s-thread-gets-it" title="Mia's thread gets it, · or a clear “no”" style="left:80.130%;top:69.694%;width:16.234%;height:11.425%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f8-question-1">If the parent's owner is offline, should the request wait, or should files you already allowed be handed over automatically?</li><li id="f8-question-2">Should “allow always” apply to one person, or to every branch under that thread?</li><li id="f8-question-3">When the parent thread is deleted or archived, what happens to the files its branches rely on?</li></ul>
+  </div>
+</section>
+<section class="frame" id="frame-9">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 9 of 14</p>
+    <h2>Who joins, and what they do</h2>
+    <p class="lead">Three ways in: a developer invited to branch, a PM asking questions, a design link that changed.</p>
+    <button class="btn comment-btn" type="button" data-frame="9" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-9" style="aspect-ratio:1520/1011.25">
+      <img src="frames/9.svg" alt="Excalidraw drawing: Who joins, and what they do" width="1520" height="1011">
+      <div class="spot" id="f9-you-own-comments" title="You own “Comments” · and want help with · filtering" style="left:3.289%;top:16.218%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-you-invite-mia" title="You invite Mia · from that thread" style="left:22.763%;top:16.218%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-mia-signs-in-with" title="Mia signs in with · her own T3 and her · own AI subscription" style="left:42.237%;top:16.218%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-her-thread-branches" title="Her thread branches · off “Comments” and · starts with its context" style="left:61.711%;top:16.218%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-she-builds-filtering" title="She builds filtering: · her thread, her branch, · her PR" style="left:81.184%;top:16.218%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-priya-opens" title="Priya opens · the board" style="left:3.289%;top:37.973%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-she-picks-comments" title="She picks “Comments” · and asks: what is this? · how far along is it?" style="left:22.763%;top:37.973%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-her-own-ai-answers" title="Her own AI answers · from the thread's summary · and its context shelf" style="left:42.237%;top:37.973%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-your-agent-is-not" title="Your agent is not · interrupted, and your · subscription is not used" style="left:61.711%;top:37.973%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-priya-adds" title="Priya adds · link · Figma: comments v4 · (12 new comments)" style="left:3.289%;top:59.728%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-comments-shows" title="“Comments” shows · “context updated”" style="left:22.763%;top:59.728%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-you-click" title="You click · “Update from Figma”" style="left:42.237%;top:59.728%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-your-agent-reads-it" title="Your agent reads it · and proposes changes" style="left:61.711%;top:59.728%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-child-threads-see" title="Child threads see · “parent context changed”" style="left:81.184%;top:59.728%;width:16.447%;height:10.878%"></div><div class="spot" id="f9-owner" title="Owner · runs turns on their own thread, · grants or denies context" style="left:3.289%;top:82.077%;width:30.263%;height:10.878%"></div><div class="spot" id="f9-developer" title="Developer · branches off a thread they were invited to, · owns what they branch" style="left:35.526%;top:82.077%;width:30.263%;height:10.878%"></div><div class="spot" id="f9-pm-or-reviewer" title="PM or reviewer · asks questions with their own AI, · adds files and links, comments" style="left:67.763%;top:82.077%;width:30.263%;height:10.878%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f9-question-1">When a PM asks about your thread, how much may their AI read: the latest summary only, or the whole conversation?</li><li id="f9-question-2">Can a PM add files and links to your thread directly, or do they land in your inbox first?</li></ul>
+  </div>
+</section>
+<section class="frame" id="frame-10">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 10 of 14</p>
+    <h2>Omoide, finished: every thread and who owned it</h2>
+    <p class="lead">Omoide as a finished five-person project. The feature areas and sub-features are the real ones from the repo.</p>
+    <button class="btn comment-btn" type="button" data-frame="10" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-10" style="aspect-ratio:1548/882">
+      <img src="frames/10.svg" alt="Excalidraw drawing: Omoide, finished: every thread and who owned it" width="1548" height="882">
+      <div class="spot" id="f10-omoide" title="Omoide · QR-code event photo and video platform" style="left:36.822%;top:14.739%;width:27.132%;height:10.204%"></div><div class="spot" id="f10-file-readme-md-source-of-truth" title="file · README.md (source of truth)" style="left:2.584%;top:26.757%;width:18.475%;height:3.175%"></div><div class="spot" id="f10-file-context-md-glossary" title="file · CONTEXT.md (glossary)" style="left:21.705%;top:26.757%;width:18.475%;height:3.175%"></div><div class="spot" id="f10-file-design-md-sketch-look" title="file · DESIGN.md (Sketch look)" style="left:40.827%;top:26.757%;width:18.475%;height:3.175%"></div><div class="spot" id="f10-file-decision-records-1-to-15" title="file · decision records 1 to 15" style="left:59.948%;top:26.757%;width:18.475%;height:3.175%"></div><div class="spot" id="f10-link-omoide-wireframes" title="link · Omoide wireframes" style="left:79.070%;top:26.757%;width:18.475%;height:3.175%"></div><div class="spot" id="f10-purchase-lifecycle" title="Purchase + lifecycle · Leo · ✓ done" style="left:1.938%;top:39.683%;width:11.337%;height:9.524%"></div><div class="spot" id="f10-checkout-tiers" title="checkout tiers" style="left:1.938%;top:50.340%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-add-ons" title="add-ons" style="left:1.938%;top:53.968%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-gumroad-redeem" title="Gumroad redeem" style="left:1.938%;top:57.596%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-guest-camera" title="Guest camera · Sam · ✓ done" style="left:14.050%;top:39.683%;width:11.337%;height:9.524%"></div><div class="spot" id="f10-colour-grade" title="colour grade" style="left:14.050%;top:50.340%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-smile-auto-shutter" title="smile auto-shutter" style="left:14.050%;top:53.968%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-voice-notes" title="voice notes" style="left:14.050%;top:57.596%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-upload-media" title="Upload + media · Sam · ✓ done" style="left:26.163%;top:39.683%;width:11.337%;height:9.524%"></div><div class="spot" id="f10-upload" title="upload" style="left:26.163%;top:50.340%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-optimise-worker" title="optimise worker" style="left:26.163%;top:53.968%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-edge-proxy" title="edge proxy" style="left:26.163%;top:57.596%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-live-console-wall" title="Live console + Wall · Mia · ✓ done" style="left:38.275%;top:39.683%;width:11.337%;height:9.524%"></div><div class="spot" id="f10-presence" title="presence" style="left:38.275%;top:50.340%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-moment-director" title="Moment Director" style="left:38.275%;top:53.968%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-big-screen-wall" title="big-screen Wall" style="left:38.275%;top:57.596%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-pulse-scoring" title="Pulse scoring · Mia · ✓ done" style="left:50.388%;top:39.683%;width:11.337%;height:9.524%"></div><div class="spot" id="f10-scoring" title="scoring" style="left:50.388%;top:50.340%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-audit" title="audit" style="left:50.388%;top:53.968%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-leaderboard" title="leaderboard" style="left:50.388%;top:57.596%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-dropped-hunt-v1" title="dropped · Hunt v1" style="left:50.388%;top:61.224%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-gallery-recap" title="Gallery + recap · Ana · ✓ done" style="left:62.500%;top:39.683%;width:11.337%;height:9.524%"></div><div class="spot" id="f10-gallery" title="gallery" style="left:62.500%;top:50.340%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-recap" title="recap" style="left:62.500%;top:53.968%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-bulk-archive" title="bulk archive" style="left:62.500%;top:57.596%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-rsvp-guestbook" title="RSVP + guestbook · Ana · ✓ done" style="left:74.612%;top:39.683%;width:11.337%;height:9.524%"></div><div class="spot" id="f10-rsvp-invites" title="RSVP invites" style="left:74.612%;top:50.340%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-guestbook" title="guestbook" style="left:74.612%;top:53.968%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-collaborators" title="collaborators" style="left:74.612%;top:57.596%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-dashboard-auth" title="Dashboard + auth · You · ✓ done" style="left:86.725%;top:39.683%;width:11.337%;height:9.524%"></div><div class="spot" id="f10-host-dashboard" title="host dashboard" style="left:86.725%;top:50.340%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-feature-flags" title="feature flags" style="left:86.725%;top:53.968%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-sign-in" title="sign-in" style="left:86.725%;top:57.596%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-installable-app" title="installable app" style="left:86.725%;top:61.224%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-dropped-reel-look" title="dropped · Reel look" style="left:86.725%;top:64.853%;width:11.337%;height:2.948%"></div><div class="spot" id="f10-you" title="You · lead · dashboard, auth, rebuild" style="left:1.938%;top:80.952%;width:18.475%;height:6.803%"></div><div class="spot" id="f10-sam" title="Sam · camera, upload, media pipeline" style="left:21.318%;top:80.952%;width:18.475%;height:6.803%"></div><div class="spot" id="f10-mia" title="Mia · live console, Wall, Pulse" style="left:40.698%;top:80.952%;width:18.475%;height:6.803%"></div><div class="spot" id="f10-leo" title="Leo · billing, event lifecycle" style="left:60.078%;top:80.952%;width:18.475%;height:6.803%"></div><div class="spot" id="f10-ana" title="Ana · gallery, RSVP, marketing" style="left:79.457%;top:80.952%;width:18.475%;height:6.803%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f10-question-1">Is this the split you would have wanted: eight feature threads under one root?</li><li id="f10-question-2">Should dropped branches (Hunt v1, the Reel look) stay visible on the finished board?</li></ul>
+  </div>
+</section>
+<section class="frame" id="frame-11">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 11 of 14</p>
+    <h2>Omoide: the history, phase by phase</h2>
+    <p class="lead">Omoide's real history: seven phases, with each person's work per phase.</p>
+    <button class="btn comment-btn" type="button" data-frame="11" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-11" style="aspect-ratio:1552.0000000000002/1006.75">
+      <img src="frames/11.svg" alt="Excalidraw drawing: Omoide: the history, phase by phase" width="1552" height="1007">
+      <div class="spot" id="f11-prototype" title="Prototype · 19–28 Jun 2025" style="left:9.021%;top:12.913%;width:12.279%;height:7.549%"></div><div class="spot" id="f11-rebuild" title="Rebuild · 8–11 May 2026" style="left:21.815%;top:12.913%;width:12.279%;height:7.549%"></div><div class="spot" id="f11-feature-sprint" title="Feature sprint · 12–22 May" style="left:34.610%;top:12.913%;width:12.279%;height:7.549%"></div><div class="spot" id="f11-marketing-wall" title="Marketing + Wall · 25–29 May" style="left:47.404%;top:12.913%;width:12.279%;height:7.549%"></div><div class="spot" id="f11-camera-speed" title="Camera + speed · 4–16 Jun" style="left:60.199%;top:12.913%;width:12.279%;height:7.549%"></div><div class="spot" id="f11-performance-audit" title="Performance audit · 30 Jul" style="left:72.993%;top:12.913%;width:12.279%;height:7.549%"></div><div class="spot" id="f11-gumroad-route" title="Gumroad route · 31 Aug" style="left:85.788%;top:12.913%;width:12.279%;height:7.549%"></div><div class="spot" id="f11-you" title="You" style="left:1.933%;top:33.772%;width:6.443%;height:8.741%"></div><div class="spot" id="f11-first-prototype" title="first prototype" style="left:9.021%;top:33.772%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-rebuild-on-a-new-stack" title="rebuild on a new stack · 227 files changed" style="left:21.815%;top:33.772%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-admin" title="admin" style="left:34.610%;top:33.772%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-server-rendering" title="server rendering · sign-in cutover" style="left:60.199%;top:33.772%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-top-5-audit-fixes" title="top-5 audit fixes" style="left:72.993%;top:33.772%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-sam" title="Sam" style="left:1.933%;top:43.705%;width:6.443%;height:8.741%"></div><div class="spot" id="f11-media-optimise" title="media optimise · pipeline" style="left:21.815%;top:43.705%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-voice-notes" title="voice notes" style="left:34.610%;top:43.705%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-cinematic-filter" title="cinematic filter · smile shutter · iPhone playback fix" style="left:60.199%;top:43.705%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-mia" title="Mia" style="left:1.933%;top:53.638%;width:6.443%;height:8.741%"></div><div class="spot" id="f11-hunt-v1" title="Hunt v1 · replaced the same day" style="left:34.610%;top:53.638%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-wall" title="Wall · Pulse on phones" style="left:47.404%;top:53.638%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-leo" title="Leo" style="left:1.933%;top:63.571%;width:6.443%;height:8.741%"></div><div class="spot" id="f11-tier-hardening" title="tier hardening" style="left:21.815%;top:63.571%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-gumroad-redeem" title="Gumroad redeem · redeem page fix" style="left:85.788%;top:63.571%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-ana" title="Ana" style="left:1.933%;top:73.504%;width:6.443%;height:8.741%"></div><div class="spot" id="f11-bulk-download" title="bulk download" style="left:34.610%;top:73.504%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-faq-marketing-pages" title="FAQ, marketing pages · dark mode" style="left:47.404%;top:73.504%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-guestbook" title="guestbook · RSVP invites" style="left:60.199%;top:73.504%;width:12.279%;height:8.741%"></div><div class="spot" id="f11-marketing-assets" title="marketing assets" style="left:85.788%;top:73.504%;width:12.279%;height:8.741%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f11-question-1">Is a phase the right unit for history, or would you rather scroll week by week?</li><li id="f11-question-2">Should the 10½ month gap be shown, or collapsed?</li></ul>
+  </div>
+</section>
+<section class="frame" id="frame-12">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 12 of 14</p>
+    <h2>Sojutsu Spirits, finished: every thread and who owned it</h2>
+    <p class="lead">Sojutsu Spirits as a finished five-person project. Nine areas, from the real folders.</p>
+    <button class="btn comment-btn" type="button" data-frame="12" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-12" style="aspect-ratio:1547.9999999999995/882">
+      <img src="frames/12.svg" alt="Excalidraw drawing: Sojutsu Spirits, finished: every thread and who owned it" width="1548" height="882">
+      <div class="spot" id="f12-sojutsu-spirits" title="Sojutsu Spirits · RPG where maths powers each hit" style="left:36.822%;top:14.739%;width:27.132%;height:10.204%"></div><div class="spot" id="f12-file-vertical-slice-design-30-aug" title="file · vertical-slice design (30 Aug)" style="left:2.584%;top:26.757%;width:18.475%;height:3.175%"></div><div class="spot" id="f12-file-game-design-doc" title="file · game design doc" style="left:21.705%;top:26.757%;width:18.475%;height:3.175%"></div><div class="spot" id="f12-file-visual-target-v1-png" title="file · visual target v1.png" style="left:40.827%;top:26.757%;width:18.475%;height:3.175%"></div><div class="spot" id="f12-file-world-asset-catalogue" title="file · world asset catalogue" style="left:59.948%;top:26.757%;width:18.475%;height:3.175%"></div><div class="spot" id="f12-link-reference-game-captures" title="link · reference game captures" style="left:79.070%;top:26.757%;width:18.475%;height:3.175%"></div><div class="spot" id="f12-world-maps" title="World + maps · Kai · ✓ done" style="left:1.938%;top:39.683%;width:9.991%;height:9.524%"></div><div class="spot" id="f12-map-files" title="map files" style="left:1.938%;top:50.340%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-chunk-streaming" title="chunk streaming" style="left:1.938%;top:53.968%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-terraced-paddies" title="terraced paddies" style="left:1.938%;top:57.596%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-dropped-tree-canopies" title="dropped · tree canopies" style="left:1.938%;top:61.224%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-battle" title="Battle · Sam · ✓ done" style="left:12.705%;top:39.683%;width:9.991%;height:9.524%"></div><div class="spot" id="f12-maths-gated-hits" title="maths-gated hits" style="left:12.705%;top:50.340%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-encounters" title="encounters" style="left:12.705%;top:53.968%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-duels" title="duels" style="left:12.705%;top:57.596%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-last-stand" title="last stand" style="left:12.705%;top:61.224%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-creatures" title="Creatures · Mia · ✓ done" style="left:23.471%;top:39.683%;width:9.991%;height:9.524%"></div><div class="spot" id="f12-33-spirits" title="33 spirits" style="left:23.471%;top:50.340%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-animation" title="animation" style="left:23.471%;top:53.968%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-people" title="people" style="left:23.471%;top:57.596%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-dropped-primitive-art" title="dropped · primitive art" style="left:23.471%;top:61.224%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-story-craft" title="Story + craft · You · ✓ done" style="left:34.238%;top:39.683%;width:9.991%;height:9.524%"></div><div class="spot" id="f12-story-beats" title="story beats" style="left:34.238%;top:50.340%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-crafting" title="crafting" style="left:34.238%;top:53.968%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-survival" title="survival" style="left:34.238%;top:57.596%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-camp" title="camp" style="left:34.238%;top:61.224%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-interface" title="Interface · Leo · ✓ done" style="left:45.004%;top:39.683%;width:9.991%;height:9.524%"></div><div class="spot" id="f12-screens" title="screens" style="left:45.004%;top:50.340%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-touch-input" title="touch input" style="left:45.004%;top:53.968%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-installable-app" title="installable app" style="left:45.004%;top:57.596%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-dropped-craft-overlay" title="dropped · CRAFT overlay" style="left:45.004%;top:61.224%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-audio" title="Audio · Leo · ✓ done" style="left:55.771%;top:39.683%;width:9.991%;height:9.524%"></div><div class="spot" id="f12-score" title="score" style="left:55.771%;top:50.340%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-synth" title="synth" style="left:55.771%;top:53.968%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-sound-engine" title="sound engine" style="left:55.771%;top:57.596%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-online-shell" title="Online + shell · Sam · ✓ done" style="left:66.537%;top:39.683%;width:9.991%;height:9.524%"></div><div class="spot" id="f12-co-op-room" title="co-op room" style="left:66.537%;top:50.340%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-arena-ladder" title="arena ladder" style="left:66.537%;top:53.968%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-phone-shell" title="phone shell" style="left:66.537%;top:57.596%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-admin-tools" title="Admin + tools · Kai · ✓ done" style="left:77.304%;top:39.683%;width:9.991%;height:9.524%"></div><div class="spot" id="f12-admin-page" title="admin page" style="left:77.304%;top:50.340%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-103-scripts" title="103 scripts" style="left:77.304%;top:53.968%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-art-pipeline" title="art pipeline" style="left:77.304%;top:57.596%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-prototypes" title="Prototypes · You · ✓ done" style="left:88.071%;top:39.683%;width:9.991%;height:9.524%"></div><div class="spot" id="f12-prototype-track" title="prototype track" style="left:88.071%;top:50.340%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-dropped-evergrow" title="dropped · Evergrow" style="left:88.071%;top:53.968%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-dropped-open-endless" title="dropped · open-endless" style="left:88.071%;top:57.596%;width:9.991%;height:2.948%"></div><div class="spot" id="f12-you" title="You · lead · story, direction, prototypes" style="left:1.938%;top:80.952%;width:18.475%;height:6.803%"></div><div class="spot" id="f12-kai" title="Kai · world, maps, tools" style="left:21.318%;top:80.952%;width:18.475%;height:6.803%"></div><div class="spot" id="f12-sam" title="Sam · battle, online" style="left:40.698%;top:80.952%;width:18.475%;height:6.803%"></div><div class="spot" id="f12-mia" title="Mia · creatures, animation" style="left:60.078%;top:80.952%;width:18.475%;height:6.803%"></div><div class="spot" id="f12-leo" title="Leo · interface, audio" style="left:79.457%;top:80.952%;width:18.475%;height:6.803%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f12-question-1">Sojutsu has about 100 branches. Should every experiment be a thread, or only the ones someone names?</li></ul>
+  </div>
+</section>
+<section class="frame" id="frame-13">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 13 of 14</p>
+    <h2>Sojutsu Spirits: the history, phase by phase</h2>
+    <p class="lead">Sojutsu's real history: six phases and 4,474 commits, peaking at 1,749 in one week.</p>
+    <button class="btn comment-btn" type="button" data-frame="13" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-13" style="aspect-ratio:1552/1006.75">
+      <img src="frames/13.svg" alt="Excalidraw drawing: Sojutsu Spirits: the history, phase by phase" width="1552" height="1007">
+      <div class="spot" id="f13-vertical-slice" title="Vertical slice · 30 Aug – 27 Sep" style="left:9.021%;top:12.913%;width:14.412%;height:7.549%"></div><div class="spot" id="f13-fieldcraft-streaming" title="Fieldcraft + streaming · 28 Sep – 11 Oct" style="left:23.948%;top:12.913%;width:14.412%;height:7.549%"></div><div class="spot" id="f13-v2-polish-peak" title="v2 polish (peak) · 12–18 Oct" style="left:38.875%;top:12.913%;width:14.412%;height:7.549%"></div><div class="spot" id="f13-beat-1" title="Beat 1 · 19–25 Oct" style="left:53.802%;top:12.913%;width:14.412%;height:7.549%"></div><div class="spot" id="f13-performance" title="Performance · 26 Oct – 8 Nov" style="left:68.729%;top:12.913%;width:14.412%;height:7.549%"></div><div class="spot" id="f13-final-merge" title="Final merge · 9–11 Nov" style="left:83.655%;top:12.913%;width:14.412%;height:7.549%"></div><div class="spot" id="f13-you" title="You" style="left:1.933%;top:33.772%;width:6.443%;height:8.741%"></div><div class="spot" id="f13-slice-design-from" title="slice design from · a master prompt" style="left:9.021%;top:33.772%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-fieldcraft-weather" title="Fieldcraft + weather · v2 flow branch" style="left:23.948%;top:33.772%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-camp-engine" title="camp engine · systems behind flags" style="left:38.875%;top:33.772%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-beat-1-rounds" title="Beat 1 rounds" style="left:53.802%;top:33.772%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-merged-everything" title="merged everything · into main (11 Nov)" style="left:83.655%;top:33.772%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-kai" title="Kai" style="left:1.933%;top:43.705%;width:6.443%;height:8.741%"></div><div class="spot" id="f13-first-maps" title="first maps" style="left:9.021%;top:43.705%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-chunk-streaming" title="chunk streaming · terrain worker rewritten" style="left:23.948%;top:43.705%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-performance-rounds" title="performance rounds · scale 1.6" style="left:68.729%;top:43.705%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-terraced-paddies" title="terraced paddies" style="left:83.655%;top:43.705%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-sam" title="Sam" style="left:1.933%;top:53.638%;width:6.443%;height:8.741%"></div><div class="spot" id="f13-maths-gated-combat" title="maths-gated combat · (31 Aug)" style="left:9.021%;top:53.638%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-arena-ladder" title="arena ladder" style="left:38.875%;top:53.638%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-no-battles-start" title="no battles start · in towns" style="left:68.729%;top:53.638%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-mia" title="Mia" style="left:1.933%;top:63.571%;width:6.443%;height:8.741%"></div><div class="spot" id="f13-primitive-art" title="primitive art · reverted to supplied art" style="left:23.948%;top:63.571%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-33-spirit" title="33-spirit · animation audit" style="left:53.802%;top:63.571%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-tree-canopies" title="tree canopies · reverted" style="left:68.729%;top:63.571%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-leo" title="Leo" style="left:1.933%;top:73.504%;width:6.443%;height:8.741%"></div><div class="spot" id="f13-craft-overlay" title="CRAFT overlay · deleted" style="left:23.948%;top:73.504%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-sound-engine" title="sound engine" style="left:38.875%;top:73.504%;width:14.412%;height:8.741%"></div><div class="spot" id="f13-gear-shops" title="gear shops" style="left:83.655%;top:73.504%;width:14.412%;height:8.741%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f13-question-1">At 1,749 changes in a week, what should the history show: every change, or one line per thread per day?</li></ul>
+  </div>
+</section>
+<section class="frame" id="frame-14">
+  <header class="frame-head">
+    <p class="eyebrow">Frame 14 of 14</p>
+    <h2>Going back to a finished project</h2>
+    <p class="lead">The history view: drag a time handle and the board redraws as it was that day. Pick a thread to see its record.</p>
+    <button class="btn comment-btn" type="button" data-frame="14" hidden>Comment on this frame</button>
+  </header>
+  <div class="scroller">
+    <figure class="sheet" id="sheet-14" style="aspect-ratio:1560/998">
+      <img src="frames/14.svg" alt="Excalidraw drawing: Going back to a finished project" width="1560" height="998">
+      <div class="spot" id="f14-history" title="History" style="left:20.513%;top:11.423%;width:6.410%;height:3.006%"></div><div class="spot" id="f14-back-to-today" title="Back to today" style="left:27.564%;top:11.423%;width:9.615%;height:3.006%"></div><div class="spot" id="f14-y" title="Y" style="left:83.333%;top:11.022%;width:2.308%;height:4.008%"></div><div class="spot" id="f14-k" title="K" style="left:86.026%;top:11.022%;width:2.308%;height:4.008%"></div><div class="spot" id="f14-s" title="S" style="left:88.718%;top:11.022%;width:2.308%;height:4.008%"></div><div class="spot" id="f14-m" title="M" style="left:91.410%;top:11.022%;width:2.308%;height:4.008%"></div><div class="spot" id="f14-l" title="L" style="left:94.103%;top:11.022%;width:2.308%;height:4.008%"></div><div class="spot" id="f14-part" title="▶" style="left:4.103%;top:20.240%;width:2.564%;height:2.806%"></div><div class="spot" id="f14-sojutsu-spirits-root" title="Sojutsu Spirits · root" style="left:27.564%;top:29.259%;width:17.949%;height:7.014%"></div><div class="spot" id="f14-world-maps" title="World + maps · Kai · active" style="left:4.487%;top:42.084%;width:14.103%;height:6.413%"></div><div class="spot" id="f14-battle" title="Battle · Sam · active" style="left:20.513%;top:42.084%;width:14.103%;height:6.413%"></div><div class="spot" id="f14-creatures" title="Creatures · Mia · active" style="left:36.538%;top:42.084%;width:14.103%;height:6.413%"></div><div class="spot" id="f14-story-craft" title="Story + craft · You · active" style="left:52.564%;top:42.084%;width:14.103%;height:6.413%"></div><div class="spot" id="f14-chunk-streaming" title="chunk streaming · Kai · done" style="left:4.487%;top:55.110%;width:14.103%;height:6.413%"></div><div class="spot" id="f14-arena-ladder" title="arena ladder · not started yet" style="left:20.513%;top:55.110%;width:14.103%;height:6.413%"></div><div class="spot" id="f14-primitive-art" title="primitive art · dropped" style="left:36.538%;top:55.110%;width:14.103%;height:6.413%"></div><div class="spot" id="f14-camp-engine" title="camp engine · You · active" style="left:52.564%;top:55.110%;width:14.103%;height:6.413%"></div><div class="spot" id="f14-terraced-paddies" title="terraced paddies · not started yet" style="left:4.487%;top:68.136%;width:14.103%;height:6.413%"></div><div class="spot" id="f14-33-spirit-audit" title="33-spirit audit · not started yet" style="left:36.538%;top:68.136%;width:14.103%;height:6.413%"></div><div class="spot" id="f14-why-did-we-revert-the-primitive-art" title="Why did we revert the primitive art?" style="left:4.103%;top:80.561%;width:44.872%;height:3.407%"></div><div class="spot" id="f14-31-aug-a-correct-answer" title="31 Aug · a correct answer · authorises each hit" style="left:73.462%;top:28.056%;width:22.308%;height:4.409%"></div><div class="spot" id="f14-16-oct-arena-ladder-not-yet-on-14-oct" title="16 Oct · arena ladder (not yet, on 14 Oct)" style="left:73.462%;top:33.267%;width:22.308%;height:4.409%"></div><div class="spot" id="f14-5-nov-no-battles-start-in-towns-later" title="5 Nov · no battles start in towns (later)" style="left:73.462%;top:38.477%;width:22.308%;height:4.409%"></div><div class="spot" id="f14-file-vertical-slice-design" title="file · vertical-slice design" style="left:73.462%;top:46.894%;width:22.308%;height:2.806%"></div><div class="spot" id="f14-file-game-design-doc" title="file · game design doc" style="left:73.462%;top:50.301%;width:22.308%;height:2.806%"></div><div class="spot" id="f14-link-reference-game-captures" title="link · reference game captures" style="left:73.462%;top:53.707%;width:22.308%;height:2.806%"></div><div class="spot" id="f14-open-the-full-thread-ask-sam" title="Open the full thread (ask Sam)" style="left:73.462%;top:76.152%;width:22.308%;height:4.008%"></div><div class="spot" id="f14-branch-a-new-thread-from-here" title="Branch a new thread from here" style="left:73.462%;top:81.162%;width:22.308%;height:4.008%"></div>
+    </figure>
+  </div>
+  <div class="asks">
+    <h3>To discuss</h3>
+    <ul><li id="f14-question-1">What should a thread's record keep: decisions, context names, dropped branches and links, or the full conversation too?</li><li id="f14-question-2">After a teammate leaves, who can still open their threads?</li><li id="f14-question-3">Should “branch from here” start with the context as it was that day, or as it is now?</li></ul>
+  </div>
+</section>
+</div>
+
+<script>
+(function () {
+  var status = document.getElementById("status");
+  function say(msg) { status.textContent = msg; }
+
+  var links = [].slice.call(document.querySelectorAll(".index a"));
+  if ("IntersectionObserver" in window) {
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (!e.isIntersecting) return;
+        links.forEach(function (a) { a.classList.toggle("on", a.getAttribute("href") === "#" + e.target.id); });
+      });
+    }, { rootMargin: "-40% 0px -55% 0px" });
+    [].forEach.call(document.querySelectorAll(".frame"), function (f) { io.observe(f); });
+  }
+
+  if (!window.claude || !window.claude.use) return;
+
+  window.claude.use("comments").then(function (comments) {
+    if (!comments) return;
+    [].forEach.call(document.querySelectorAll(".comment-btn"), function (b) {
+      b.hidden = false;
+      b.addEventListener("click", function () {
+        var sheet = document.getElementById("sheet-" + b.dataset.frame);
+        comments.openComposer({ element: sheet }).catch(function () { say("Comments are not available in this view."); });
+      });
+    });
+  });
+
+  window.claude.use("downloads").then(function (downloads) {
+    if (!downloads) return;
+    var btn = document.getElementById("get-file");
+    btn.hidden = false;
+    btn.addEventListener("click", function () {
+      fetch("graph-t3-system.excalidraw.json").then(function (r) { return r.text(); }).then(function (text) {
+        return downloads.save({ filename: "graph-t3-system.excalidraw.json", data: text });
+      }).then(function () {
+        say("Saved. Drag the file onto excalidraw.com to edit the drawings.");
+      }).catch(function (e) {
+        say(e && e.code === "declined" ? "Download cancelled." : "The file could not be saved from this view.");
+      });
+    });
+  });
+})();
+</script>

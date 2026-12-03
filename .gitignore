@@ -4,3 +4,6 @@ dist
 .t3-token
 test-results
 playwright-report
+dist-electron
+release
+.wrangler

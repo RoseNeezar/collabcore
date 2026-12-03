@@ -1,43 +1,51 @@
-# Graph T3
+# CollabCore
 
-A node-graph canvas on top of [T3 Code](https://github.com/pingdotgg/t3code). Every node is a real T3 Code thread.
+A shared board for developers who each run their own agents in [T3 Code](https://github.com/pingdotgg/t3code).
 
-- **Branch a tangent.** Drag a node's bottom port into empty space (or select it and press `B`). This starts a new
-  thread with the parent's context, so the main conversation stays on track.
-- **Roll it back up.** Drop a node's port on another node (or use _Roll up into…_ in the side panel). Its latest
-  answer is sent into that conversation as a new turn.
-- **Discussions run in parallel, builds run one at a time.** Build nodes wait in the build lane (top right) until
-  the build before them finishes, so implementation agents don't trample each other's changes.
-- Live status on every node (Running / Needs you / Done / Failed / Queued #n), the transcript and a composer in the
-  side panel, _Open in T3_ for the full thread, and any existing T3 thread can be added as a root.
+Your threads stay on your machine. CollabCore puts one card per thread on a board your team shares: its goal,
+status, pull requests and the agent's latest line. Teammates see the cards update live. They never see the chat.
+
+- **New thread.** Add a card with a title, a goal and (optionally) the card it is part of. Then launch it in T3 Code
+  (the goal and its parents' goals become the first message) or attach a thread you already have.
+- **Status comes from T3 Code.** Working, Needs someone, In review, Idle, or Ready to finish when every PR is merged.
+  You mark a card Done or Dropped; it stays on the board.
+- **Open in T3 Code** jumps to the thread in the desktop app.
+- Drag cards around; everyone sees the move. The board still works when T3 Code isn't connected. You just can't
+  launch or attach until it is.
 
 ## Run it
 
-Requires the T3 Code app running on this machine.
+Needs Node 22 and, for launching and status, T3 Code running on this machine.
 
 ```sh
 npm install
-npm run dev        # server on 127.0.0.1:4317, UI on http://127.0.0.1:5317
+npm run service:dev          # the shared room, on http://127.0.0.1:8787
+npm run build && npm start   # the app, on http://127.0.0.1:4317
 ```
 
-The first time, click **Connect T3 Code**. T3 Code shows its agent sign-in page: paste a sign-in code (from
-`t3 auth pairing create`, or Settings → Sharing & access) and pick an access level. Threads Graph T3 starts can never
-run with more than that level. The token is kept in `.data/auth.json` and refreshed automatically.
+On first run, pick a name, then **Create a board** or **Join with a link** (a teammate's **Share link**). Click
+**Connect** in the top bar to sign in to T3 Code.
 
-`npm run build && npm start` serves the built UI from the server on port 4317.
+- `COLLABCORE_DATA`: where your name, boards and T3 Code sign-in are kept (default `./.data`).
+- `COLLABCORE_SERVICE`: the room service for new boards (default `http://127.0.0.1:8787`).
+- `npm run dev` runs the server with a live-reloading UI on http://127.0.0.1:5317.
+- `npm run app` builds and opens the desktop app.
 
-## How it talks to T3 Code
+## Layout
 
-Only through T3 Code's documented MCP endpoint (`/mcp`, OAuth): `t3_thread_launch`, `t3_thread_read`,
-`t3_thread_send`, `t3_thread_list`, `t3_project_list` and `orchestrator_capabilities`. The graph itself (nodes, edges,
-positions, the build lane) lives in `.data/graph.json`. Removing a node only takes it off the graph; its T3 thread
-stays.
+- `src/shared/board.ts`: the board contract (cards, ops, `applyOp`, `statusOf`). The room and every app run it.
+- `service/`: the room, one Cloudflare Durable Object per board (`wrangler dev` locally).
+- `src/server/`: the local app. It holds the T3 Code sign-in, the connection to the room, and a 3-second loop that
+  reads your threads and updates the cards you own.
+- `src/web/`: the canvas (React + React Flow).
 
-## Keys
+## Checks
 
-`N` new root · `B` branch the selected node · `⌘↵` submit · `Esc` close · double-click the canvas for a new root.
+```sh
+npm run typecheck
+npm run test:room   # the room service, against a real wrangler dev
+npm run test:e2e    # two members on one board, A signed in to the real T3 Code (launches one small Haiku thread)
+```
 
-## Test
-
-`npm run test:e2e` drives the real app against your real T3 Code (Graph T3 must already be connected). It starts a few
-short Claude Haiku threads in T3's "No project" and takes its nodes off the graph afterwards.
+`test:e2e` starts its own room and two app servers, uses a copy of `.data/auth.json` for member A, and archives
+the thread it launches.

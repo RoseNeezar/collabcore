@@ -1,35 +1,14 @@
-import {
-  Background,
-  BackgroundVariant,
-  Controls,
-  MiniMap,
-  ReactFlow,
-  useReactFlow,
-  type Edge,
-  type NodeChangeset,
-  type OnConnectEnd,
-} from "@xyflow/react";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import type { LiveNode, Snapshot } from "../shared/types";
+import { useReactFlow } from "@xyflow/react";
+import { useCallback, useEffect, useState } from "react";
+import type { Board, Member, MemberId, Op, ThreadCard } from "../shared/board";
+import type { AppState } from "../shared/types";
 import { api } from "./api";
-import { Composer, type ComposerTarget } from "./Composer";
-import { Inspector } from "./Inspector";
-import { layout } from "./layout";
-import { NodeCard, statusText, type CardNode } from "./NodeCard";
+import { Canvas, initial } from "./Canvas";
+import { Panel, parentChoices } from "./Panel";
+import { useRoom } from "./useRoom";
 
-const nodeTypes = { card: NodeCard };
-const CARD_W = 280;
-
-export function App() {
-  const [snap, setSnap] = useState<Snapshot | null>(null);
-  const [nodes, setNodes] = useState<CardNode[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [composer, setComposer] = useState<ComposerTarget | null>(null);
-  const [queueOpen, setQueueOpen] = useState(false);
-  const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
-  const flow = useReactFlow();
-
-  // Live snapshot from the server.
+function useAppState() {
+  const [state, setState] = useState<AppState | null>(null);
   useEffect(() => {
     let es: EventSource;
     let heard = Date.now();
@@ -37,12 +16,11 @@ export function App() {
       es = new EventSource("/api/events");
       es.onmessage = (e) => {
         heard = Date.now();
-        setSnap(JSON.parse(e.data));
+        setState(JSON.parse(e.data));
       };
       es.addEventListener("ping", () => (heard = Date.now()));
     };
     open();
-    // The server pings every 10s; silence means the stream died without closing.
     const watchdog = setInterval(() => {
       if (Date.now() - heard > 25_000) {
         es.close();
@@ -55,271 +33,309 @@ export function App() {
       es.close();
     };
   }, []);
+  return [state, setState] as const;
+}
+
+export function App() {
+  const [state, setState] = useAppState();
+  const [error, setError] = useState<string | null>(null);
+  const { board, online, live, send } = useRoom(state?.room?.wsUrl ?? null, state?.me ?? null);
 
   useEffect(() => {
-    if (!toast) return;
-    const t = setTimeout(() => setToast(null), toast.error ? 6000 : 3000);
+    if (!error) return;
+    const t = setTimeout(() => setError(null), 6000);
     return () => clearTimeout(t);
-  }, [toast]);
+  }, [error]);
 
-  const showError = useCallback((msg: string) => setToast({ msg, error: true }), []);
-  const live = snap?.nodes ?? [];
-  const byId = useMemo(() => new Map(live.map((n) => [n.id, n])), [live]);
-  const selected = selectedId ? byId.get(selectedId) : undefined;
-
-  // Rebuild flow nodes from the snapshot, keeping React Flow's own measurements.
-  useEffect(() => {
-    const pos = layout(live);
-    setNodes((prev) => {
-      const old = new Map(prev.map((n) => [n.id, n]));
-      return live.map((n) => {
-        const o = old.get(n.id);
-        return {
-          ...(o ?? {}),
-          id: n.id,
-          type: "card",
-          position: o?.dragging ? o.position : pos.get(n.id)!,
-          data: { live: n },
-          selected: n.id === selectedId,
-        } as CardNode;
-      });
-    });
-  }, [snap, selectedId]);
-
-  const edges = useMemo<Edge[]>(
-    () =>
-      (snap?.edges ?? []).map((e) => ({
-        id: e.id,
-        source: e.from,
-        target: e.to,
-        className: e.type === "rollup" ? "edge-rollup" : `edge-branch s-${byId.get(e.to)?.status ?? "idle"}`,
-        animated: e.type === "rollup",
-      })),
-    [snap, byId],
-  );
-
-  const onNodesChange = useCallback((changes: NodeChangeset<CardNode>) => {
-    setNodes((ns) => changes.applyTo(ns));
-    for (const c of changes.getByType("select")) if (c.selected) setSelectedId(c.id);
-  }, []);
-
-  const onNodeDragStop = useCallback((_: unknown, node: CardNode) => {
-    api.move(node.id, node.position).catch(() => {});
-    setSnap((s) =>
-      s ? { ...s, nodes: s.nodes.map((n) => (n.id === node.id ? { ...n, position: node.position } : n)) } : s,
-    );
-  }, []);
-
-  // Drag a node's output onto another node: roll its answer up into that conversation.
-  const onConnect = useCallback(
-    (c: { source: string; target: string }) => {
-      const from = byId.get(c.source);
-      const to = byId.get(c.target);
-      if (!from || !to) return;
-      api.rollUp(from.id, to.id).then(
-        () => setToast({ msg: `Rolled "${from.title}" up into "${to.title}"` }),
-        (e) => showError(e.message),
-      );
-    },
-    [byId, showError],
-  );
-
-  // Drag a node's output into empty space: branch a tangent at that spot.
-  const onConnectEnd: OnConnectEnd = useCallback(
-    (event, state) => {
-      if (state.isValid || !state.fromNode || state.fromHandle?.type !== "source") return;
-      const parent = byId.get(state.fromNode.id);
-      if (!parent?.threadId) return;
-      const pt = "changedTouches" in event ? event.changedTouches[0] : event;
-      const p = flow.screenToFlowPosition({ x: pt.clientX, y: pt.clientY });
-      setComposer({ type: "branch", parent, position: { x: p.x - CARD_W / 2, y: p.y } });
-    },
-    [byId, flow],
-  );
-
-  const onPaneClick = useCallback(
-    (e: React.MouseEvent) => {
-      if (e.detail === 2) {
-        const p = flow.screenToFlowPosition({ x: e.clientX, y: e.clientY });
-        setComposer({ type: "root", position: { x: p.x - CARD_W / 2, y: p.y - 40 } });
-      } else setSelectedId(null);
-    },
-    [flow],
-  );
-
-  // Keyboard: N new root, B branch selected, Esc close.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const el = e.target as HTMLElement;
-      if (el.closest("input, textarea, select") || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === "Escape") {
-        setComposer(null);
-        setQueueOpen(false);
-        setSelectedId(null);
+  const run = useCallback(
+    async (fn: () => Promise<AppState>) => {
+      try {
+        setState(await fn());
+      } catch (err) {
+        setError((err as Error).message);
       }
-      if (composer || snap?.connection.state !== "connected") return;
-      if (e.key === "n") {
-        e.preventDefault();
-        setComposer({ type: "root" });
-      }
-      if (e.key === "b" && selected?.threadId) {
-        e.preventDefault();
-        setComposer({ type: "branch", parent: selected });
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [composer, selected, snap?.connection.state]);
+    },
+    [setState],
+  );
 
-  const focus = (id: string) => {
-    setSelectedId(id);
-    const n = nodes.find((x) => x.id === id);
-    if (n) flow.setCenter(n.position.x + CARD_W / 2, n.position.y + 80, { zoom: 1, duration: 300 });
-  };
-
-  const builds = live.filter((n) => n.kind === "build" && ["queued", "starting", "running", "needs-you"].includes(n.status));
-  const lane = [...builds].sort((a, b) => (a.queuePosition ?? 0) - (b.queuePosition ?? 0));
-  const running = live.filter((n) => n.status === "running").length;
-  const needsYou = live.filter((n) => n.status === "needs-you").length;
-  const conn = snap?.connection;
+  let body;
+  if (!state) body = <div className="first">Starting…</div>;
+  else if (!state.me) body = <FirstRunName onSubmit={(name) => run(() => api.setName(name))} />;
+  else if (!state.room) body = <FirstRunBoard onCreate={(name) => run(() => api.createRoom(name))} onJoin={(link) => run(() => api.joinRoom(link))} />;
+  else if (!board) body = <div className="first">Opening the board…</div>;
+  else body = <BoardView state={state} me={state.me} board={board} online={online} live={live} send={send} onError={setError} />;
 
   return (
-    <div className="app">
+    <>
+      {body}
+      {error ? (
+        <div className="toast" role="alert">
+          {error}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+function FirstRunName({ onSubmit }: { onSubmit: (name: string) => void }) {
+  const [name, setName] = useState("");
+  return (
+    <div className="first">
+      <form
+        className="first-card"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (name.trim()) onSubmit(name.trim());
+        }}
+      >
+        <h1>Welcome to CollabCore</h1>
+        <p className="mute">Share what your agents are working on with your team. Your chats stay on your machine.</p>
+        <label>
+          Your name
+          <input value={name} onChange={(e) => setName(e.target.value)} autoFocus placeholder="How teammates will see you" />
+        </label>
+        <button className="btn primary" type="submit" disabled={!name.trim()}>
+          Continue
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function FirstRunBoard({ onCreate, onJoin }: { onCreate: (name: string) => void; onJoin: (link: string) => void }) {
+  const [boardName, setBoardName] = useState("");
+  const [link, setLink] = useState("");
+  return (
+    <div className="first">
+      <div className="first-card">
+        <h1>Pick a board</h1>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (boardName.trim()) onCreate(boardName.trim());
+          }}
+        >
+          <label>
+            Board name
+            <input value={boardName} onChange={(e) => setBoardName(e.target.value)} placeholder="e.g. Checkout revamp" />
+          </label>
+          <button className="btn primary" type="submit" disabled={!boardName.trim()}>
+            Create a board
+          </button>
+        </form>
+        <div className="or">or</div>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (link.trim()) onJoin(link.trim());
+          }}
+        >
+          <label>
+            Link from a teammate
+            <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="Paste the board link" />
+          </label>
+          <button className="btn" type="submit" disabled={!link.trim()}>
+            Join with a link
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function BoardView(props: {
+  state: AppState;
+  me: Member;
+  board: Board;
+  online: MemberId[];
+  live: boolean;
+  send: (op: Op, optimistic?: boolean) => void;
+  onError: (msg: string) => void;
+}) {
+  const { state, me, board, online, live, send, onError } = props;
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
+
+  const selected = selectedId ? board.cards[selectedId] : undefined;
+  const members = Object.values(board.members).sort((a, b) => Number(online.includes(b.id)) - Number(online.includes(a.id)));
+
+  const copyLink = async () => {
+    try {
+      await navigator.clipboard.writeText(state.room!.shareLink);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      onError("Couldn't copy. The link is: " + state.room!.shareLink);
+    }
+  };
+
+  return (
+    <div className={`app${selected?.kind === "thread" ? " with-panel" : ""}`}>
+      <div className="stage">
+        <Canvas board={board} meId={me.id} selectedId={selectedId} now={now} send={send} onSelect={setSelectedId} />
+      </div>
+
       <header className="topbar">
-        <div className="brand">
-          <span className="logo" aria-hidden />
-          Graph T3
+        <div className="chip">
+          <strong data-testid="board-name">{board.name}</strong>
+          <span className="mute">{live ? plural(Object.values(board.cards).length, "thread") : "Reconnecting…"}</span>
         </div>
-        <div className="stats">
-          <span className={`conn c-${conn?.state ?? "offline"}`} title={conn?.state === "offline" ? conn.error : undefined}>
-            <i className="dot" />
-            {conn?.state === "connected" ? "T3 Code" : conn?.state === "needs-auth" ? "Not connected" : "T3 Code offline"}
-          </span>
-          {running ? <span className="stat">{running} running</span> : null}
-          {needsYou ? <span className="stat warn">{needsYou} need you</span> : null}
-        </div>
-        <div className="top-actions">
-          <div className="queue-wrap">
-            <button className={`queue-btn ${queueOpen ? "on" : ""}`} onClick={() => setQueueOpen((o) => !o)} data-testid="queue-button">
-              Build lane {builds.length ? <span className="badge">{builds.length}</span> : null}
-            </button>
-            {queueOpen ? (
-              <div className="queue-pop" role="dialog" aria-label="Build lane">
-                <div className="queue-title">Build lane · one at a time</div>
-                {lane.length === 0 ? <div className="muted pad">Nothing building or queued.</div> : null}
-                {lane.map((n) => (
-                  <div key={n.id} className={`queue-row s-${n.status}`}>
-                    <button className="link" onClick={() => focus(n.id)}>
-                      <i className="dot" /> {n.title}
-                    </button>
-                    <span className="muted">{statusText(n)}</span>
-                    {n.status === "queued" ? (
-                      <button className="ghost small" onClick={() => api.remove(n.id).catch((e) => showError(e.message))}>
-                        Cancel
-                      </button>
-                    ) : null}
-                  </div>
-                ))}
-              </div>
-            ) : null}
-          </div>
-          <button className="primary" disabled={conn?.state !== "connected"} onClick={() => setComposer({ type: "root" })}>
-            New root <kbd>N</kbd>
+        <div className="chip right">
+          <ul className="people" aria-label="People on this board">
+            {members.map((m) => {
+              const on = online.includes(m.id);
+              return (
+                <li key={m.id} className={on ? "on" : "off"} title={`${m.name}${m.id === me.id ? " (you)" : ""} · ${on ? "online" : "away"}`} data-testid="member" data-online={on}>
+                  <span className="avatar" style={{ background: m.color }}>
+                    {initial(m.name)}
+                  </span>
+                  <span className="sr">
+                    {m.name} {on ? "online" : "away"}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+          <span className="me">{me.name}</span>
+          <T3Status state={state} onError={onError} />
+          <button className="btn dark" onClick={copyLink}>
+            {copied ? "Link copied" : "Share link"}
           </button>
         </div>
       </header>
 
-      <main className="stage">
-        <ReactFlow<CardNode, Edge>
-          nodes={nodes}
-          edges={edges}
-          nodeTypes={nodeTypes}
-          onNodesChange={onNodesChange}
-          onNodeDragStop={onNodeDragStop}
-          onConnect={onConnect}
-          onConnectEnd={onConnectEnd}
-          onPaneClick={onPaneClick}
-          zoomOnDoubleClick={false}
-          fitView
-          fitViewOptions={{ maxZoom: 1, padding: 0.3 }}
-          minZoom={0.2}
-          forceColorMode="dark"
-          deleteKeyCode={null}
-        >
-          <Background variant={BackgroundVariant.Dots} gap={22} size={1.2} />
-          <Controls showInteractive={false} position="bottom-left" />
-          <MiniMap pannable zoomable position="bottom-right" nodeClassName={(n) => `mm s-${(n.data as { live: LiveNode }).live.status}`} />
-        </ReactFlow>
+      <div className="tools">
+        <button className="tool" onClick={() => setCreating(true)}>
+          New thread
+        </button>
+      </div>
 
-        {snap && conn?.state === "connected" && live.length === 0 ? (
-          <div className="empty">
-            <h1>Every tangent gets its own branch.</h1>
-            <p>
-              Start a root conversation, then drag from a node's bottom port into empty space to branch off a tangent.
-              Drop that port on another node to roll the result back up.
-            </p>
-            <button className="primary" onClick={() => setComposer({ type: "root" })}>
-              Start a root <kbd>N</kbd>
-            </button>
-            <p className="muted small">or double-click anywhere on the canvas</p>
-          </div>
-        ) : null}
-
-        {conn && conn.state !== "connected" ? (
-          <div className="scrim solid">
-            <div className="connect">
-              <span className="logo big" aria-hidden />
-              {conn.state === "needs-auth" ? (
-                <>
-                  <h1>Connect to T3 Code</h1>
-                  <p>Graph T3 drives your T3 Code threads over its MCP connection. Approve it once in T3 Code.</p>
-                  <a className="btn primary" href={conn.authUrl}>
-                    Connect T3 Code
-                  </a>
-                </>
-              ) : (
-                <>
-                  <h1>T3 Code isn't reachable</h1>
-                  <p>Open the T3 Code app, then try again.</p>
-                  <p className="muted small">{conn.error}</p>
-                  <button className="primary" onClick={() => api.connect().catch(() => {})}>
-                    Try again
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-        ) : null}
-      </main>
-
-      {selected ? (
-        <Inspector
-          key={selected.id}
-          node={selected}
-          nodes={live}
-          onClose={() => setSelectedId(null)}
-          onBranch={() => setComposer({ type: "branch", parent: selected })}
-          onError={showError}
-          onToast={(msg) => setToast({ msg })}
-        />
+      {selected?.kind === "thread" ? (
+        <Panel board={board} card={selected} me={me} state={state} now={now} send={send} onClose={() => setSelectedId(null)} onError={onError} />
       ) : null}
 
-      {composer && snap ? (
-        <Composer
-          target={composer}
-          projects={snap.projects}
-          models={snap.models}
-          onClose={() => setComposer(null)}
-          onError={showError}
-          onCreated={(id) => setSelectedId(id)}
+      {creating ? (
+        <NewThread
+          board={board}
+          me={me}
+          parentId={selected?.kind === "thread" ? selected.id : ""}
+          send={send}
+          onDone={(id) => {
+            setCreating(false);
+            if (id) setSelectedId(id);
+          }}
         />
       ) : null}
+    </div>
+  );
+}
 
-      {toast ? (
-        <div className={`toast ${toast.error ? "is-error" : ""}`} role="status">
-          {toast.msg}
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+function T3Status({ state, onError }: { state: AppState; onError: (msg: string) => void }) {
+  const t3 = state.t3;
+  if (t3.state === "connected")
+    return (
+      <span className="t3 ok" data-testid="t3-status">
+        T3 Code connected
+      </span>
+    );
+  return (
+    <span className="t3 off" data-testid="t3-status">
+      T3 Code not connected
+      {t3.state === "needs-auth" ? (
+        <a className="btn" href={t3.authUrl}>
+          Connect
+        </a>
+      ) : (
+        <button className="btn" onClick={() => api.connect().catch((e) => onError(e.message))}>
+          Try again
+        </button>
+      )}
+    </span>
+  );
+}
+
+function NewThread(props: { board: Board; me: Member; parentId: string; send: (op: Op) => void; onDone: (id: string | null) => void }) {
+  const { board, me, send, onDone } = props;
+  const [parentId, setParentId] = useState(props.parentId);
+  const [title, setTitle] = useState("");
+  const [goal, setGoal] = useState("");
+  const flow = useReactFlow();
+
+  const place = () => {
+    const parent = board.cards[parentId];
+    if (parent) {
+      const siblings = Object.values(board.cards).filter((c) => c.kind === "thread" && c.parentId === parent.id).length;
+      return { x: parent.x + siblings * 300 - 150 * Math.min(siblings, 1), y: parent.y + 240 };
+    }
+    const p = flow.screenToFlowPosition({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
+    return { x: p.x - 130, y: p.y - 60 };
+  };
+
+  return (
+    <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onDone(null)}>
+      <form
+        className="dialog"
+        aria-label="New thread"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!title.trim()) return;
+          const { x, y } = place();
+          const card: ThreadCard = {
+            kind: "thread",
+            id: crypto.randomUUID(),
+            x: Math.round(x),
+            y: Math.round(y),
+            updatedAt: new Date().toISOString(),
+            ownerId: me.id,
+            parentId: parentId || null,
+            title: title.trim(),
+            goal: goal.trim(),
+            t3: null,
+            facts: null,
+            closed: null,
+          };
+          send({ op: "card.add", card });
+          onDone(card.id);
+        }}
+        onKeyDown={(e) => e.key === "Escape" && onDone(null)}
+      >
+        <h2>New thread</h2>
+        <label>
+          Title
+          <input value={title} onChange={(e) => setTitle(e.target.value)} autoFocus placeholder="What is this thread for?" />
+        </label>
+        <label>
+          Goal
+          <textarea rows={3} value={goal} onChange={(e) => setGoal(e.target.value)} placeholder="What does done look like?" />
+        </label>
+        <label>
+          Part of
+          <select value={parentId} onChange={(e) => setParentId(e.target.value)}>
+            <option value="">Nothing (top level)</option>
+            {parentChoices(board, null).map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.title}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="row">
+          <button className="btn ghost" type="button" onClick={() => onDone(null)}>
+            Cancel
+          </button>
+          <button className="btn primary" type="submit" disabled={!title.trim()}>
+            Add to board
+          </button>
         </div>
-      ) : null}
+      </form>
     </div>
   );
 }

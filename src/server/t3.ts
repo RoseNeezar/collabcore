@@ -32,7 +32,7 @@ class FileAuthProvider implements OAuthClientProvider {
   }
   get clientMetadata(): OAuthClientMetadata {
     return {
-      client_name: "Graph T3",
+      client_name: "CollabCore",
       redirect_uris: [this.callbackUrl],
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
@@ -92,7 +92,7 @@ export class T3 {
   status: ConnectionStatus = { state: "offline", error: "not started" };
 
   constructor(
-    private origin: () => string,
+    readonly origin: () => string,
     callbackUrl: string,
   ) {
     this.auth = new FileAuthProvider(callbackUrl);
@@ -110,7 +110,7 @@ export class T3 {
     this.transport = new StreamableHTTPClientTransport(new URL("/mcp", this.origin()), {
       authProvider: this.auth,
     });
-    const client = new Client({ name: "graph-t3", version: "0.1.0" });
+    const client = new Client({ name: "collabcore", version: "0.1.0" });
     try {
       await client.connect(this.transport);
       this.client = client;

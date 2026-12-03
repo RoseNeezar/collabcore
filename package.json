@@ -1,13 +1,19 @@
 {
-  "name": "graph-t3",
+  "name": "collabcore",
   "version": "0.1.0",
-  "description": "Node-graph canvas on top of T3 Code: branch agent threads, roll results back up, queue builds.",
+  "productName": "CollabCore",
+  "description": "A shared board for developers running agents in T3 Code: one live card per thread, never the chat.",
   "scripts": {
     "dev": "concurrently -k -n server,web \"tsx watch src/server/index.ts\" \"vite\"",
     "build": "vite build",
     "start": "NODE_ENV=production tsx src/server/index.ts",
-    "typecheck": "tsc --noEmit",
-    "test:e2e": "playwright test"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p service",
+    "service:dev": "wrangler dev --config service/wrangler.jsonc --port 8787",
+    "test:room": "node e2e/room.e2e.mjs",
+    "test:e2e": "playwright test",
+    "app:build": "vite build && esbuild electron/main.ts --bundle --platform=node --format=esm --outfile=dist-electron/main.mjs --external:electron --banner:js=\"import{createRequire as __cr}from'node:module';const require=__cr(import.meta.url);\"",
+    "app": "npm run app:build && electron .",
+    "app:package": "npm run app:build && electron-builder --mac --dir"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
@@ -18,16 +24,41 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261201.1",
     "@playwright/test": "^1.65.1",
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
     "concurrently": "^10.0.7",
+    "electron": "^45.4.1",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8"
+    "vite": "^8.3.8",
+    "wrangler": "^4.170.0"
   },
   "private": true,
-  "type": "module"
+  "type": "module",
+  "main": "dist-electron/main.mjs",
+  "build": {
+    "appId": "dev.collabcore.app",
+    "productName": "CollabCore",
+    "asar": false,
+    "files": [
+      "dist/**",
+      "dist-electron/**",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "mac": {
+      "target": "dir",
+      "category": "public.app-category.developer-tools",
+      "identity": "-"
+    }
+  }
 }

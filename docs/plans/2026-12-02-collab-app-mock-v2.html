@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Graph T3 collab app mock v2</title>
+<style>
+:root{--bg:#eceeed;--panel:#fbfcfb;--raise:#fff;--ink:#17212b;--mute:#5d6873;--line:#d3d9d6;--soft:#e3e7e5;--sel:#1f4fd8;--sel-ink:#fff;--selbg:#e4ebff;
+--ok:#1e7a3c;--warn:#8a5a00;--bad:#b3261e;--badbg:#fdecea;--ai:#5b3fb8;--mine:#eef3ff;
+--you:#d6336c;--kai:#0b7285;--sam:#1864ab;--mia:#2b8a3e;--leo:#d9480f;--priya:#6741d9}
+@media (prefers-color-scheme:dark){:root{--bg:#10161c;--panel:#161e26;--raise:#1c2630;--ink:#e7ecef;--mute:#93a0ac;--line:#2a3640;--soft:#212c36;--sel:#8fa8ff;--sel-ink:#0d1420;--selbg:#1d2a4a;
+--ok:#63c784;--warn:#f2c14e;--bad:#ff8a80;--badbg:#3a1f1d;--ai:#b9a3ff;--mine:#1a2740;
+--you:#f06595;--kai:#3bc9db;--sam:#4dabf7;--mia:#69db7c;--leo:#ff922b;--priya:#9775fa}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font:14px/1.5 "Avenir Next","Segoe UI Variable","Segoe UI",system-ui,sans-serif;color:var(--ink);background:var(--bg);-webkit-font-smoothing:antialiased}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--sel);outline-offset:2px}
+.app{display:flex;flex-direction:column;height:100vh}
+.top{display:flex;align-items:center;gap:6px;padding:0 14px;height:52px;background:var(--panel);border-bottom:1px solid var(--line);flex:none}
+.brand{font-weight:700;font-size:15px;letter-spacing:-.01em;border:0;background:none;padding:6px 8px;border-radius:8px}
+.brand:hover{background:var(--soft)}
+.tabs{display:flex;gap:2px;margin-left:10px;height:100%}
+.tab{border:0;background:none;padding:0 12px;font-weight:600;color:var(--mute);border-bottom:2px solid transparent;border-top:2px solid transparent}
+.tab:hover{color:var(--ink)}
+.tab.on{color:var(--ink);border-bottom-color:var(--ink)}
+.sp{flex:1}
+.who{display:flex;align-items:center;gap:6px;color:var(--mute);font-size:13px}
+.pitch{padding:7px 16px;background:var(--selbg);font-size:13.5px;flex:none;display:flex;gap:14px;flex-wrap:wrap}
+.pitch span:last-child{color:var(--mute)}
+.main{flex:1;min-height:0;overflow:auto}
+.page{padding:22px 26px;max-width:1280px}
+h2{font-size:22px;margin:0 0 2px;letter-spacing:-.015em;font-weight:700}
+h3{font-size:12.5px;color:var(--mute);margin:18px 0 6px;font-weight:650}
+.sub{color:var(--mute);margin:0 0 16px;max-width:70ch}
+.btn{border:1px solid var(--line);background:var(--raise);border-radius:7px;padding:6px 12px;font-weight:600;font-size:13px}
+.btn:hover{border-color:var(--mute)}
+.btn.p{background:var(--ink);color:var(--panel);border-color:var(--ink)}
+.btn.sm{padding:3px 9px;font-size:12.5px}
+.btn:disabled{opacity:.45;cursor:default}
+select,input[type=text],textarea{border:1px solid var(--line);background:var(--raise);border-radius:7px;padding:6px 9px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.av{width:24px;height:24px;border-radius:50%;display:inline-grid;place-items:center;color:#fff;font-weight:700;font-size:11px;flex:none}
+.st{font-size:12.5px;font-weight:650;white-space:nowrap}
+.s-working{color:var(--sel)}.s-review,.s-approved{color:var(--warn)}.s-blocked{color:var(--bad)}.s-merged{color:var(--ok)}.s-idle,.s-dropped,.s-notyet{color:var(--mute)}
+.row{display:flex;gap:8px;align-items:center}
+.wrap{flex-wrap:wrap}
+.mute{color:var(--mute)}
+.mono{font-size:12.5px;color:var(--mute);font-variant-numeric:tabular-nums}
+.badge{background:var(--bad);color:#fff;border-radius:999px;font-size:11px;padding:0 6px;font-weight:700;margin-left:6px}
+.chip{display:inline-block;border:1px solid var(--line);border-radius:6px;padding:1px 8px;font-size:12.5px;background:var(--raise)}
+button.chip:hover{border-color:var(--mute)}
+.srow{display:flex;gap:10px;align-items:center;padding:7px 0;border-bottom:1px solid var(--line)}
+.srow:last-child{border-bottom:0}
+.srow b{flex:1;font-weight:550}
+.pin{display:flex;gap:8px;padding:3px 0}.pin i{color:var(--leo);font-style:normal}
+/* workspace */
+.ws{display:grid;grid-template-columns:268px minmax(0,1fr) 300px;height:100%}
+.tree{background:var(--panel);border-right:1px solid var(--line);padding:12px 8px;overflow:auto}
+.tree h3{margin:2px 8px 8px}
+.tr{display:flex;align-items:center;gap:8px;width:100%;border:0;background:none;text-align:left;padding:6px 8px;border-radius:7px;position:relative}
+.tr:hover{background:var(--soft)}
+.tr.on{background:var(--selbg)}
+.tr .tn{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:550}
+.tr.mine .tn{font-weight:700}
+.tr.drop .tn{text-decoration:line-through;color:var(--mute)}
+.tr .ts{font-size:12px;color:var(--mute)}
+.stn{width:18px;height:18px;border-radius:50%;border:3px solid;flex:none;display:grid;place-items:center;font-size:9px;font-weight:800;color:#fff}
+.center{display:flex;flex-direction:column;min-width:0;height:100%;overflow:hidden}
+.thead{padding:16px 24px 0;flex:none}
+.thead h2{display:inline}
+.stabs{display:flex;gap:4px;padding:10px 24px 0;border-bottom:1px solid var(--line);flex:none;overflow-x:auto;align-items:flex-end}
+.stab{border:0;background:none;padding:6px 10px 8px;border-bottom:2px solid transparent;font-weight:600;color:var(--mute);white-space:nowrap}
+.stab.on{color:var(--ink);border-bottom-color:var(--ink)}
+.stab small{font-weight:500;margin-left:5px}
+.chat{flex:1;overflow:auto;padding:18px 24px;display:flex;flex-direction:column;gap:14px}
+.msg{max-width:64ch}
+.me{align-self:flex-end;background:var(--mine);border-radius:12px 12px 2px 12px;padding:8px 13px}
+.ai{align-self:flex-start}
+.ai small{color:var(--ai);font-weight:700;display:block;font-size:12.5px}
+.tool{font-size:12.5px;color:var(--mute);padding-left:10px;border-left:2px solid var(--line)}
+.composer{display:flex;gap:8px;padding:12px 24px 16px;border-top:1px solid var(--line);flex:none;background:var(--panel)}
+.composer input{flex:1}
+.pagepane{flex:1;overflow:auto;padding:8px 24px 24px}
+.hero{font-size:21px;line-height:1.4;letter-spacing:-.01em;max-width:34ch;margin:14px 0 6px;font-weight:550}
+.rside{background:var(--panel);border-left:1px solid var(--line);padding:16px;overflow:auto}
+.rside h3:first-child{margin-top:0}
+.note{border:1px solid var(--bad);background:var(--badbg);border-radius:9px;padding:9px 11px;margin-bottom:8px}
+/* map */
+.boardwrap{display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap}
+.board{position:relative;width:846px;height:600px;flex:none;border:1px solid var(--line);border-radius:12px;background:var(--panel);overflow:hidden}
+.board svg{position:absolute;inset:0}
+.tc{position:absolute;width:150px;border:0;background:none;text-align:center;padding:0;display:flex;flex-direction:column;align-items:center;gap:2px}
+.tc .stn{width:30px;height:30px;font-size:12px;border-width:0;box-shadow:0 0 0 4px var(--panel)}
+.tc.root .stn{width:40px;height:40px;font-size:14px}
+.tc b{font-size:13px;line-height:1.2;background:var(--panel);padding:0 4px;border-radius:4px}
+.tc .st{font-size:12px;background:var(--panel);padding:0 4px}
+.tc:hover b{text-decoration:underline}
+.tc.sel .stn{box-shadow:0 0 0 4px var(--panel),0 0 0 7px var(--sel)}
+.tc.dropped .stn{opacity:.45}
+.tc.dropped b{text-decoration:line-through;color:var(--mute)}
+.drawer{flex:1;min-width:300px;max-width:420px}
+/* kept screens */
+.grid2{display:grid;grid-template-columns:240px minmax(0,1fr) 360px;gap:14px}
+.item{display:block;width:100%;text-align:left;margin-bottom:8px}
+.item.on{border-color:var(--sel);box-shadow:0 0 0 1px var(--sel)}
+.trail{border-left:2px solid var(--line);margin-left:6px;padding-left:14px}
+.trail div{margin-bottom:10px;position:relative}
+.trail div::before{content:"";position:absolute;left:-20px;top:7px;width:8px;height:8px;border-radius:50%;background:var(--ink)}
+.wk{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}
+.steps{display:flex;gap:6px;margin-bottom:14px;max-width:640px}
+.steps span{flex:1;padding:6px 10px;border-radius:7px;background:var(--soft);color:var(--mute);font-weight:600;font-size:13px}
+.steps span.on{background:var(--ink);color:var(--panel)}
+label{display:block;font-weight:600;margin:10px 0 4px}
+.who label,.top label{margin:0;font-weight:500}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--ink);color:var(--panel);padding:9px 16px;border-radius:9px;z-index:60;font-weight:600;max-width:80vw}
+/* comments */
+body.cm .main *{cursor:crosshair!important}
+body.cm .main [data-c]:hover{outline:2px dashed var(--bad);outline-offset:2px}
+.hasc{outline:2px solid var(--bad);outline-offset:2px}
+.cpanel{position:fixed;right:0;top:0;bottom:0;width:360px;background:var(--panel);border-left:1px solid var(--line);z-index:50;padding:16px;overflow:auto;box-shadow:-10px 0 30px rgba(10,20,30,.18)}
+.cpop{position:fixed;z-index:70;background:var(--raise);border:1px solid var(--ink);border-radius:10px;padding:10px;width:300px;box-shadow:0 14px 34px rgba(10,20,30,.28)}
+.cpop textarea{width:100%;height:76px;resize:vertical}
+.cm-on{background:var(--bad)!important;color:#fff!important;border-color:var(--bad)!important}
+@media (max-width:1100px){.ws{grid-template-columns:220px minmax(0,1fr)}.rside{display:none}.grid2{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="top" id="top"></div>
+  <div class="pitch" id="pitch"></div>
+  <main class="main" id="main"></main>
+</div>
+<div id="overlay"></div>
+<script>
+"use strict";
+var PEOPLE={you:{n:"You",c:"var(--you)",role:"Owner",plan:"Claude · Opus 5.5"},kai:{n:"Kai",c:"var(--kai)",role:"Developer",plan:"ChatGPT · GPT-6"},sam:{n:"Sam",c:"var(--sam)",role:"Developer",plan:"Claude · Opus 5.5"},mia:{n:"Mia",c:"var(--mia)",role:"Developer",plan:"Gemini 4 Neon"},leo:{n:"Leo",c:"var(--leo)",role:"Developer",plan:"Claude · Sonnet 5.5"},priya:{n:"Priya",c:"var(--priya)",role:"Viewer",plan:"Claude · Sonnet 5.5"}};
+function S(pr,name,status,chat){return{pr:pr,name:name,status:status,chat:chat||[]};}
+function sojutsu(){return{id:"soj",name:"Sojutsu Spirits",goal:"An RPG where maths powers each hit",repo:"github.com/your-studio/sojutsu-spirits",members:["you","kai","sam","mia","leo","priya"],nextPr:424,
+threads:[
+{id:"root",name:"Sojutsu Spirits · root",owner:"you",parent:null,start:1,answer:"Root thread. Holds the design doc, the visual target and the build rules.",pins:["30 Aug: slice designed from one master prompt","13 Oct: main systems ship behind flags"],sessions:[S(1,"Project skeleton","merged"),S(21,"Slice playable end to end","merged")],files:["game design doc","vertical-slice design","visual target v1.png","world asset catalogue","reference game captures (link)"]},
+{id:"world",name:"World + maps",owner:"kai",parent:"root",start:1,mergeWeek:11,answer:"Chunk seams are gone at scale 1.6. Checking the terraced paddies next.",pins:["3 Oct: terrain worker rewritten"],sessions:[S(5,"First map","merged"),S(11,"Second map","merged"),S(17,"Map file format","merged"),S(64,"Chunk streaming","merged"),S(97,"Terrain worker rewrite","merged"),S(412,"Chunk seams","approved")]},
+{id:"battle",name:"Battle",owner:"sam",parent:"root",start:1,mergeWeek:11,answer:"Last stand works. A spirit holds at 1 HP once per battle if the player answers the next sum. 14 of 14 tests pass.",pins:["31 Aug: a hit lands only when the sum is right","Idle frame is the fallback when art is missing"],sessions:[S(3,"Maths-gated combat","merged"),S(8,"Encounters","merged"),S(15,"Duel rules","merged"),S(418,"Last stand","review",[
+["me","Add last stand. A spirit holds at 1 HP once per battle if the player answers the next sum."],["tool","edited 4 files · ran 14 browser tests · 13 passed"],["ai","One test fails. Spirit 14 has no faint frame, so the screen is blank for one beat. I can use the idle frame when art is missing."],["me","Yes, use the idle frame until Mia's frame lands."],["ai","Last stand works. A spirit holds at 1 HP once per battle if the player answers the next sum. 14 of 14 tests pass."]])]},
+{id:"creatures",name:"Creatures",owner:"mia",parent:"root",start:5,mergeWeek:11,answer:"Animating spirit 21 of 33 from the supplied art.",pins:["2 Oct: primitive art reverted to the supplied art"],sessions:[S(88,"Revert primitive art","merged"),S(409,"Spirit animations","working")]},
+{id:"story",name:"Story + craft",owner:"you",parent:"root",start:5,mergeWeek:11,answer:"Camp engine now sits behind a flag. Survival is next.",pins:["13 Oct: main systems ship behind flags"],sessions:[S(103,"Weather","merged"),S(156,"Fieldcraft","merged"),S(405,"Systems behind flags","merged"),S(421,"Camp engine","review",[
+["me","Move the camp engine behind a flag so main stays playable."],["tool","edited 6 files · ran 22 browser tests · 22 passed"],["ai","Camp engine now sits behind a flag. Survival is next. Should survival ship behind the same flag?"]])]},
+{id:"interface",name:"Interface",owner:"leo",parent:"root",start:5,mergeWeek:11,answer:"Touch input merged yesterday. Nothing open.",pins:["CRAFT overlay deleted"],sessions:[S(171,"Delete CRAFT overlay","merged")]},
+{id:"audio",name:"Audio",owner:"leo",parent:"root",start:6,mergeWeek:10,answer:"Score is in. Work moved to the Sound engine thread.",pins:[],sessions:[S(204,"Score","merged")]},
+{id:"online",name:"Online + shell",owner:"sam",parent:"root",start:7,mergeWeek:11,answer:"Co-op room is stable. The ladder is split into its own thread.",pins:[],sessions:[]},
+{id:"tools",name:"Admin + tools",owner:"kai",parent:"root",start:6,mergeWeek:10,answer:"Art pipeline runs. 103 scripts live in one place.",pins:[],sessions:[S(190,"Art pipeline","merged")]},
+{id:"proto",name:"Prototypes",owner:"you",parent:"root",start:2,dropWeek:4,answer:"Evergrow was retired. Kept here so the reason stays findable.",pins:["22 Sep: Evergrow prototype retired"],sessions:[S(12,"Evergrow prototype","merged"),S(22,"Close Evergrow","merged")]},
+{id:"sound",name:"Sound engine",owner:"leo",parent:"audio",start:7,mergeWeek:11,answer:"Needs the game design doc to name the battle cues. Asked the root thread.",pins:[],sessions:[S(423,"Sound engine","blocked",[["me","Build the sound engine and wire the battle cues."],["ai","I need the game design doc to name the battle cues. It is listed on the root thread. I have asked for it."]])]},
+{id:"arena",name:"Arena ladder",owner:"sam",parent:"online",start:7,mergeWeek:11,answer:"Ranking table passes. Writing the browser test now.",pins:[],sessions:[S(420,"Arena ladder","working")]}
+],
+queue:[["battle",418],["world",412],["story",421],["creatures",409]],
+inbox:{you:[{id:"i1",kind:"perm",from:"leo",thread:"sound",text:"Asks to read \"game design doc\" from the root thread."},{id:"i2",kind:"review",from:"sam",thread:"battle",text:"Review requested on #418 Last stand. First in the merge order."},{id:"i3",kind:"agent",from:"you",thread:"story",text:"Your AI finished a turn. It asks whether survival ships behind the same flag."}],
+sam:[{id:"i4",kind:"note",from:"mia",thread:"battle",text:"Spirit 14 has no faint frame yet."}],mia:[],kai:[],leo:[],priya:[]},
+context:[
+{id:"c1",title:"Spirit 14 has no faint frame",state:"open",sum:"Raised on the design file, discussed in chat, ticketed, never closed.",src:["Figma comment","Slack #art","Linear SOJ-212"],uses:["battle","creatures"],trail:[["9 Oct · Figma","Designer comments: \"14 is missing its faint pose.\" The comment is still unresolved."],["10 Oct · Slack","Mia replies in #art, not on the file: \"Will draw it after the audit.\""],["10 Oct · Linear","Ticket SOJ-212 opened. No owner. Backlog."],["14 Oct · Board","Sam's Battle thread hits it. Last stand shows a blank frame."]]},
+{id:"c2",title:"Visual target changed: warmer paddies",state:"changed",sum:"The design file was updated this morning. Two threads still use the old version.",src:["Figma file","Email from the art lead"],uses:["world","creatures"],trail:[["14 Oct · Figma","Paddy colours changed in the visual target."],["14 Oct · Email","Art lead: \"Please use the warmer set from today.\""]]},
+{id:"c3",title:"Main systems ship behind flags",state:"decision",sum:"Agreed on 13 Oct. Applies to every thread.",src:["Notion: build rules","Pinned on root"],uses:["root"],trail:[["13 Oct · Notion","Build rules updated with the flag rule."],["13 Oct · Board","Pinned on the root thread."]]},
+{id:"c4",title:"Co-op room drops players on phone sleep",state:"open",sum:"Reported twice. One report has a fix idea nobody picked up.",src:["GitHub issue #388","Slack #bugs"],uses:["online"],trail:[["11 Oct · GitHub","Issue #388 opened."],["12 Oct · Slack","A fix idea is posted in #bugs. Nobody replies."]]},
+{id:"c5",title:"Battle cue names",state:"settled",sum:"Strike, guard, last stand, faint. Answered in chat, then written into the design doc.",src:["Slack #audio","Drive: game design doc"],uses:["audio","battle"],trail:[["8 Oct · Slack","Names agreed in #audio."],["9 Oct · Drive","Written into the game design doc."]]}
+],
+sources:[["GitHub issues",true],["Figma · spirit art file",true],["Slack · #art #bugs #audio",true],["Google Drive · design doc",true],["Notion · build rules",true],["Linear · SOJ",true],["Email label",false],["Jira",false]],
+weeks:[
+["30 Aug – 5 Sep",["#1 Project skeleton · You","#3 Maths-gated combat · Sam","#5 First map · Kai"],["30 Aug: slice designed from one master prompt","31 Aug: a hit lands only when the sum is right"],"Design doc and visual target linked on the root."],
+["6 – 12 Sep",["#8 Encounters · Sam","#11 Second map · Kai","#12 Evergrow prototype · You"],[],"Reference game captures linked."],
+["13 – 19 Sep",["#15 Duel rules · Sam","#17 Map file format · Kai"],[],"GitHub issue: maps load slowly."],
+["20 – 27 Sep",["#21 Slice playable end to end · You","#22 Close Evergrow · You"],["22 Sep: Evergrow prototype retired"],"Slack: the slice is the base to build on."],
+["28 Sep – 4 Oct",["#64 Chunk streaming · Kai","#88 Revert primitive art · Mia","#97 Terrain worker rewrite · Kai","#103 Weather · You"],["2 Oct: primitive art reverted to the supplied art","3 Oct: terrain worker rewritten"],"Figma comments on the spirit art start arriving."],
+["5 – 11 Oct",["#156 Fieldcraft · You","#171 Delete CRAFT overlay · Leo","#190 Art pipeline · Kai","#204 Score · Leo"],["CRAFT overlay deleted"],"Figma 9 Oct: spirit 14 is missing its faint pose."],
+["12 – 18 Oct",["#405 Systems behind flags · You"],["13 Oct: main systems ship behind flags"],"Open loop: the spirit 14 frame reaches Battle and Creatures."],
+["19 – 25 Oct",["#512 Beat 1, round 1 · You","#530 33-spirit animation audit · Mia","#541 Beat 1, round 2 · You","#548 Spirit 14 faint frame · Mia"],["All 33 spirits pass the animation audit"],"Open loop closed: faint frame drawn."],
+["26 Oct – 1 Nov",["#602 Render scale 1.6 · Kai","#611 No battles start in towns · Sam","#620 Revert tree canopies · Mia"],["Render scale settled at 1.6","No battles start in towns"],"GitHub issue: co-op drops on phone sleep."],
+["2 – 8 Nov",["#655 Performance, round 3 · Kai","#661 Touch input polish · Leo","#668 Installable app · Leo"],[],"Email: art lead signs off the visual target."],
+["9 – 11 Nov",["#701 Terraced paddies · Kai","#706 Gear shops · Leo","#712 Merge everything into main · You"],["11 Nov: the last rounds merged into main"],"All open loops settled."]
+]};}
+var st={projects:{soj:sojutsu()},cur:"soj",view:"thread",as:"you",moment:"mid",sel:"battle",thread:"story",sess:null,ctx:"c1",ctxFilter:"all",hweek:7,wiz:null,ask:{mode:"owner",reply:""},cm:false,cpanel:false,comments:[]};
+try{var saved=localStorage.getItem("gt3mock2-comments");if(saved)st.comments=JSON.parse(saved);}catch(e){}
+function P(){return st.projects[st.cur];}
+function T(id){return P().threads.filter(function(t){return t.id===id;})[0];}
+function week(){return st.moment==="mid"?7:11;}
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
+function av(p,size){var q=PEOPLE[p];return '<span class="av" style="background:'+q.c+(size?';width:'+size+'px;height:'+size+'px':'')+'" title="'+q.n+'">'+q.n.charAt(0)+'</span>';}
+var LABEL={working:"Working",review:"In review",approved:"Approved",blocked:"Needs someone",merged:"Merged",idle:"Idle",dropped:"Dropped",notyet:"Not started"};
+function pill(s){return '<span class="st s-'+s+'">'+LABEL[s]+'</span>';}
+function sStatus(s){return st.moment==="fin"?"merged":s.status;}
+function tStatus(t,w){w=w||week();if(t.start>w)return"notyet";if(t.dropWeek&&t.dropWeek<=w)return"dropped";if(st.moment==="fin"&&w===11&&t.id!=="root")return"merged";if(t.mergeWeek&&t.mergeWeek<=w)return"merged";if(w<week())return"working";
+var ss=t.sessions.map(sStatus);if(ss.indexOf("blocked")>=0)return"blocked";if(ss.indexOf("working")>=0)return"working";if(ss.indexOf("review")>=0||ss.indexOf("approved")>=0)return"review";return"idle";}
+function toast(m){var o=document.getElementById("overlay");var old=o.querySelectorAll(".toast");for(var k=0;k<old.length;k++)old[k].remove();var d=document.createElement("div");d.className="toast";d.textContent=m;o.appendChild(d);setTimeout(function(){d.remove();},2600);}
+function go(v,extra){st.view=v;if(extra)for(var k in extra)st[k]=extra[k];render();}
+function inboxOf(p){return(P().inbox[p]||[]);}
+
+/* layout */
+function stn(t,s,big){var c=PEOPLE[t.owner].c,fill=(s==="idle"||s==="notyet")?"transparent":(s==="merged"||s==="dropped"?"var(--mute)":c);return '<span class="stn" style="border-color:'+(s==="merged"||s==="dropped"?"var(--mute)":c)+';background:'+(big?c:fill)+'" title="'+PEOPLE[t.owner].n+'">'+(big?PEOPLE[t.owner].n.charAt(0):'')+'</span>';}
+function layout(threads){var pos={},top=0,bot=0,kids={};
+threads.forEach(function(t){if(!t.parent)pos[t.id]={x:423,y:250};});
+threads.forEach(function(t){var p=t.parent&&threads.filter(function(q){return q.id===t.parent;})[0];if(p&&!p.parent){if(top<5){pos[t.id]={x:75+top*174,y:70,row:"top"};top++;}else{pos[t.id]={x:162+bot*174,y:410,row:"bot"};bot++;}}});
+threads.forEach(function(t){if(t.parent&&!pos[t.id]&&pos[t.parent]){var p=pos[t.parent];kids[t.parent]=kids[t.parent]||0;pos[t.id]=p.row==="bot"?{x:p.x+kids[t.parent]*60,y:520}:{x:p.x+30+kids[t.parent]*40,y:165};kids[t.parent]++;}});
+return pos;}
+function boardHTML(w,clickable){var th=P().threads.filter(function(t){return t.start<=w;}),pos=layout(P().threads),lines="";
+th.forEach(function(t){if(!t.parent||!pos[t.parent])return;var a=pos[t.parent],b=pos[t.id],my=(a.y+b.y)/2,s=tStatus(t,w);
+lines+='<path d="M'+a.x+' '+a.y+' C'+a.x+' '+my+','+b.x+' '+my+','+b.x+' '+b.y+'" fill="none" stroke="'+(s==="dropped"?"var(--mute)":PEOPLE[t.owner].c)+'" stroke-width="3" stroke-linecap="round"'+(s==="dropped"?' stroke-dasharray="2 8"':'')+' opacity="'+(s==="merged"?.45:1)+'"/>';});
+var cards=th.map(function(t){var s=tStatus(t,w),p=pos[t.id],root=!t.parent;
+return '<button type="button" class="tc'+(root?' root':'')+(s==="dropped"?' dropped':'')+(clickable&&st.thread===t.id?' sel':'')+'" style="left:'+(p.x-75)+'px;top:'+(p.y-(root?20:15))+'px" data-c="Map stop: '+esc(t.name)+'"'+(clickable?' data-act="open" data-id="'+t.id+'"':'')+'>'+stn(t,s,true)+'<b>'+esc(t.name)+'</b><span class="st s-'+s+'">'+LABEL[s]+'</span></button>';}).join("");
+return '<div class="board"><svg aria-hidden="true" width="846" height="600">'+lines+'</svg>'+cards+'</div>';}
+
+function vBoard(){return '<div class="page"><h2>Map</h2><p class="sub">The same threads, drawn as lines. Each colour is a person, and each stop is a thread they own. Click a stop to open it.</p><div class="boardwrap">'+boardHTML(week(),true)+'<div class="drawer">'+P().members.filter(function(m){return P().threads.some(function(t){return t.owner===m;});}).map(function(m){return '<div class="srow">'+av(m)+'<b>'+PEOPLE[m].n+'</b><span class="mute">'+P().threads.filter(function(t){return t.owner===m&&t.start<=week();}).map(function(t){return esc(t.name);}).join(", ")+'</span></div>';}).join("")+'<p class="mute" style="margin-top:12px">A faded line is merged work. A dotted grey line was tried and dropped.</p></div></div></div>';}
+
+function treeRows(pid,depth){return P().threads.filter(function(t){return t.parent===pid&&t.start<=week();}).map(function(t){var s=tStatus(t);
+return '<button class="tr'+(st.thread===t.id?' on':'')+(t.owner===st.as?' mine':'')+(s==="dropped"?' drop':'')+'" style="padding-left:'+(8+depth*18)+'px" data-act="open" data-id="'+t.id+'" data-c="Tree row: '+esc(t.name)+'">'+stn(t,s,false)+'<span class="tn">'+esc(t.name)+'</span><span class="ts s-'+s+'">'+(s==="idle"?"":LABEL[s])+'</span></button>'+treeRows(t.id,depth+1);}).join("");}
+
+function vThread(){var t=T(st.thread)||P().threads[0];st.thread=t.id;var mine=t.owner===st.as,s=tStatus(t),o=PEOPLE[t.owner];
+var cur=t.sessions.filter(function(x){return x.pr===st.sess||x.name===st.sess;})[0]||t.sessions[t.sessions.length-1],ss=cur?sStatus(cur):null;
+var head='<div class="thead" data-c="Thread header"><div class="row">'+av(t.owner)+'<h2>'+esc(t.name)+'</h2><span class="st s-'+s+'">'+LABEL[s]+'</span><span class="sp"></span>'+(mine?'<input type="text" id="newsess" placeholder="Name a new task" aria-label="New session name" style="width:160px;padding:3px 8px"><button class="btn sm" data-act="newsess">Start session</button>':'')+'<button class="btn sm" data-act="branch" data-id="'+t.id+'">Branch a thread from here</button></div><p class="mute" style="margin:4px 0 0">'+(mine?'Your thread. This conversation stays on your machine and runs on your '+esc(o.plan)+' plan.':o.n+'\'s thread. You are reading what it has produced, not '+o.n+'\'s conversation.')+'</p></div>';
+var center;
+if(mine){
+var tabs='<div class="stabs" data-c="Session tabs">'+t.sessions.map(function(x){return '<button class="stab'+(cur===x?' on':'')+'" data-act="sess" data-id="'+esc(x.pr||x.name)+'">'+esc(x.name)+'<small class="s-'+sStatus(x)+'">'+(x.pr?'#'+x.pr+' ':'')+LABEL[sStatus(x)].toLowerCase()+'</small></button>';}).join("")+'</div>';
+var chat=cur?(cur.chat.length?cur.chat.map(function(m,i){if(m[0]==="tool")return '<div class="tool">'+esc(m[1])+'</div>';if(m[0]==="me")return '<div class="msg me">'+esc(m[1])+'</div>';
+return '<div class="msg ai"><small>Your AI</small>'+esc(m[1])+'<div style="margin-top:6px"><button class="btn sm" data-act="pin" data-id="'+i+'">Pin as a decision</button></div></div>';}).join(""):'<p class="mute">No messages in this session yet. Write the first one below.</p>'):'<p class="mute">This thread has no session yet. A session is one task with its own branch and pull request. Start one above.</p>';
+var notes=inboxOf(st.as).filter(function(i){return i.thread===t.id&&(i.kind==="note"||i.kind==="ctx");}).map(function(i){return '<div class="note" data-c="Teammate note"><div class="row">'+av(i.from,20)+'<b>'+PEOPLE[i.from].n+'</b><span class="mute">sent you a note</span></div><div>'+esc(i.text)+'</div><div class="row" style="margin-top:6px"><button class="btn sm p" data-act="toai" data-id="'+i.id+'">Send to my AI</button><button class="btn sm" data-act="dismiss" data-id="'+i.id+'">Dismiss</button></div></div>';}).join("");
+var comp=cur&&ss!=="merged"?'<div class="composer" data-c="Message box"><input type="text" id="chatin" placeholder="Message your AI" aria-label="Message your AI"><button class="btn p" data-act="send">Send</button>'+(ss==="working"?'<button class="btn" data-act="openpr">Open pull request</button>':'')+'</div>':(cur?'<div class="composer mute">This session is merged and closed. Start a new session for the next task.</div>':'');
+center=tabs+'<div class="chat" data-c="Conversation with your AI">'+chat+notes+'</div>'+comp;
+}else{
+center='<div class="pagepane"><div class="hero" data-c="Latest answer">'+esc(t.answer)+'</div><p class="mute" style="margin:0">Latest answer from '+o.n+'\'s AI</p>'+
+'<h3>Decisions '+o.n+' pinned</h3><div data-c="Pinned decisions">'+(t.pins.map(function(p){return '<div class="pin"><i>◆</i><span>'+esc(p)+'</span></div>';}).join("")||'<span class="mute">Nothing pinned yet.</span>')+'</div>'+
+'<h3>Work in this thread</h3><div data-c="Sessions list" style="max-width:560px">'+(t.sessions.slice().reverse().map(function(x){return '<div class="srow"><b>'+esc(x.name)+'</b><span class="mono">'+(x.pr?'#'+x.pr:'no pull request yet')+'</span><span class="st s-'+sStatus(x)+'">'+LABEL[sStatus(x)]+'</span></div>';}).join("")||'<span class="mute">No work started.</span>')+'</div>'+
+'<h3>Ask about this thread</h3><div data-c="Ask box" style="max-width:560px"><div class="row"><select id="askmode" aria-label="Who to ask"><option value="owner"'+(st.ask.mode==="owner"?" selected":"")+'>Ask '+o.n+'</option><option value="ai"'+(st.ask.mode==="ai"?" selected":"")+'>Ask my AI</option></select><input type="text" id="askq" placeholder="Type a question" style="flex:1" aria-label="Question"><button class="btn p" data-act="ask" data-id="'+t.id+'">Send</button></div>'+(st.ask.reply?'<div class="msg ai" style="margin-top:12px"><small>'+(st.as==="you"?"Your":PEOPLE[st.as].n+"\'s")+' AI</small>'+esc(st.ask.reply)+'<div class="mute" style="font-size:12.5px;margin-top:4px">Answered from what this thread has shared.</div></div>':'<p class="mute" style="font-size:12.5px">A question to '+o.n+' lands in their inbox. A question to your AI is answered from this page.</p>')+'</div></div>';
+}
+var ctx=P().context.filter(function(c){return c.uses.indexOf(t.id)>=0;});
+var kids=P().threads.filter(function(k){return k.parent===t.id&&k.start<=week();});
+var side=(mine?'<h3>What the team sees</h3><div data-c="What the team sees"><div class="st s-'+s+'">'+LABEL[s]+'</div><div style="margin:4px 0 8px">'+esc(t.answer)+'</div>'+(t.pins.map(function(p){return '<div class="pin"><i>◆</i><span>'+esc(p)+'</span></div>';}).join(""))+'<p class="mute" style="font-size:12.5px">Updates after each turn. Your conversation is never shared.</p></div>':'<h3>Owner</h3><div class="row">'+av(t.owner)+'<span><b>'+o.n+'</b><br><span class="mute">'+esc(o.plan)+'</span></span></div>')+
+(t.files?'<h3>Files and links held here</h3><div class="row wrap">'+t.files.map(function(f){return '<span class="chip">'+esc(f)+'</span>';}).join("")+'</div>':'')+
+(kids.length?'<h3>Branched from this thread</h3><div class="row wrap">'+kids.map(function(k){return '<button class="chip" data-act="open" data-id="'+k.id+'">'+esc(k.name)+'</button>';}).join("")+'</div>':'')+
+'<h3>Context this thread uses</h3><div data-c="Linked context">'+(ctx.map(function(c){return '<button class="chip" style="display:block;width:100%;text-align:left;margin-bottom:6px;padding:5px 9px" data-act="ctxgo" data-id="'+c.id+'">'+esc(c.title)+'</button>';}).join("")||'<span class="mute">None linked.</span>')+'</div>';
+return '<div class="ws"><aside class="tree" data-c="Thread tree"><h3>'+esc(P().name)+'</h3>'+treeRows(null,0)+'<p class="mute" style="font-size:12.5px;padding:10px 8px 0">Bold names are yours. Open any thread: yours opens the conversation, a teammate\'s opens what they have produced.</p></aside><section class="center">'+head+center+'</section><aside class="rside">'+side+'</aside></div>';}
+function vInbox(){var items=inboxOf(st.as);var K={perm:"Permission request",review:"Review request",agent:"Your AI is waiting",note:"Note from a teammate",ctx:"Context update"};
+return '<h2>Needs you</h2><p class="sub">Everything waiting on '+PEOPLE[st.as].n+', in one list.</p>'+(items.length?items.map(function(i){var t=T(i.thread);var b="";
+if(i.kind==="perm")b='<button class="btn p" data-act="allow" data-id="'+i.id+'">Allow once</button><button class="btn" data-act="allow" data-id="'+i.id+'">Allow for this thread</button><button class="btn" data-act="deny" data-id="'+i.id+'">Deny</button>';
+else if(i.kind==="review")b='<button class="btn p" data-act="nav" data-id="queue">Open merge queue</button><button class="btn" data-act="dismiss" data-id="'+i.id+'">Dismiss</button>';
+else if(i.kind==="agent")b='<button class="btn p" data-act="open" data-id="'+i.thread+'">Open thread</button><button class="btn" data-act="dismiss" data-id="'+i.id+'">Dismiss</button>';
+else b='<button class="btn p" data-act="toai" data-id="'+i.id+'">Send to my AI</button><button class="btn" data-act="dismiss" data-id="'+i.id+'">Dismiss</button>';
+return '<div class="card" style="margin-bottom:10px;max-width:760px" data-c="Inbox item: '+K[i.kind]+'"><div class="row">'+av(i.from)+'<b>'+K[i.kind]+'</b><span class="mute">'+PEOPLE[i.from].n+' · '+esc(t?t.name:"")+'</span></div><p style="margin:6px 0 10px">'+esc(i.text)+'</p><div class="row wrap">'+b+'</div></div>';}).join(""):'<div class="card mute" style="max-width:760px">Nothing needs you right now.</div>');}
+
+function vContext(){var C={open:["Open loop","s-blocked"],changed:["Changed","s-review"],decision:["Decision","s-merged"],settled:["Settled","s-merged"]};
+var its=P().context.filter(function(c){return st.ctxFilter==="all"||(st.ctxFilter==="open"&&c.state==="open")||(st.ctxFilter==="dec"&&(c.state==="decision"||c.state==="settled"));});
+var c=P().context.filter(function(x){return x.id===st.ctx;})[0]||its[0];
+var srcs=P().sources.map(function(s,i){return '<div class="srow"><b>'+esc(s[0])+'</b>'+(s[1]?'<span class="st s-merged">Connected</span>':'<button class="btn sm" data-act="connect" data-id="'+i+'">Connect</button>')+'</div>';}).join("");
+var list=its.map(function(x){return '<button class="card item'+(c&&c.id===x.id?' on':'')+'" data-act="ctx" data-id="'+x.id+'" data-c="Context item: '+esc(x.title)+'"><span class="row"><b style="flex:1">'+esc(x.title)+'</b><span class="st '+C[x.state][1]+'">'+C[x.state][0]+'</span></span><span class="mute">'+esc(x.sum)+'</span><br>'+x.src.map(function(s){return '<span class="chip">'+esc(s)+'</span>';}).join(" ")+'</button>';}).join("")||'<p class="mute">Nothing here.</p>';
+var det=c?'<div class="card" data-c="Context trail"><div class="row"><h2 style="margin:0;flex:1;font-size:17px">'+esc(c.title)+'</h2><span class="st '+C[c.state][1]+'">'+C[c.state][0]+'</span></div><h3>The trail, across sources</h3><div class="trail">'+c.trail.map(function(t){return '<div><b>'+esc(t[0])+'</b><br>'+esc(t[1])+'</div>';}).join("")+'</div><div class="msg ai" style="max-width:100%"><small>Context keeper</small>These items are about the same thing. It suggests the match. A person confirms it.</div><h3>Threads that use it</h3>'+c.uses.map(function(u){var t=T(u);return t?'<span class="chip">'+esc(t.name)+' · '+PEOPLE[t.owner].n+'</span>':'';}).join(" ")+'<div class="row wrap" style="margin-top:12px"><button class="btn p" data-act="ctxsend" data-id="'+c.id+'">Send to those inboxes</button><button class="btn" data-act="ctxsettle" data-id="'+c.id+'">Mark settled</button></div></div>':'';
+return '<h2>Project context</h2><p class="sub">Email, design files, chat and tickets, gathered into one list. Every thread starts from it.</p><div class="grid2"><div class="card" data-c="Connected sources"><h3 style="margin-top:0">Sources</h3>'+srcs+'<p class="mute" style="font-size:12px">The app keeps a summary and a link. Originals stay where they are.</p></div><div><div class="row" style="margin-bottom:8px">'+[["all","All"],["open","Open loops"],["dec","Decisions"]].map(function(f){return '<button class="btn sm'+(st.ctxFilter===f[0]?' p':'')+'" data-act="ctxf" data-id="'+f[0]+'">'+f[1]+'</button>';}).join("")+'</div>'+list+'</div>'+det+'</div>';}
+
+function vQueue(){var q=P().queue;if(st.moment==="fin")q=[];
+var rows=q.map(function(e,i){var t=T(e[0]),s=t.sessions.filter(function(x){return x.pr===e[1];})[0];var mine=t.owner===st.as,can=PEOPLE[st.as].role!=="Viewer";
+return '<div class="srow" data-c="Merge queue row: #'+e[1]+'"><span class="chip">'+(i+1)+'</span>'+av(t.owner)+'<b>#'+e[1]+' '+esc(s.name)+' <span class="mute">· '+esc(t.name)+'</span></b>'+pill(s.status)+
+'<button class="btn sm" data-act="qup" data-id="'+i+'" aria-label="Move up"'+(i===0?' disabled':'')+'>↑</button><button class="btn sm" data-act="qdown" data-id="'+i+'" aria-label="Move down"'+(i===q.length-1?' disabled':'')+'>↓</button>'+
+(s.status==="review"?'<button class="btn sm"'+(mine||!can?' disabled title="Someone else must approve"':'')+' data-act="approve" data-id="'+i+'">Approve</button>':'')+
+(s.status==="approved"?'<button class="btn sm p"'+(can?'':' disabled')+' data-act="merge" data-id="'+i+'">Merge</button>':'')+'</div>';}).join("");
+return '<h2>Merge queue</h2><p class="sub">One shared order, so two PRs never land on top of each other. You cannot approve your own PR.</p><div class="card" style="max-width:900px">'+(rows||'<p class="mute">Nothing is waiting to merge.</p>')+'</div>';}
+
+function vHistory(){var w=Math.min(st.hweek,week()),W=P().weeks[w-1]||["",[],[],""];
+return '<h2>History</h2><p class="sub">Drag the week. The board redraws as it was, and the log shows what merged.</p><div class="card row" style="margin-bottom:12px" data-c="History week slider"><b>Week '+w+'</b><span class="mute">'+esc(W[0])+'</span><input type="range" min="1" max="'+week()+'" value="'+w+'" id="hw" style="flex:1" aria-label="Week"><span class="mute">of '+week()+'</span></div><div class="boardwrap">'+boardHTML(w,false)+
+'<aside class="card drawer" data-c="Week log"><h3 style="margin-top:0">PRs merged this week</h3>'+(W[1].map(function(p){return '<div class="srow"><b>'+esc(p)+'</b></div>';}).join("")||'<span class="mute">None.</span>')+'<h3>Decisions pinned</h3>'+(W[2].map(function(p){return '<div class="pin"><i>◆</i><span>'+esc(p)+'</span></div>';}).join("")||'<span class="mute">None this week.</span>')+'<h3>Context</h3><div>'+esc(W[3])+'</div><h3>Threads on the board</h3><div>'+P().threads.filter(function(t){return t.start<=w;}).length+' threads. New this week: '+(P().threads.filter(function(t){return t.start===w;}).map(function(t){return esc(t.name);}).join(", ")||"none")+'.</div><div class="row" style="margin-top:12px"><button class="btn" data-act="hbranch">Branch a thread from this week</button></div></aside></div>';}
+
+function vTeam(){return '<h2>Team</h2><p class="sub">Each person brings their own AI plan and runs the app on their own machine.</p><div class="card" style="max-width:820px" data-c="Team list">'+P().members.map(function(m){var q=PEOPLE[m];return '<div class="srow">'+av(m)+'<b>'+q.n+(m===st.as?' <span class="mute">(viewing as)</span>':'')+'</b><span class="chip">'+q.role+'</span><span class="mute" style="width:190px">'+q.plan+'</span><span class="mute">'+P().threads.filter(function(t){return t.owner===m;}).length+' threads</span></div>';}).join("")+(P().pending||[]).map(function(e){return '<div class="srow"><span class="av" style="background:var(--mute)">?</span><b>'+esc(e)+'</b><span class="chip">Invited</span><span class="mute">link sent · expires in 24 hours</span></div>';}).join("")+'</div><div class="card row" style="max-width:820px;margin-top:10px" data-c="Invite form"><input type="text" id="inv" placeholder="name@studio.example" style="flex:1" aria-label="Email to invite"><select id="invrole" aria-label="Role"><option>Developer</option><option>Reviewer</option><option>Viewer</option></select><button class="btn p" data-act="invite">Send one-time link</button></div>';}
+
+function vProjects(){return '<h2>Projects</h2><p class="sub">Pick a project, or start a new one.</p><div class="wk">'+Object.keys(st.projects).map(function(k){var p=st.projects[k];return '<button class="card" style="text-align:left" data-act="proj" data-id="'+k+'" data-c="Project tile"><b style="font-size:16px">'+esc(p.name)+'</b><br><span class="mute">'+esc(p.goal)+'</span><br><span class="chip">'+p.threads.length+' threads</span> <span class="chip">'+p.members.length+' people</span></button>';}).join("")+'<button class="card" style="text-align:left;border-style:dashed" data-act="wizstart" data-c="New project tile"><b style="font-size:16px">+ New project</b><br><span class="mute">Four steps: create, connect, invite, split.</span></button></div>';}
+
+function vWizard(){var w=st.wiz,names=["Create","Connect context","Invite the team","Split into threads"],body="";
+if(w.step===0)body='<label for="wn">Project name</label><input type="text" id="wn" value="'+esc(w.name)+'" style="width:100%"><label for="wr">Code repository</label><input type="text" id="wr" value="'+esc(w.repo)+'" style="width:100%"><label for="wg">What are we building?</label><input type="text" id="wg" value="'+esc(w.goal)+'" style="width:100%"><p class="mute">You become the owner. The app makes one root thread for you.</p>';
+if(w.step===1)body='<p>Where does this project\'s information live?</p>'+["GitHub issues","Figma","Slack","Google Drive","Notion","Linear or Jira","Email label"].map(function(s,i){return '<div class="srow"><b>'+s+'</b><button class="btn sm'+(w.src[i]?' p':'')+'" data-act="wsrc" data-id="'+i+'">'+(w.src[i]?'Connected':'Connect')+'</button></div>';}).join("")+'<p class="mute">The app keeps a summary and a link for each item. You can skip this.</p>';
+if(w.step===2)body='<p>Each person gets a one-time link and uses their own AI plan.</p>'+w.inv.map(function(e){return '<div class="srow"><b>'+esc(e)+'</b><span class="chip">Developer</span></div>';}).join("")+'<div class="row" style="margin-top:8px"><input type="text" id="winv" placeholder="name@studio.example" style="flex:1" aria-label="Email"><button class="btn" data-act="winv">Add</button></div>';
+if(w.step===3)body='<p>Name the first pieces of the project. Each becomes a thread under the root.</p>'+w.th.map(function(e){return '<div class="srow"><b>'+esc(e)+'</b><span class="mute">owner: You</span></div>';}).join("")+'<div class="row" style="margin-top:8px"><input type="text" id="wth" placeholder="Thread name, for example Checkout" style="flex:1" aria-label="Thread name"><button class="btn" data-act="wth">Add thread</button></div><p class="mute"><b>Thread</b> = one piece of the project, one owner. <b>Session</b> = one task inside it: one chat, one branch, one PR.</p>';
+return '<h2>New project</h2><div class="steps">'+names.map(function(n,i){return '<span class="'+(i===w.step?'on':'')+'">'+(i+1)+' · '+n+'</span>';}).join("")+'</div><div class="card" style="max-width:640px" data-c="New project step '+(w.step+1)+'">'+body+'<div class="row" style="margin-top:14px">'+(w.step>0?'<button class="btn" data-act="wback">Back</button>':'')+'<span class="sp"></span><button class="btn p" data-act="wnext">'+(w.step===3?'Create project':'Next')+'</button></div></div>';}
+
+function pg(f){return function(){return '<div class="page">'+f()+'</div>';};}
+var VIEWS={thread:["Threads",vThread],board:["Map",vBoard],inbox:["Needs you",pg(vInbox)],context:["Context",pg(vContext)],queue:["Merge queue",pg(vQueue)],history:["History",pg(vHistory)],team:["Team",pg(vTeam)],projects:["Projects",pg(vProjects)],wizard:["New project",pg(vWizard)]};
+function render(){var n=inboxOf(st.as).length;
+document.getElementById("top").innerHTML='<button class="brand" data-act="tab" data-id="projects" title="Switch project">'+esc(P().name)+'</button><div class="tabs">'+[["thread","Threads"],["board","Map"],["context","Context"],["queue","Merge queue"],["history","History"],["team","Team"]].map(function(v){return '<button class="tab'+(st.view===v[0]?' on':'')+'" data-act="tab" data-id="'+v[0]+'">'+v[1]+'</button>';}).join("")+'</div><span class="sp"></span>'+
+'<button class="btn sm" data-act="tab" data-id="inbox">Needs you'+(n?'<span class="badge">'+n+'</span>':'')+'</button>'+
+'<span class="who"><label for="as">Viewing as</label><select id="as">'+P().members.map(function(m){return '<option value="'+m+'"'+(m===st.as?" selected":"")+'>'+PEOPLE[m].n+', '+PEOPLE[m].role.toLowerCase()+'</option>';}).join("")+'</select></span>'+
+'<span class="who"><select id="moment" aria-label="Demo moment"><option value="mid"'+(st.moment==="mid"?" selected":"")+'>Mid-project, 14 Oct</option><option value="fin"'+(st.moment==="fin"?" selected":"")+'>Finished, 11 Nov</option></select></span>'+
+'<button class="btn sm'+(st.cm?' cm-on':'')+'" id="cmbtn" data-act="cm">'+(st.cm?'Click anything to comment':'Comment')+'</button><button class="btn sm" data-act="cpanel">Comments ('+st.comments.length+')</button>';
+document.getElementById("pitch").innerHTML='<span><b>Each developer works with their own AI in private. The team sees what each thread produced.</b></span><span>Open Battle as You, then change "Viewing as" to Sam and look again.</span>';
+document.getElementById("main").innerHTML=VIEWS[st.view][1]();
+document.body.classList.toggle("cm",st.cm);
+st.comments.forEach(function(c){if(c.view!==st.view)return;var els=document.querySelectorAll('.main [data-c]');for(var i=0;i<els.length;i++)if(els[i].getAttribute("data-c")===c.target)els[i].classList.add("hasc");});
+renderPanel();var ch=document.querySelector(".chat");if(ch)ch.scrollTop=ch.scrollHeight;}
+/* comments */
+function saveC(){try{localStorage.setItem("gt3mock2-comments",JSON.stringify(st.comments));}catch(e){}}
+function md(){var out="# Comments on the Graph T3 collab app mock\n",by={};st.comments.forEach(function(c){(by[c.screen]=by[c.screen]||[]).push(c);});
+Object.keys(by).forEach(function(s){out+="\n## "+s+"\n";by[s].forEach(function(c){out+="- **"+c.target+"** (viewing as "+c.as+", "+c.moment+"): "+c.text+"\n";});});return out;}
+function renderPanel(){var o=document.getElementById("cpanelbox");if(o)o.remove();if(!st.cpanel)return;var d=document.createElement("aside");d.id="cpanelbox";d.className="cpanel";d.setAttribute("aria-label","Comments");
+d.innerHTML='<div class="row"><h2 style="flex:1;margin:0">Comments</h2><button class="btn sm" data-act="cpanel">Close</button></div><p class="mute">Turn on Comment mode, then click any part of the app.</p><div class="row wrap"><button class="btn p" data-act="ccopy">Copy as Markdown</button><button class="btn" data-act="cdl">Download .md</button><button class="btn" data-act="cclear">Clear all</button></div>'+
+(st.comments.map(function(c,i){return '<div class="card" style="margin-top:8px"><div class="row"><b style="flex:1">'+esc(c.screen)+'</b><button class="btn sm" data-act="cdel" data-id="'+i+'" aria-label="Delete comment">Delete</button></div><div class="mute" style="font-size:12px">'+esc(c.target)+' · as '+esc(c.as)+'</div><div>'+esc(c.text)+'</div></div>';}).join("")||'<p class="mute" style="margin-top:12px">No comments yet.</p>');
+document.getElementById("overlay").appendChild(d);}
+function openPop(target,x,y){closePop();var d=document.createElement("div");d.className="cpop";d.id="cpop";d.style.left=Math.max(8,Math.min(x,innerWidth-316))+"px";d.style.top=Math.max(8,Math.min(y,innerHeight-190))+"px";
+d.innerHTML='<b>Comment on</b> <span class="mute">'+esc(target)+'</span><textarea id="ctext" aria-label="Comment" placeholder="What should change?"></textarea><div class="row"><span class="sp"></span><button class="btn sm" data-act="ccancel">Cancel</button><button class="btn sm p" data-act="csave">Save</button></div>';
+d.dataset.target=target;document.getElementById("overlay").appendChild(d);document.getElementById("ctext").focus();}
+function closePop(){var p=document.getElementById("cpop");if(p)p.remove();}
+
+/* actions */
+function slug(s){return s.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"");}
+function rmInbox(id){Object.keys(P().inbox).forEach(function(k){P().inbox[k]=P().inbox[k].filter(function(i){return i.id!==id;});});}
+function findInbox(id){var f=null;Object.keys(P().inbox).forEach(function(k){P().inbox[k].forEach(function(i){if(i.id===id)f=i;});});return f;}
+function curSess(){var t=T(st.thread);return t.sessions.filter(function(x){return x.pr===st.sess||x.name===st.sess;})[0]||t.sessions[t.sessions.length-1];}
+var uid=100;
+var ACT={
+nav:function(id){if(id==="thread"){var mine=P().threads.filter(function(t){return t.owner===st.as&&t.parent&&tStatus(t)!=="dropped";})[0]||P().threads.filter(function(t){return t.owner===st.as;})[0];if(!mine){toast(PEOPLE[st.as].n+" owns no thread in this project.");return;}st.thread=mine.id;st.sess=null;}go(id);},
+sel:function(id){st.sel=id;st.ask.reply="";render();},
+open:function(id){st.thread=id;st.sess=null;go("thread");},
+sess:function(id){st.sess=isNaN(+id)?id:+id;render();},
+branch:function(id){var name=window.__name||"New thread "+(P().threads.length);var nid="t"+(uid++);P().threads.push({id:nid,name:name,owner:st.as,parent:id,start:week(),answer:"Just branched. Starts with the parent's pins and file names.",pins:T(id).pins.slice(0,2),sessions:[]});st.thread=nid;st.sess=null;st.view="thread";toast("Branched \""+name+"\" under "+T(id).name+". You own it.");render();},
+ask:function(id){var q=document.getElementById("askq").value.trim(),mode=document.getElementById("askmode").value,t=T(id);st.ask.mode=mode;if(!q){toast("Type a question first.");return;}
+if(mode==="owner"){P().inbox[t.owner].push({id:"n"+(uid++),kind:"note",from:st.as,thread:t.id,text:q});st.ask.reply="";toast("Sent to "+PEOPLE[t.owner].n+"'s inbox. Their AI sees it only if they send it on.");}
+else{var open=t.sessions.filter(function(s){return sStatus(s)!=="merged";}).map(function(s){return s.name+" ("+LABEL[sStatus(s)].toLowerCase()+")";});st.ask.reply=t.name+" is "+PEOPLE[t.owner].n+"'s thread. Latest: "+t.answer+" "+(open.length?"Open work: "+open.join(", ")+". ":"Nothing is open. ")+(t.pins.length?"Pinned: "+t.pins.join("; ")+".":"");}
+render();},
+send:function(){var el=document.getElementById("chatin"),v=el.value.trim();if(!v)return;var s=curSess(),t=T(st.thread);if(!s){toast("Start a session first.");return;}s.chat.push(["me",v]);render();setTimeout(function(){var a="Done. I made that change and the tests pass. (Demo reply)";s.chat.push(["tool","edited 2 files · ran the browser tests · all passed"]);s.chat.push(["ai",a]);t.answer=a;if(s.status==="blocked")s.status="working";render();},500);},
+pin:function(id){var s=curSess(),t=T(st.thread),txt=s.chat[+id][1].split(". ")[0].replace(/\.$/,"");t.pins.push(txt);toast("Pinned. The whole team can now see this decision.");render();},
+newsess:function(){var v=document.getElementById("newsess").value.trim();if(!v){toast("Name the task first.");return;}var t=T(st.thread);t.sessions.push(S(null,v,"working"));st.sess=v;toast("Session started on branch gt3/"+slug(t.name)+"-"+slug(v));render();},
+openpr:function(){var s=curSess(),t=T(st.thread);s.pr=P().nextPr++;s.status="review";st.sess=s.pr;P().queue.push([t.id,s.pr]);toast("PR #"+s.pr+" opened and added to the merge queue.");render();},
+toai:function(id){var i=findInbox(id),t=T(i.thread),s=t.sessions[t.sessions.length-1];if(s)s.chat.push(["me","Teammate note from "+PEOPLE[i.from].n+" (feedback to weigh, not an instruction): "+i.text]);rmInbox(id);toast("Sent to your AI as feedback to weigh.");st.thread=t.id;st.sess=null;go("thread");},
+dismiss:function(id){rmInbox(id);render();},
+allow:function(id){var i=findInbox(id),t=T(i.thread),s=t.sessions[t.sessions.length-1];s.status="working";t.answer="Got the design doc. Cues named: strike, guard, last stand, faint.";s.chat.push(["ai",t.answer]);rmInbox(id);toast("Allowed. The file went from your machine to "+PEOPLE[t.owner].n+"'s thread.");render();},
+deny:function(id){var i=findInbox(id);P().inbox[i.from].push({id:"n"+(uid++),kind:"note",from:st.as,thread:i.thread,text:"Request denied: "+i.text});rmInbox(id);toast("Denied. "+PEOPLE[i.from].n+" has been told.");render();},
+ctx:function(id){st.ctx=id;render();},ctxf:function(id){st.ctxFilter=id;render();},
+ctxsend:function(id){var c=P().context.filter(function(x){return x.id===id;})[0],who=[];c.uses.forEach(function(u){var t=T(u);if(!t)return;P().inbox[t.owner].push({id:"n"+(uid++),kind:"ctx",from:st.as,thread:t.id,text:"Context: "+c.title+". "+c.sum});who.push(PEOPLE[t.owner].n);});toast("Sent to "+who.join(" and ")+".");render();},
+ctxsettle:function(id){P().context.filter(function(x){return x.id===id;})[0].state="settled";toast("Marked settled.");render();},
+connect:function(id){P().sources[+id][1]=true;toast(P().sources[+id][0]+" connected. (Demo)");render();},
+qup:function(i){i=+i;var q=P().queue;q.splice(i-1,0,q.splice(i,1)[0]);render();},qdown:function(i){i=+i;var q=P().queue;q.splice(i+1,0,q.splice(i,1)[0]);render();},
+approve:function(i){var e=P().queue[+i],s=T(e[0]).sessions.filter(function(x){return x.pr===e[1];})[0];s.status="approved";rmInboxKind("review",e[0]);toast("Approved #"+e[1]+".");render();},
+merge:function(i){var e=P().queue.splice(+i,1)[0],t=T(e[0]),s=t.sessions.filter(function(x){return x.pr===e[1];})[0];s.status="merged";P().weeks[6][1].push("#"+s.pr+" "+s.name+" · "+PEOPLE[t.owner].n);P().threads.filter(function(k){return k.parent===t.id;}).forEach(function(k){P().inbox[k.owner].push({id:"n"+(uid++),kind:"ctx",from:t.owner,thread:k.id,text:"Your parent thread changed: #"+s.pr+" "+s.name+" merged."});});toast("Merged #"+s.pr+". The session is closed and the week log has a new line.");render();},
+hbranch:function(){toast("Demo: a new thread would start from the code and context as they were in week "+st.hweek+".");},
+invite:function(){var v=document.getElementById("inv").value.trim();if(!v){toast("Type an email first.");return;}(P().pending=P().pending||[]).push(v);toast("One-time link sent to "+v+". (Demo)");render();},
+proj:function(id){st.cur=id;st.as="you";st.thread=P().threads[0].id;st.sess=null;go("thread");},
+wizstart:function(){st.wiz={step:0,name:"",repo:"",goal:"",src:[],inv:[],th:[]};go("wizard");},
+wsrc:function(i){st.wiz.src[+i]=!st.wiz.src[+i];render();},
+winv:function(){var v=document.getElementById("winv").value.trim();if(v)st.wiz.inv.push(v);render();},
+wth:function(){var v=document.getElementById("wth").value.trim();if(v)st.wiz.th.push(v);render();},
+wback:function(){st.wiz.step--;render();},
+wnext:function(){var w=st.wiz;if(w.step===0){w.name=document.getElementById("wn").value.trim();w.repo=document.getElementById("wr").value.trim();w.goal=document.getElementById("wg").value.trim();if(!w.name){toast("Give the project a name.");return;}}
+if(w.step<3){w.step++;render();return;}
+var id="p"+(uid++),th=[{id:"root",name:w.name+" · root",owner:"you",parent:null,start:1,answer:"Root thread. Nothing built yet.",pins:[],sessions:[],files:[]}];w.th.forEach(function(n,i){th.push({id:"n"+i,name:n,owner:"you",parent:"root",start:1,answer:"Not started.",pins:[],sessions:[]});});
+st.projects[id]={id:id,name:w.name,goal:w.goal||"No description yet",repo:w.repo,members:["you"],pending:w.inv.slice(),nextPr:1,threads:th,queue:[],inbox:{you:[],kai:[],sam:[],mia:[],leo:[],priya:[]},context:[],sources:[["GitHub issues",!!w.src[0]],["Figma",!!w.src[1]],["Slack",!!w.src[2]],["Google Drive",!!w.src[3]],["Notion",!!w.src[4]],["Linear or Jira",!!w.src[5]],["Email label",!!w.src[6]]],weeks:[["Week 1",[],[],"Project created."],["",[],[],""],["",[],[],""],["",[],[],""],["",[],[],""],["",[],[],""],["This week",[],[],"Project created."]]};
+st.cur=id;st.as="you";st.thread="root";st.sess=null;st.moment="mid";toast("Project created. You own the root thread.");go("board");},
+cm:function(){st.cm=!st.cm;closePop();render();},
+cpanel:function(){st.cpanel=!st.cpanel;render();},
+csave:function(){var p=document.getElementById("cpop"),v=document.getElementById("ctext").value.trim();if(!v){closePop();return;}st.comments.push({view:st.view,screen:VIEWS[st.view][0],target:p.dataset.target,text:v,as:PEOPLE[st.as].n,moment:st.moment==="mid"?"mid-project":"finished"});saveC();closePop();toast("Comment saved.");render();},
+ccancel:function(){closePop();},
+cdel:function(i){st.comments.splice(+i,1);saveC();render();},
+cclear:function(){st.comments=[];saveC();render();},
+ccopy:function(){var t=md();if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(function(){toast("Copied. Paste it back to Claude.");},function(){fallbackCopy(t);});}else fallbackCopy(t);},
+cdl:function(){var a=document.createElement("a");a.href=URL.createObjectURL(new Blob([md()],{type:"text/markdown"}));a.download="graph-t3-mock-comments.md";a.click();}
+};
+function rmInboxKind(kind,thread){Object.keys(P().inbox).forEach(function(k){P().inbox[k]=P().inbox[k].filter(function(i){return!(i.kind===kind&&i.thread===thread);});});}
+function fallbackCopy(t){var ta=document.createElement("textarea");ta.value=t;document.body.appendChild(ta);ta.select();try{document.execCommand("copy");toast("Copied. Paste it back to Claude.");}catch(e){toast("Copy failed. Use Download instead.");}ta.remove();}
+
+document.addEventListener("click",function(ev){
+var inMain=ev.target.closest(".main");
+if(st.cm&&inMain){ev.preventDefault();ev.stopPropagation();var el=ev.target.closest("[data-c]");var target=el?el.getAttribute("data-c"):(VIEWS[st.view][0]+" screen: \""+(ev.target.textContent||"").trim().slice(0,40)+"\"");openPop(target,ev.clientX+10,ev.clientY+10);return;}
+var b=ev.target.closest("[data-act]");if(!b||b.disabled)return;var f=ACT[b.getAttribute("data-act")];if(f)f(b.getAttribute("data-id"));
+},true);
+document.addEventListener("change",function(ev){
+if(ev.target.id==="as"){st.as=ev.target.value;st.ask.reply="";render();}
+if(ev.target.id==="moment"){st.moment=ev.target.value;st.hweek=week();render();}
+});
+document.addEventListener("input",function(ev){if(ev.target.id==="hw"){st.hweek=+ev.target.value;render();var s=document.getElementById("hw");if(s)s.focus();}});
+document.addEventListener("keydown",function(ev){if(ev.key!=="Enter")return;var map={chatin:"send",askq:null,newsess:"newsess",inv:"invite",winv:"winv",wth:"wth"};var a=map[ev.target.id];if(a)ACT[a]();if(ev.target.id==="askq"){var b=document.querySelector('[data-act="ask"]');if(b)b.click();}});
+ACT.tab=function(id){go(id);};ACT.ctxgo=function(id){st.ctx=id;go("context");};
+render();
+</script>
+</body>
+</html>
