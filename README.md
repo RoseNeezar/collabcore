@@ -13,6 +13,25 @@ status, pull requests and the agent's latest line. Teammates see the cards updat
 - Drag cards around; everyone sees the move. The board still works when T3 Code isn't connected. You just can't
   launch or attach until it is.
 
+## How it works
+
+Each developer works in their own T3 Code. Every thread shows up as a card on one shared canvas, linked to the
+thread it is part of. This is the design mock the app is being built towards:
+
+![Design mock: threads as cards on a shared canvas, wired to context such as Notion, PDF, Figma and GitHub](docs/screenshots/design-mock.png)
+
+The mock shows the full idea. Context cards (Notion, files, Figma, Slack, GitHub) and sticky notes are designed
+but not built yet.
+
+What the app does today: thread cards with owner, goal, status and the agent's latest line, in a parent and child
+tree that everyone on the board sees live.
+
+![The CollabCore app: a board with four thread cards owned by two people](docs/screenshots/app-board.png)
+
+Select one of your own cards to edit its goal, open the thread in T3 Code, mark it done, or add a child thread.
+
+![The CollabCore app: side panel for a selected thread with Open in T3 Code](docs/screenshots/app-thread-panel.png)
+
 ## Install
 
 The desktop app is native (Rust and GPUI) and runs on Apple silicon Macs.
