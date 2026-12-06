@@ -1,9 +1,2 @@
 node_modules
-dist
-.data
-.t3-token
-test-results
-playwright-report
-dist-electron
-release
 .wrangler

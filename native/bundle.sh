@@ -3,8 +3,8 @@
 set -eu
 HERE="$(dirname "$0")"
 APP="$HERE/dist/CollabCore.app"
-# Keeps this machine's home path out of the shipped binary.
-RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo +1.100.1 build --release --manifest-path "$HERE/Cargo.toml"
+# Keeps this machine's home path out of the shipped binary and guarantees the automation feature is off.
+RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo +1.100.1 build --release --no-default-features --manifest-path "$HERE/Cargo.toml"
 /bin/rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$HERE/target/release/collabcore" "$APP/Contents/MacOS/CollabCore"
@@ -28,8 +28,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleExecutable</key><string>CollabCore</string>
   <key>CFBundleIconFile</key><string>icon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

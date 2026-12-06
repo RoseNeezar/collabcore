@@ -1,5 +1,5 @@
 // T3 Code over MCP (Streamable HTTP, JSON-RPC), its OAuth sign-in, and the bridge that turns threads into card facts.
-use crate::board::{Board, Latest, PrState, PullRequest, Run, T3Ref, ThreadCard, ThreadFacts};
+use crate::board::{Board, Latest, MAX_PRS, MAX_TITLE, PrState, PullRequest, Run, T3Ref, ThreadCard, ThreadFacts, is_https_url};
 use crate::store::{self, AuthState};
 use base64::Engine;
 use serde::Deserialize;
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -64,6 +64,94 @@ impl T3 {
         self.session.lock().unwrap().is_some()
     }
 
+    /// True once this data dir has started or completed OAuth with T3 Code (so prewarming WebKit won't touch an app
+    /// that has never connected).
+    pub fn has_connected_before(&self) -> bool {
+        let auth: AuthState = store::read(&self.data_dir, AUTH_FILE);
+        auth.client.is_some() || auth.tokens.is_some()
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.token().is_some()
+    }
+
+    /// False when T3 Code granted Read only: launching and messaging threads need orchestration:operate.
+    pub fn can_launch(&self) -> bool {
+        let auth: AuthState = store::read(&self.data_dir, AUTH_FILE);
+        auth.tokens.as_ref().and_then(|t| t.get("scope")?.as_str().map(|s| s.split(' ').any(|s| s == "orchestration:operate"))).unwrap_or(true)
+    }
+
+    /// True when something answers at T3 Code's address.
+    pub fn reachable(&self) -> bool {
+        self.agent.get(&format!("{}/.well-known/oauth-authorization-server", self.origin)).call().is_ok()
+    }
+
+    /// Subscribes to T3 Code's MCP SSE event streams using the existing OAuth Bearer token so thread status changes
+    /// (settled, needs input, input resolved) wake the bridge immediately instead of waiting for the 3 s poll.
+    pub fn watch_events(self: &Arc<Self>, wake: futures::channel::mpsc::UnboundedSender<()>, stop: Arc<AtomicBool>) {
+        for &event in &["thread.run_settled", "thread.needs_input", "thread.input_resolved"] {
+            let (t3, wake, stop) = (self.clone(), wake.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .timeout_connect(Some(Duration::from_secs(5)))
+                    .timeout_recv_response(Some(Duration::from_secs(10)))
+                    .timeout_recv_body(None)
+                    .build()
+                    .into();
+                while !stop.load(Ordering::Relaxed) {
+                    let Some(token) = t3.token() else {
+                        sleep_stop(&stop, 1000);
+                        continue;
+                    };
+                    let body = json!({
+                        "jsonrpc": "2.0", "id": 1, "method": "events/stream",
+                        "params": {
+                            "name": event,
+                            "cursor": Value::Null,
+                            "heartbeatMs": 30000,
+                            "arguments": { "includeSubagentChildren": false },
+                            "_meta": {
+                                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                "io.modelcontextprotocol/clientCapabilities": { "extensions": { "io.modelcontextprotocol/events": {} } },
+                                "io.modelcontextprotocol/clientInfo": { "name": "collabcore", "version": env!("CARGO_PKG_VERSION") }
+                            }
+                        }
+                    });
+                    let res = agent
+                        .post(&format!("{}/mcp", t3.origin))
+                        .header("Authorization", &format!("Bearer {token}"))
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("MCP-Protocol-Version", "2026-07-28")
+                        .header("Mcp-Method", "events/stream")
+                        .header("Mcp-Name", event)
+                        .send_json(&body);
+                    if let Ok(mut res) = res
+                        && res.status().as_u16() == 200
+                    {
+                        let mut reader = BufReader::new(res.body_mut().as_reader());
+                        let mut line = String::new();
+                        while !stop.load(Ordering::Relaxed) {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    if let Some(data) = line.strip_prefix("data:")
+                                        && data.contains("notifications/events/event")
+                                        && wake.unbounded_send(()).is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sleep_stop(&stop, 2000);
+                }
+            });
+        }
+    }
+
     fn token(&self) -> Option<String> {
         let auth: AuthState = store::read(&self.data_dir, AUTH_FILE);
         auth.tokens?.get("access_token")?.as_str().map(String::from)
@@ -102,7 +190,7 @@ impl T3 {
         *session = None;
         let Some(token) = self.token() else { return T3Status::NeedsAuth };
         let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
-            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "collabcore", "version": "0.1.0"}}});
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "collabcore", "version": env!("CARGO_PKG_VERSION")}}});
         match self.post(&token, None, &init) {
             Ok((401 | 403, _, _)) => T3Status::NeedsAuth,
             Ok((200, Some(sid), Some(msg))) if msg.get("result").is_some() => {
@@ -166,7 +254,7 @@ impl T3 {
         Err(T3Error::Failed(format!("{name}: T3 Code session expired")))
     }
 
-    /// Starts OAuth (PKCE, public client, loopback redirect): returns the URL to open in the browser.
+    /// Starts OAuth (PKCE, public client, loopback redirect): returns T3 Code's approval page URL.
     pub fn begin_sign_in(&self) -> Result<(String, SignIn), String> {
         let agent = &self.agent;
         let meta: Value = agent
@@ -209,7 +297,6 @@ impl T3 {
         let state = uuid::Uuid::new_v4().to_string();
         let resource = format!("{}/mcp", self.origin);
         auth.client = Some(client);
-        auth.verifier = Some(verifier.clone());
         store::write(&self.data_dir, AUTH_FILE, &auth).map_err(|e| e.to_string())?;
         let q = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| format!("{k}={}", crate::room::encode(v))).collect::<Vec<_>>().join("&");
         let url = format!(
@@ -221,7 +308,7 @@ impl T3 {
         Ok((url, SignIn { listener, redirect, state, verifier, client_id, token_endpoint: endpoint("token_endpoint")?, resource }))
     }
 
-    /// Waits for the browser to come back to the loopback redirect (or for `cancel`), then trades the code for a token.
+    /// Waits for T3 Code's approval to come back to the loopback redirect (or for `cancel`), then trades the code for a token.
     pub fn finish_sign_in(&self, s: SignIn, cancel: &AtomicBool) -> Result<(), String> {
         s.listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let code = loop {
@@ -231,7 +318,7 @@ impl T3 {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(SIGN_IN_CANCELLED.into());
                     }
-                    std::thread::sleep(Duration::from_millis(200));
+                    std::thread::sleep(Duration::from_millis(10));
                     continue;
                 }
                 Err(e) => return Err(e.to_string()),
@@ -251,7 +338,7 @@ impl T3 {
                 .map(|(k, v)| (k.to_string(), crate::room::decode(&v.replace('+', " "))))
                 .collect();
             let ok = params.get("state") == Some(&s.state) && params.contains_key("code");
-            let page = if ok { "CollabCore is connected to T3 Code. You can close this tab." } else { "Sign-in didn't match. Start the connection again from CollabCore." };
+            let page = if ok { "CollabCore is connected to T3 Code." } else { "Sign-in didn't match. Start the connection again from CollabCore." };
             let body = format!("<!doctype html><meta charset=utf-8><title>CollabCore</title><body style=\"font:15px -apple-system;padding:40px\">{page}</body>");
             let _ = conn.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
             if !ok {
@@ -291,6 +378,13 @@ pub struct SignIn {
     resource: String,
 }
 
+impl SignIn {
+    /// The loopback address T3 Code sends the approval to.
+    pub fn redirect(&self) -> &str {
+        &self.redirect
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Listed {
@@ -322,6 +416,36 @@ pub struct Model {
     pub instance_id: String,
     pub model: String,
     pub label: String,
+}
+
+/// Asks T3 Code's own command (`~/.t3/bin/t3`) for a short-lived pairing link; None when it is missing, fails, takes
+/// over 10 s or answers in a shape that is not understood. Never logs the link.
+pub fn create_pairing_link(origin: &str) -> Option<String> {
+    let cli = std::env::var_os("COLLABCORE_T3_CLI").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".t3/bin/t3"));
+    let mut child = std::process::Command::new(cli)
+        .args(["auth", "pairing", "create", "--label", "CollabCore", "--ttl", "5m", "--base-url", origin, "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+        let _ = tx.send(out);
+    });
+    let Ok(out) = rx.recv_timeout(Duration::from_secs(10)) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    if !child.wait().ok()?.success() {
+        return None;
+    }
+    let issued: Value = serde_json::from_str(&out[out.find('{')?..]).ok()?;
+    issued.get("pairUrl")?.as_str().map(String::from)
 }
 
 /// `https://app.t3.codes/threads/<environmentId>/<threadId>` -> environmentId.
@@ -425,7 +549,8 @@ impl Bridge {
             let mut prs = Vec::new();
             if thread.pull_request_count.unwrap_or(0) > 0 {
                 let p = t3.call("list_thread_pull_requests", json!({"threadId": thread.thread_id}))?;
-                for x in p["pullRequests"].as_array().into_iter().flatten() {
+                for x in p["pullRequests"].as_array().into_iter().flatten().take(MAX_PRS) {
+                    let Some(url) = x["url"].as_str().filter(|u| is_https_url(u)) else { continue };
                     let state = match x["state"].as_str() {
                         Some("merged") => PrState::Merged,
                         Some("closed") => PrState::Closed,
@@ -433,8 +558,8 @@ impl Bridge {
                     };
                     prs.push(PullRequest {
                         number: x["number"].as_u64().unwrap_or(0),
-                        url: x["url"].as_str().unwrap_or_default().into(),
-                        title: x["title"].as_str().map(String::from),
+                        url: url.into(),
+                        title: x["title"].as_str().map(|t| t.chars().take(MAX_TITLE).collect()),
                         state,
                         review: None,
                     });
@@ -478,7 +603,7 @@ pub fn load_projects(t3: &T3) -> Result<(Vec<Project>, Vec<Model>), T3Error> {
 }
 
 /// Launches the thread in T3 Code and returns the card patch fields (t3 + facts), like POST /api/cards/:id/launch.
-pub fn launch(t3: &T3, bridge: &mut Bridge, card_id: &str, project_id: &str, title: &str, message: &str, model: &Model) -> Result<(T3Ref, ThreadFacts), T3Error> {
+pub fn launch(t3: &T3, card_id: &str, project_id: &str, title: &str, message: &str, model: &Model) -> Result<(T3Ref, ThreadFacts), T3Error> {
     let r = t3.call(
         "t3_thread_launch",
         json!({"projectId": project_id, "title": title, "message": message,
@@ -487,7 +612,7 @@ pub fn launch(t3: &T3, bridge: &mut Bridge, card_id: &str, project_id: &str, tit
     let thread_id = r["threadId"].as_str().ok_or(T3Error::Failed("T3 Code didn't return a thread".into()))?.to_string();
     let environment_id = match environment_of(r["link"].as_str()) {
         Some(e) => e,
-        None => bridge
+        None => Bridge::default()
             .list(t3)?
             .into_iter()
             .find(|t| t.thread_id == thread_id)
@@ -496,6 +621,53 @@ pub fn launch(t3: &T3, bridge: &mut Bridge, card_id: &str, project_id: &str, tit
     };
     let facts = ThreadFacts { run: run_of(r["status"].as_str().unwrap_or("idle")), pending_requests: 0, pull_requests: vec![], latest: None, seen_at: now_iso() };
     Ok((T3Ref { environment_id, thread_id }, facts))
+}
+
+/// One MCP server configured on T3 Code for agents (read-only via `t3_mcp_servers_read`).
+#[derive(Clone, Debug)]
+pub struct T3McpServer {
+    pub name: String,
+    pub url: Option<String>,
+}
+
+/// Read-only best-effort query of MCP servers T3 Code already provides to agents.
+/// Returns an empty list if unsupported or denied by scope; never modifies T3 settings.
+pub fn load_mcp_servers(t3: &T3) -> Result<Vec<T3McpServer>, T3Error> {
+    let val = t3.call("t3_mcp_servers_read", json!({}))?;
+    let mut out = Vec::new();
+    if let Some(map) = val.get("servers").and_then(Value::as_object) {
+        for (name, cfg) in map {
+            if cfg.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let url = cfg.get("url").and_then(Value::as_str).map(String::from);
+            out.push(T3McpServer { name: name.clone(), url });
+        }
+    }
+    Ok(out)
+}
+
+/// Sends a message to an existing T3 Code thread using the `t3_thread_send` MCP tool.
+pub fn send_message(t3: &T3, thread_id: &str, message: &str, client_request_id: &str) -> Result<(), T3Error> {
+    t3.call(
+        "t3_thread_send",
+        json!({
+            "threadId": thread_id,
+            "message": message,
+            "mode": "auto",
+            "clientRequestId": client_request_id,
+        }),
+    )?;
+    Ok(())
+}
+
+fn sleep_stop(stop: &AtomicBool, ms: u64) {
+    for _ in 0..(ms / 100).max(1) {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 pub fn now_iso() -> String {

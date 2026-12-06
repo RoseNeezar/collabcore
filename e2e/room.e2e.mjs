@@ -1,11 +1,12 @@
 // End-to-end check of the room service: starts a real `wrangler dev`, drives it over HTTP and WebSocket.
 // Run with: npm run test:room
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { applyOp } from "../src/shared/board.ts";
+import { PROTOCOL_VERSION, applyOp } from "../src/shared/board.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.env.ROOM_PORT ?? 8787);
@@ -72,8 +73,12 @@ async function waitForHealth() {
 }
 
 // ---- websocket client -------------------------------------------------------------------------
-function connect(id, secret) {
-  const ws = new WebSocket(`ws://127.0.0.1:${PORT}/rooms/${id}/ws?secret=${encodeURIComponent(secret)}`);
+function connect(id, secret, opts = {}) {
+  const url = opts.querySecret
+    ? `ws://127.0.0.1:${PORT}/rooms/${id}/ws?secret=${encodeURIComponent(secret)}`
+    : `ws://127.0.0.1:${PORT}/rooms/${id}/ws`;
+  const headers = opts.querySecret ? {} : { Authorization: `Bearer ${secret}` };
+  const ws = new WebSocket(url, { headers });
   const client = { ws, messages: [], waiters: [], closed: null };
   client.opened = new Promise((resolve) => {
     ws.addEventListener("open", () => resolve(true));
@@ -108,12 +113,27 @@ function connect(id, secret) {
   return client;
 }
 
-async function join(id, secret, member) {
+async function join(id, secret, member, protocolVersion = PROTOCOL_VERSION) {
   const c = connect(id, secret);
   if (!(await c.opened)) throw new Error("socket did not open");
-  c.send({ t: "hello", member });
+  c.send(protocolVersion === undefined ? { t: "hello", member } : { t: "hello", member, protocolVersion });
   c.snapshot = await c.waitFor((m) => m.t === "snapshot", "snapshot");
   return c;
+}
+
+function countR2Blobs(dir) {
+  let count = 0;
+  function walk(p) {
+    try {
+      for (const e of readdirSync(p, { withFileTypes: true })) {
+        const full = path.join(p, e.name);
+        if (e.isDirectory()) walk(full);
+        else if (full.includes("/r2/") && full.includes("/blobs/")) count++;
+      }
+    } catch {}
+  }
+  walk(dir);
+  return count;
 }
 
 /** Rebuild the board a client sees: its snapshot plus every op it received, through the shared applyOp. */
@@ -140,9 +160,11 @@ async function main() {
 
   const wrong = connect(id, "wrong-secret");
   check("1c wrong secret is refused", (await wrong.opened) === false);
-  const forbidden = await fetch(`${BASE}/rooms/${id}/ws?secret=nope`);
-  check("1d wrong secret answers 403", forbidden.status === 403, `status ${forbidden.status}`);
-  const unknown = await fetch(`${BASE}/rooms/doesnotexist/ws?secret=${secret}`);
+  const queryRefused = connect(id, secret, { querySecret: true });
+  check("1c2 ?secret= query param on WS is refused", (await queryRefused.opened) === false);
+  const forbidden = await fetch(`${BASE}/rooms/${id}/ws`, { headers: { Authorization: "Bearer nope" } });
+  check("1d wrong secret answers 403", forbidden.status === 403 && forbidden.headers.get("x-collabcore-service") === "2", `status ${forbidden.status}`);
+  const unknown = await fetch(`${BASE}/rooms/doesnotexist/ws`, { headers: { Authorization: `Bearer ${secret}` } });
   check("1e unknown room answers 404", unknown.status === 404, `status ${unknown.status}`);
   const pre = await fetch(`${BASE}/rooms`, { method: "OPTIONS", headers: { Origin: "http://localhost:5173", "Access-Control-Request-Method": "POST" } });
   const evil = await fetch(`${BASE}/rooms`, { method: "OPTIONS", headers: { Origin: "http://evil.example", "Access-Control-Request-Method": "POST" } });
@@ -222,6 +244,640 @@ async function main() {
   check("5d ...and its facts", got?.facts?.run === "running" && got.facts.seenAt === facts.seenAt, JSON.stringify(got?.facts));
   check("5e ...and the board name and earlier members", C.snapshot.board.name === "Renamed" && !!C.snapshot.board.members[alice.id] && !!C.snapshot.board.members[bob.id]);
   C.ws.close();
+
+  // 6. invariants: ownership, validation, limits, proto-keys, topology, history cap, restart delete
+  const A2 = await join(id, secret, alice);
+  const B2 = await join(id, secret, bob);
+  openSockets.push(A2, B2);
+
+  // 6a. ownership, profile protection, empty board rename
+  B2.send({ t: "op", op: { op: "card.patch", id: "c1", patch: { title: "HIJACKED", ownerId: bob.id } } });
+  B2.send({ t: "op", op: { op: "card.del", id: "c1" } });
+  B2.send({ t: "op", op: { op: "member.put", member: { id: alice.id, name: "HACKED", color: "#000" } } });
+  B2.send({ t: "op", op: { op: "board.rename", name: "   " } });
+  const M = await join(id, secret, { id: alice.id, name: "Mallory", color: "#000" });
+  openSockets.push(M);
+
+  // 6b. bad values, duplicate id, size caps, bad PRs, non-https URL, deep nesting
+  B2.send({ t: "op", op: { op: "card.add", card: { ...card, id: "c1", ownerId: bob.id } } });
+  A2.send({ t: "op", op: { op: "card.add", card: { id: "bad-type", kind: "thread", x: 0, y: 0 } } });
+  A2.send({ t: "op", op: { op: "card.patch", id: "c1", patch: { x: "oops" } } });
+  A2.send({ t: "op", op: { op: "card.add", card: { ...card, id: "big-title", title: "T".repeat(201) } } });
+  A2.send({ t: "op", op: { op: "card.patch", id: "c1", patch: { facts: { ...facts, pullRequests: [{ number: -1, url: "https://example.com/1", title: null, state: "open", review: null }] } } } });
+  A2.send({ t: "op", op: { op: "card.patch", id: "c1", patch: { facts: { ...facts, pullRequests: [{ number: 1.5, url: "https://example.com/1", title: null, state: "open", review: null }] } } } });
+  A2.send({ t: "op", op: { op: "card.patch", id: "c1", patch: { facts: { ...facts, pullRequests: [{ number: 7, url: "javascript:alert(1)", title: null, state: "open", review: null }] } } } });
+  const deep = await join(id, secret, { id: "m-deep", name: "Deep", color: "#000" });
+  deep.ws.send(`{"t":"op","op":{"op":"card.patch","id":"c1","patch":{"deep":${"[".repeat(130)}${"]".repeat(130)}}}}`);
+  const deepClosed = await deep.waitClosed();
+  check("6a deeply nested JSON closes socket with 4xxx", deepClosed?.code >= 4000 && deepClosed.code < 5000, JSON.stringify(deepClosed));
+
+  // 6c. emoji note length parity (300 emoji = 300 chars, 600 UTF-16 units) & proto keys
+  B2.send({ t: "op", op: { op: "ask.add", ask: { id: "ask-emoji", cardId: "c1", from: bob.id, to: alice.id, note: "😀".repeat(300), at: "2026-01-01T00:00:02Z" } } });
+  await A2.waitFor((m) => m.t === "op" && m.op.op === "ask.add" && m.op.ask.id === "ask-emoji", "emoji ask");
+  B2.send({ t: "op", op: { op: "ask.add", ask: { id: "ask-proto", cardId: "c1", from: bob.id, to: "constructor", note: "x", at: "2026-01-01T00:00:02Z" } } });
+  A2.send({ t: "op", op: { op: "card.patch", id: "toString", patch: { title: "phantom" } } });
+  A2.send({ t: "op", op: { op: "wire.add", wire: { id: "w-proto", from: "toString", to: "c1" } } });
+
+  // 6d. parent cycles/missing and wire self-loop/duplicates
+  A2.send({ t: "op", op: { op: "card.add", card: { ...card, id: "c2", parentId: "c1" } } });
+  await A2.waitFor((m) => m.t === "op" && m.op.op === "card.add" && m.op.card.id === "c2", "c2 added");
+  A2.send({ t: "op", op: { op: "card.patch", id: "c1", patch: { parentId: "c2" } } }); // cycle
+  A2.send({ t: "op", op: { op: "card.patch", id: "c1", patch: { parentId: "c1" } } }); // self
+  A2.send({ t: "op", op: { op: "card.patch", id: "c1", patch: { parentId: "missing" } } }); // missing
+  A2.send({ t: "op", op: { op: "wire.add", wire: { id: "w-self", from: "c1", to: "c1" } } });
+  A2.send({ t: "op", op: { op: "wire.add", wire: { id: "w-ok", from: "c1", to: "c2" } } });
+  A2.send({ t: "op", op: { op: "wire.add", wire: { id: "w-dup", from: "c1", to: "c2" } } });
+  await A2.waitFor((m) => m.t === "op" && m.op.op === "wire.add" && m.op.wire.id === "w-ok", "w-ok added");
+
+  // 6e. bounded PR history entries per op
+  const manyPrs = Array.from({ length: 30 }, (_, i) => ({ number: i + 1, url: `https://github.com/a/b/pull/${i + 1}`, title: `PR ${i + 1}`, state: "merged", review: null }));
+  A2.send({ t: "op", op: { op: "card.patch", id: "c1", patch: { facts: { ...facts, pullRequests: manyPrs } } } });
+  await A2.waitFor((m) => m.t === "op" && m.op.op === "card.patch" && m.op.patch.facts?.pullRequests?.length === 30, "30 PRs patch");
+
+  // 6f. prototype-named card delete persists across restart
+  A2.send({ t: "op", op: { op: "card.add", card: { ...card, id: "hasOwnProperty" } } });
+  await A2.waitFor((m) => m.t === "op" && m.op.op === "card.add" && m.op.card.id === "hasOwnProperty", "proto card added");
+  A2.send({ t: "op", op: { op: "card.del", id: "hasOwnProperty" } });
+  await A2.waitFor((m) => m.t === "op" && m.op.op === "card.del" && m.op.id === "hasOwnProperty", "proto card deleted");
+
+  const checkSock = await join(id, secret, { id: "m-check", name: "Check", color: "#000" });
+  openSockets.push(checkSock);
+  const snap = checkSock.snapshot.board;
+  check("6b ownership, profile, and board name protected", snap.cards.c1?.title === "Auth v2" && snap.cards.c1?.ownerId === alice.id && snap.members[alice.id]?.name === "Alice" && snap.name === "Renamed");
+  check("6c bad cards, patches, proto keys, cycles, bad wires refused", !snap.cards["bad-type"] && !snap.cards["big-title"] && !Object.prototype.hasOwnProperty.call(snap.cards, "toString") && snap.cards.c1.x === 300 && snap.cards.c1.parentId === null && Object.keys(snap.wires).join(",") === "w-ok" && Object.keys(snap.asks).join(",") === "ask-emoji");
+  const prHist = snap.history.filter((h) => h.event.type === "pr");
+  check("6d PR history entries capped per op (<= 10)", prHist.length === 10, `got ${prHist.length}`);
+
+  A2.ws.close();
+  B2.ws.close();
+  M.ws.close();
+  checkSock.ws.close();
+  await stopWrangler();
+  startWrangler();
+  await waitForHealth();
+  const afterRestart = await join(id, secret, { id: "m-check2", name: "Check2", color: "#000" });
+  openSockets.push(afterRestart);
+  check("6e deleted 'hasOwnProperty' card stays deleted across restart", !Object.prototype.hasOwnProperty.call(afterRestart.snapshot.board.cards, "hasOwnProperty"));
+  afterRestart.ws.close();
+
+  // 7. Context rules: ownership, validation, dedupe, limits, history, cascade delete, persistence
+  const CA = await join(id, secret, alice);
+  const CB = await join(id, secret, bob);
+  openSockets.push(CA, CB);
+  const ctxAt = "2026-01-01T00:01:00Z";
+
+  // 7a. valid board link, thread link, and thread file by owner Alice; board link by Bob
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-board-1", kind: "link", url: "https://www.notion.so/Checkout-spec-123", title: "Checkout spec", source: "notion", addedBy: alice.id, at: ctxAt, scope: { kind: "board" } } } });
+  await CA.waitFor((m) => m.t === "op" && m.op.op === "context.add" && m.op.item.id === "ctx-board-1", "ctx-board-1");
+  const hBoardAdd = await CA.waitFor((m) => m.t === "history" && m.entry.event.type === "context-added" && m.entry.event.label === "Checkout spec", "history board context added");
+
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-t1-1", kind: "link", url: "https://www.figma.com/file/abc/Mobile-flow", title: "Figma mobile flow", source: "figma", addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+  await CA.waitFor((m) => m.t === "op" && m.op.op === "context.add" && m.op.item.id === "ctx-t1-1", "ctx-t1-1");
+  const hThreadAdd = await CA.waitFor((m) => m.t === "history" && m.entry.event.type === "context-added" && m.entry.cardId === "c1" && m.entry.event.label === "Figma mobile flow", "history thread context added");
+
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-t1-file", kind: "file", name: "payments-api.pdf", size: 12345, addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+  await CA.waitFor((m) => m.t === "op" && m.op.op === "context.add" && m.op.item.id === "ctx-t1-file", "ctx-t1-file");
+
+  CB.send({ t: "op", op: { op: "context.add", item: { id: "ctx-board-bob", kind: "link", url: "https://github.com/acme/repo", title: "Repo", source: "github", addedBy: bob.id, at: ctxAt, scope: { kind: "board" } } } });
+  await CB.waitFor((m) => m.t === "op" && m.op.op === "context.add" && m.op.item.id === "ctx-board-bob", "ctx-board-bob");
+
+  check("7a history written by room for board and thread context", hBoardAdd.entry.cardId === "" && hThreadAdd.entry.cardId === "c1");
+
+  // 7b. refused ops (dropped silently without closing WS):
+  // - non-owner adding to Alice's thread
+  CB.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-nonowner", kind: "link", url: "https://example.com/nope", title: "Sneak", source: "link", addedBy: bob.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+  // - forged addedBy
+  CB.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-forged", kind: "link", url: "https://example.com/forged", title: "Forged", source: "link", addedBy: alice.id, at: ctxAt, scope: { kind: "board" } } } });
+  // - non-adder removing Alice's item
+  CB.send({ t: "op", op: { op: "context.del", id: "ctx-board-1" } });
+  // - non-https url, too-long url, too-long title, spoofed source, extra private field
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-http", kind: "link", url: "http://example.com/insecure", title: "HTTP", source: "link", addedBy: alice.id, at: ctxAt, scope: { kind: "board" } } } });
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-js", kind: "link", url: "javascript:alert(1)", title: "JS", source: "link", addedBy: alice.id, at: ctxAt, scope: { kind: "board" } } } });
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-url-len", kind: "link", url: "https://example.com/" + "a".repeat(2050), title: "Long URL", source: "link", addedBy: alice.id, at: ctxAt, scope: { kind: "board" } } } });
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-title", kind: "link", url: "https://example.com/t", title: "x".repeat(201), source: "link", addedBy: alice.id, at: ctxAt, scope: { kind: "board" } } } });
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-source", kind: "link", url: "https://example.com/spoof", title: "Spoof", source: "notion", addedBy: alice.id, at: ctxAt, scope: { kind: "board" } } } });
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-extra", kind: "file", name: "a.txt", size: 10, localPath: "/etc/passwd", addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+  // - board-scoped file, negative size, float size, >25MB size, too-long file name
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-board-file", kind: "file", name: "secret.pdf", size: 100, addedBy: alice.id, at: ctxAt, scope: { kind: "board" } } } });
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-neg-size", kind: "file", name: "a.txt", size: -1, addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-float-size", kind: "file", name: "a.txt", size: 1.5, addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-big-file", kind: "file", name: "huge.bin", size: 25 * 1024 * 1024 + 1, addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-fname", kind: "file", name: "f".repeat(201), size: 10, addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+  // - duplicate url in same scope (both board and thread)
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-dup-board", kind: "link", url: "https://www.notion.so/Checkout-spec-123", title: "Dup board", source: "notion", addedBy: alice.id, at: ctxAt, scope: { kind: "board" } } } });
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-dup-thread", kind: "link", url: "https://www.figma.com/file/abc/Mobile-flow", title: "Dup thread", source: "figma", addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+  // - MCP metadata validation: private text forbidden, bad via/docKind/fetchedAt refused
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-text", kind: "link", url: "https://www.notion.so/Private-1", title: "Has text", source: "notion", via: "mcp", text: "secret body", addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-via", kind: "link", url: "https://www.notion.so/BadVia-1", title: "Bad via", source: "notion", via: "scrape", addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-dockind", kind: "link", url: "https://www.notion.so/BadKind-1", title: "Bad kind", source: "notion", docKind: "Page With Spaces!", addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-bad-fetched", kind: "link", url: "https://www.notion.so/BadFetch-1", title: "Bad fetch", source: "notion", via: "mcp", fetchedAt: "x".repeat(41), addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+
+  // 7b2. valid MCP metadata item + owner context.patch + refused patches
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-t1-mcp", kind: "link", url: "https://www.notion.so/Roadmap-0123456789abcdef0123456789abcdef", title: "Q4 Roadmap", source: "notion", docKind: "page", via: "mcp", fetchedAt: ctxAt, addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c1" } } } });
+  await CA.waitFor((m) => m.t === "op" && m.op.op === "context.add" && m.op.item.id === "ctx-t1-mcp", "ctx-t1-mcp accepted");
+  const refreshedAt = "2026-04-12T10:05:00Z";
+  // refused patches: non-owner, file target, empty patch, private text field
+  CB.send({ t: "op", op: { op: "context.patch", id: "ctx-t1-mcp", patch: { title: "Hijacked" } } });
+  CA.send({ t: "op", op: { op: "context.patch", id: "ctx-t1-file", patch: { title: "Nope" } } });
+  CA.send({ t: "op", op: { op: "context.patch", id: "ctx-t1-mcp", patch: {} } });
+  CA.send({ t: "op", op: { op: "context.patch", id: "ctx-t1-mcp", patch: { text: "private" } } });
+  // valid owner patch (refresh)
+  CA.send({ t: "op", op: { op: "context.patch", id: "ctx-t1-mcp", patch: { title: "Q4 Roadmap (v2)", docKind: "page", via: "mcp", fetchedAt: refreshedAt } } });
+  await CB.waitFor((m) => m.t === "op" && m.op.op === "context.patch" && m.op.id === "ctx-t1-mcp", "ctx-t1-mcp patch broadcast");
+
+  // 7c. limits: fill thread c2 to 20 items, 21st refused; fill board to 50 items, 51st refused
+  for (let i = 0; i < 20; i++) {
+    CA.send({ t: "op", op: { op: "context.add", item: { id: `ctx-c2-${i}`, kind: "link", url: `https://example.com/c2/${i}`, title: `T${i}`, source: "link", addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c2" } } } });
+  }
+  await CA.waitFor((m) => m.t === "op" && m.op.op === "context.add" && m.op.item.id === "ctx-c2-19", "20th thread item accepted");
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-c2-20", kind: "link", url: "https://example.com/c2/20", title: "T20", source: "link", addedBy: alice.id, at: ctxAt, scope: { kind: "thread", cardId: "c2" } } } });
+
+  // board already has 2 items (ctx-board-1, ctx-board-bob); add 48 more to hit 50, then try 51st
+  for (let i = 0; i < 48; i++) {
+    CA.send({ t: "op", op: { op: "context.add", item: { id: `ctx-b-${i}`, kind: "link", url: `https://example.com/b/${i}`, title: `B${i}`, source: "link", addedBy: alice.id, at: ctxAt, scope: { kind: "board" } } } });
+  }
+  await CA.waitFor((m) => m.t === "op" && m.op.op === "context.add" && m.op.item.id === "ctx-b-47", "50th board item accepted");
+  CA.send({ t: "op", op: { op: "context.add", item: { id: "ctx-b-48", kind: "link", url: "https://example.com/b/48", title: "B48", source: "link", addedBy: alice.id, at: ctxAt, scope: { kind: "board" } } } });
+
+  // 7d. adder can delete own item -> history entry written
+  CB.send({ t: "op", op: { op: "context.del", id: "ctx-board-bob" } });
+  await CA.waitFor((m) => m.t === "op" && m.op.op === "context.del" && m.op.id === "ctx-board-bob", "bob deleted own item");
+  const hBoardDel = await CA.waitFor((m) => m.t === "history" && m.entry.event.type === "context-removed" && m.entry.event.label === "Repo", "history board context removed");
+
+  // 7e. deleting card c2 cascades to its 20 thread-scoped context items
+  CA.send({ t: "op", op: { op: "card.del", id: "c2" } });
+  await CA.waitFor((m) => m.t === "op" && m.op.op === "card.del" && m.op.id === "c2", "c2 deleted for cascade");
+
+  const ctxCheck = await join(id, secret, { id: "m-ctx-check", name: "CtxCheck", color: "#111" });
+  openSockets.push(ctxCheck);
+  const cSnap = ctxCheck.snapshot.board.contexts;
+  const c2Remaining = Object.values(cSnap).filter((c) => c.scope.kind === "thread" && c.scope.cardId === "c2");
+  const boardItems = Object.values(cSnap).filter((c) => c.scope.kind === "board");
+  check("7b invalid, non-owner, non-https, spoofed, dup, and bad file ops refused silently",
+    !cSnap["ctx-bad-nonowner"] && !cSnap["ctx-bad-forged"] && !!cSnap["ctx-board-1"] &&
+    !cSnap["ctx-bad-http"] && !cSnap["ctx-bad-js"] && !cSnap["ctx-bad-url-len"] &&
+    !cSnap["ctx-bad-title"] && !cSnap["ctx-bad-source"] && !cSnap["ctx-bad-extra"] &&
+    !cSnap["ctx-bad-board-file"] && !cSnap["ctx-bad-neg-size"] && !cSnap["ctx-bad-float-size"] &&
+    !cSnap["ctx-bad-big-file"] && !cSnap["ctx-bad-fname"] && !cSnap["ctx-dup-board"] && !cSnap["ctx-dup-thread"] &&
+    !cSnap["ctx-bad-text"] && !cSnap["ctx-bad-via"] && !cSnap["ctx-bad-dockind"] && !cSnap["ctx-bad-fetched"] &&
+    CA.ws.readyState === WebSocket.OPEN && CB.ws.readyState === WebSocket.OPEN);
+  check("7b2 MCP metadata item and owner refresh patch accepted without text",
+    cSnap["ctx-t1-mcp"]?.title === "Q4 Roadmap (v2)" &&
+    cSnap["ctx-t1-mcp"]?.docKind === "page" &&
+    cSnap["ctx-t1-mcp"]?.via === "mcp" &&
+    cSnap["ctx-t1-mcp"]?.fetchedAt === refreshedAt &&
+    cSnap["ctx-t1-mcp"]?.text === undefined);
+  check("7c over-limit thread (21st) and board (51st) adds refused", !cSnap["ctx-c2-20"] && !cSnap["ctx-b-48"] && boardItems.length === 49);
+  check("7d adder delete worked and wrote history", !cSnap["ctx-board-bob"] && hBoardDel.entry.by === bob.id);
+  check("7e deleted card's context items removed with it", c2Remaining.length === 0 && !!cSnap["ctx-t1-1"] && !!cSnap["ctx-t1-file"]);
+
+  CA.ws.close();
+  CB.ws.close();
+  ctxCheck.ws.close();
+  await stopWrangler();
+  startWrangler();
+  await waitForHealth();
+  const ctxAfterRestart = await join(id, secret, { id: "m-ctx-restart", name: "CtxRestart", color: "#222" });
+  openSockets.push(ctxAfterRestart);
+  const cAfter = ctxAfterRestart.snapshot.board.contexts;
+  check("7f context state and cascade delete survive restart",
+    !!cAfter["ctx-board-1"] && !!cAfter["ctx-t1-1"] && !!cAfter["ctx-t1-file"] &&
+    cAfter["ctx-t1-mcp"]?.title === "Q4 Roadmap (v2)" && cAfter["ctx-t1-mcp"]?.fetchedAt === refreshedAt &&
+    !cAfter["ctx-board-bob"] && !cAfter["ctx-c2-0"]);
+  ctxAfterRestart.ws.close();
+
+  // ---- 8. Sharing mode (none / direct / stored), per-item share, R2 auth, ephemeral signalling ----
+  // 8a. invalid sharingMode on POST /rooms rejected; default is "none"; one-time board.sharing transition
+  const badModeRes = await fetch(`${BASE}/rooms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Bad mode", sharingMode: "relay" }),
+  });
+  check("8a1 invalid sharingMode rejected (400)", badModeRes.status === 400);
+
+  const upRes = await fetch(`${BASE}/rooms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Upgrade board" }),
+  });
+  const upRoom = await upRes.json();
+  const UA = await join(upRoom.id, upRoom.secret, alice);
+  const UB = await join(upRoom.id, upRoom.secret, bob);
+  openSockets.push(UA, UB);
+  check("8a2 new board defaults to sharingMode=none", UA.snapshot.board.sharingMode === "none");
+
+  const validHash = "a".repeat(64);
+  const shareAt = "2026-12-06T00:00:00.000Z";
+  UA.send({ t: "op", op: { op: "card.add", card: { id: "sc1", kind: "thread", x: 0, y: 0, updatedAt: shareAt, ownerId: alice.id, parentId: null, title: "Share thread", goal: "", t3: null, facts: null, closed: null } } });
+  await UA.waitFor((m) => m.t === "op" && m.op.op === "card.add" && m.op.card.id === "sc1", "sc1 added");
+  UA.send({ t: "op", op: { op: "context.add", item: { id: "s-mcp", kind: "link", url: "https://www.notion.so/spec-1", title: "Spec", source: "notion", docKind: "page", via: "mcp", fetchedAt: shareAt, addedBy: alice.id, at: shareAt, scope: { kind: "board" } } } });
+  UA.send({ t: "op", op: { op: "context.add", item: { id: "s-link", kind: "link", url: "https://example.com/plain", title: "Plain", source: "link", via: "link", addedBy: alice.id, at: shareAt, scope: { kind: "board" } } } });
+  UA.send({ t: "op", op: { op: "context.add", item: { id: "s-file", kind: "file", name: "deck.pdf", size: 1024, addedBy: alice.id, at: shareAt, scope: { kind: "thread", cardId: "sc1" } } } });
+  await UA.waitFor((m) => m.t === "op" && m.op.op === "context.add" && m.op.item.id === "s-file", "s-file added");
+
+  // Sharing on a "none" board must be refused
+  UA.send({ t: "op", op: { op: "context.share", id: "s-mcp", shared: true, sharedSize: 42, sharedHash: validHash } });
+  // Upgrade none -> stored once
+  UA.send({ t: "op", op: { op: "board.sharing", mode: "stored" } });
+  await UB.waitFor((m) => m.t === "op" && m.op.op === "board.sharing" && m.op.mode === "stored", "board upgraded to stored");
+  // Attempt to change stored -> direct must be rejected!
+  UA.send({ t: "op", op: { op: "board.sharing", mode: "direct" } });
+  // Non-owner Bob cannot share Alice's item!
+  UB.send({ t: "op", op: { op: "context.share", id: "s-mcp", shared: true, sharedSize: 42, sharedHash: validHash } });
+  // Plain URL-only link (via: "link") cannot be shared!
+  UA.send({ t: "op", op: { op: "context.share", id: "s-link", shared: true, sharedSize: 42, sharedHash: validHash } });
+  // Owner Alice CAN share MCP item and file
+  UA.send({ t: "op", op: { op: "context.share", id: "s-mcp", shared: true, sharedSize: 42, sharedHash: validHash } });
+  await UB.waitFor((m) => m.t === "op" && m.op.op === "context.share" && m.op.id === "s-mcp" && m.op.shared === true, "s-mcp shared");
+
+  const upCheck = await join(upRoom.id, upRoom.secret, { id: "m-up-check", name: "Check", color: "#333" });
+  openSockets.push(upCheck);
+  check("8b mode immutable once set, non-owner & plain-link share refused, owner share accepted",
+    upCheck.snapshot.board.sharingMode === "stored" &&
+    upCheck.snapshot.board.contexts["s-mcp"]?.shared === true &&
+    upCheck.snapshot.board.contexts["s-mcp"]?.sharedSize === 42 &&
+    upCheck.snapshot.board.contexts["s-mcp"]?.sharedHash === validHash &&
+    !upCheck.snapshot.board.contexts["s-link"]?.shared);
+  upCheck.ws.close();
+
+  // 8c. Stored mode R2 auth: secret check, non-member refused, non-owner PUT refused, member GET works, unshare deletes R2 object
+  const fakeCiphertext = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  const badSecretPut = await fetch(`${BASE}/rooms/${upRoom.id}/content/s-mcp`, {
+    method: "PUT",
+    headers: { Authorization: "Bearer bad", "X-Member-Id": alice.id },
+    body: fakeCiphertext,
+  });
+  const wrongSecretPut = await fetch(`${BASE}/rooms/${upRoom.id}/content/s-mcp`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${"A".repeat(43)}`, "X-Member-Id": alice.id },
+    body: fakeCiphertext,
+  });
+  const nonOwnerPut = await fetch(`${BASE}/rooms/${upRoom.id}/content/s-mcp`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${upRoom.secret}`, "X-Member-Id": bob.id },
+    body: fakeCiphertext,
+  });
+  const nonMemberGet = await fetch(`${BASE}/rooms/${upRoom.id}/content/s-mcp`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${upRoom.secret}`, "X-Member-Id": "outsider-id" },
+  });
+  const ownerPut = await fetch(`${BASE}/rooms/${upRoom.id}/content/s-mcp`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${upRoom.secret}`, "X-Member-Id": alice.id },
+    body: fakeCiphertext,
+  });
+  const memberGet = await fetch(`${BASE}/rooms/${upRoom.id}/content/s-mcp`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${upRoom.secret}`, "X-Member-Id": bob.id },
+  });
+  const gotBytes = new Uint8Array(await memberGet.arrayBuffer());
+  check("8c1 R2 auth enforces secret, membership, and owner-only write; member can GET",
+    badSecretPut.status === 403 &&
+    wrongSecretPut.status === 403 &&
+    nonOwnerPut.status === 403 &&
+    nonMemberGet.status === 403 &&
+    ownerPut.status === 204 &&
+    memberGet.status === 200 &&
+    gotBytes.length === fakeCiphertext.length &&
+    gotBytes[0] === 1 && gotBytes[9] === 10);
+
+  // Unsharing via WS op deletes the stored R2 object
+  UA.send({ t: "op", op: { op: "context.share", id: "s-mcp", shared: false } });
+  await UB.waitFor((m) => m.t === "op" && m.op.op === "context.share" && m.op.id === "s-mcp" && m.op.shared === false, "s-mcp unshared");
+  const getAfterUnshare = await fetch(`${BASE}/rooms/${upRoom.id}/content/s-mcp`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${upRoom.secret}`, "X-Member-Id": bob.id },
+  });
+  // Re-share without re-uploading: GET must still be 404 because unshare deleted the R2 object!
+  UA.send({ t: "op", op: { op: "context.share", id: "s-mcp", shared: true, sharedSize: 42, sharedHash: validHash } });
+  await UB.waitFor((m) => m.t === "op" && m.op.op === "context.share" && m.op.id === "s-mcp" && m.op.shared === true, "s-mcp reshared");
+  const getAfterReshare = await fetch(`${BASE}/rooms/${upRoom.id}/content/s-mcp`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${upRoom.secret}`, "X-Member-Id": bob.id },
+  });
+  check("8c2 unshare deletes stored R2 object", getAfterUnshare.status === 404 && getAfterReshare.status === 404);
+  UA.ws.close();
+  UB.ws.close();
+
+  // 8d. Direct board: R2 refused; ephemeral signalling routed only to target, never to third member, never stored
+  const dirRes = await fetch(`${BASE}/rooms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Direct board", sharingMode: "direct" }),
+  });
+  const dirRoom = await dirRes.json();
+  const DA = await join(dirRoom.id, dirRoom.secret, alice);
+  const DB = await join(dirRoom.id, dirRoom.secret, bob);
+  const DC = await join(dirRoom.id, dirRoom.secret, { id: "m-carol", name: "Carol", color: "#0f0" });
+  openSockets.push(DA, DB, DC);
+  DA.send({ t: "op", op: { op: "context.add", item: { id: "d-mcp", kind: "link", url: "https://www.notion.so/direct-1", title: "Direct Spec", source: "notion", docKind: "page", via: "mcp", fetchedAt: shareAt, addedBy: alice.id, at: shareAt, scope: { kind: "board" } } } });
+  await DB.waitFor((m) => m.t === "op" && m.op.op === "context.add" && m.op.item.id === "d-mcp", "d-mcp added");
+  DA.send({ t: "op", op: { op: "context.share", id: "d-mcp", shared: true, sharedSize: 100, sharedHash: validHash } });
+  await DB.waitFor((m) => m.t === "op" && m.op.op === "context.share" && m.op.id === "d-mcp", "d-mcp shared");
+
+  const directR2Put = await fetch(`${BASE}/rooms/${dirRoom.id}/content/d-mcp`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${dirRoom.secret}`, "X-Member-Id": alice.id },
+    body: fakeCiphertext,
+  });
+  DB.send({
+    t: "signal",
+    to: alice.id,
+    transferId: "tx-1",
+    itemId: "d-mcp",
+    signal: { kind: "offer", sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n" },
+  });
+  const sigAtAlice = await DA.waitFor((m) => m.t === "signal" && m.transferId === "tx-1", "alice received offer signal");
+  // Flush Carol with a ping-style rename op so we can assert Carol never got the signal
+  DA.send({ t: "op", op: { op: "board.rename", name: "Direct board 2" } });
+  await DC.waitFor((m) => m.t === "op" && m.op.op === "board.rename", "carol synced rename");
+  const carolGotSignal = DC.messages.some((m) => m.t === "signal");
+  check("8d Direct board refuses R2 and routes ephemeral signal point-to-point only",
+    dirRoom.sharingMode === "direct" &&
+    directR2Put.status === 403 &&
+    sigAtAlice.from === bob.id &&
+    sigAtAlice.signal.kind === "offer" &&
+    !carolGotSignal);
+  DA.ws.close();
+  DB.ws.close();
+  DC.ws.close();
+
+  // 9. Production hardening: protocol version, ping/pong hibernation auto-response, WS rate/connection limits,
+  //    R2 orphan cleanup, chunked stream limit, per-room R2 storage quota, Direct lookup validation, and POST /rooms flood limit.
+  const prodRes = await fetch(`${BASE}/rooms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Prod checks", sharingMode: "stored" }),
+  });
+  const prodRoom = await prodRes.json();
+
+  // 9a. Protocol version refusal (old/missing version gets close code 4426 "update required")
+  const oldClient = connect(prodRoom.id, prodRoom.secret);
+  await oldClient.opened;
+  oldClient.send({ t: "hello", member: alice, protocolVersion: 1 });
+  const oldClosed = await oldClient.waitClosed();
+  const missingVer = connect(prodRoom.id, prodRoom.secret);
+  await missingVer.opened;
+  missingVer.send({ t: "hello", member: alice });
+  const missingClosed = await missingVer.waitClosed();
+  check(
+    "9a old or missing protocolVersion refused with 4426 update required",
+    oldClosed?.code === 4426 && oldClosed?.reason === "update required" && missingClosed?.code === 4426,
+    `${JSON.stringify(oldClosed)} ${JSON.stringify(missingClosed)}`,
+  );
+
+  // 9b. Hibernation edge keepalive auto-response: {"t":"ping"} -> {"t":"pong"}
+  const PA = await join(prodRoom.id, prodRoom.secret, alice);
+  const PB = await join(prodRoom.id, prodRoom.secret, bob);
+  openSockets.push(PA, PB);
+  PA.send({ t: "ping" });
+  const pong = await PA.waitFor((m) => m.t === "pong", "pong");
+  check("9b WebSocket hibernation auto-response answers ping with pong", pong?.t === "pong");
+
+  // 9c. Per-connection WS message rate limit drops flooding client (4429) without hurting other clients
+  const flooder = await join(prodRoom.id, prodRoom.secret, { id: "m-flood", name: "Flooder", color: "#999" });
+  for (let i = 0; i < 140; i++) {
+    flooder.send({ t: "op", op: { op: "board.rename", name: `Flood ${i}` } });
+  }
+  const floodClosed = await flooder.waitClosed();
+  PA.send({ t: "op", op: { op: "board.rename", name: "After flood" } });
+  const pbRenamed = await PB.waitFor((m) => m.t === "op" && m.op.op === "board.rename" && m.op.name === "After flood", "PB still healthy");
+  check(
+    "9c WS message flood drops offender with 4429 while room peers stay unaffected",
+    floodClosed?.code === 4429 && PA.closed === null && PB.closed === null && pbRenamed.op.name === "After flood",
+    `floodClosed=${JSON.stringify(floodClosed)}`,
+  );
+
+  // 9d. Per-member connection limit (max 5) drops 6th socket for same member with 4429 without hurting existing 5
+  const memberSockets = [PA];
+  for (let i = 0; i < 4; i++) {
+    memberSockets.push(await join(prodRoom.id, prodRoom.secret, alice));
+  }
+  const sixth = connect(prodRoom.id, prodRoom.secret);
+  await sixth.opened;
+  sixth.send({ t: "hello", member: alice, protocolVersion: PROTOCOL_VERSION });
+  const sixthClosed = await sixth.waitClosed();
+  check(
+    "9d 6th concurrent connection for same member closed with 4429 while first 5 stay open",
+    sixthClosed?.code === 4429 && memberSockets.every((s) => s.closed === null),
+    `sixth=${JSON.stringify(sixthClosed)}`,
+  );
+  for (let i = 1; i < memberSockets.length; i++) memberSockets[i].ws.close();
+  await sleep(100);
+
+  // 9e. Per-room connection limit (max 64) rejects 65th with HTTP 429
+  const roomLimitRoom = await (await fetch(`${BASE}/rooms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Conn limit room" }),
+  })).json();
+  const roomSockets = [];
+  for (let i = 0; i < 64; i++) {
+    const c = connect(roomLimitRoom.id, roomLimitRoom.secret);
+    if (await c.opened) roomSockets.push(c);
+  }
+  const over65Status = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: PORT,
+        path: `/rooms/${roomLimitRoom.id}/ws`,
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${roomLimitRoom.secret}`,
+          Upgrade: "websocket",
+          Connection: "Upgrade",
+          "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+          "Sec-WebSocket-Version": "13",
+        },
+      },
+      (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+  check(
+    "9e per-room connection cap (64) rejects 65th connection with 429",
+    roomSockets.length === 64 && over65Status === 429,
+    `opened=${roomSockets.length} over65=${over65Status}`,
+  );
+  for (const s of roomSockets) s.ws.close();
+
+  // 9f. R2 orphan cleanup when PUT succeeded BEFORE context.share(true), then context.del or card.del runs
+  const blobsBeforeOrphan = countR2Blobs(persistDir);
+  PA.send({
+    t: "op",
+    op: {
+      op: "context.add",
+      item: {
+        id: "orphan-ctx",
+        kind: "link",
+        url: "https://www.notion.so/orphan-test",
+        title: "Orphan",
+        source: "notion",
+        via: "mcp",
+        addedBy: alice.id,
+        at: shareAt,
+        scope: { kind: "board" },
+      },
+    },
+  });
+  await PB.waitFor((m) => m.t === "op" && m.op.op === "context.add" && m.op.item.id === "orphan-ctx", "orphan-ctx added");
+  const orphanPut = await fetch(`${BASE}/rooms/${prodRoom.id}/content/orphan-ctx`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${prodRoom.secret}`, "X-Member-Id": alice.id },
+    body: new Uint8Array(2048).fill(9),
+  });
+  const blobsAfterOrphanPut = countR2Blobs(persistDir);
+  // Delete without ever calling context.share(true)
+  PA.send({ t: "op", op: { op: "context.del", id: "orphan-ctx" } });
+  await PB.waitFor((m) => m.t === "op" && m.op.op === "context.del" && m.op.id === "orphan-ctx", "orphan-ctx deleted");
+  await sleep(150);
+  const blobsAfterOrphanDel = countR2Blobs(persistDir);
+  check(
+    "9f unshared R2 upload is deleted on context.del (no orphan left in R2)",
+    orphanPut.status === 204 && blobsAfterOrphanPut === blobsBeforeOrphan + 1 && blobsAfterOrphanDel === blobsBeforeOrphan,
+    `put=${orphanPut.status} before=${blobsBeforeOrphan} afterPut=${blobsAfterOrphanPut} afterDel=${blobsAfterOrphanDel}`,
+  );
+
+  // 9g. Chunked upload size enforced from real stream without Content-Length
+  PA.send({
+    t: "op",
+    op: {
+      op: "context.add",
+      item: {
+        id: "chunk-ctx",
+        kind: "link",
+        url: "https://www.notion.so/chunk-test",
+        title: "Chunk",
+        source: "notion",
+        via: "mcp",
+        addedBy: alice.id,
+        at: shareAt,
+        scope: { kind: "board" },
+      },
+    },
+  });
+  await PB.waitFor((m) => m.t === "op" && m.op.op === "context.add" && m.op.item.id === "chunk-ctx", "chunk-ctx added");
+  const chunkStatus = await new Promise((resolve) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: PORT,
+        path: `/rooms/${prodRoom.id}/content/chunk-ctx`,
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${prodRoom.secret}`,
+          "X-Member-Id": alice.id,
+          "Transfer-Encoding": "chunked",
+        },
+      },
+      (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      },
+    );
+    req.on("error", () => resolve(413));
+    const chunk = Buffer.alloc(32768, 5);
+    for (let i = 0; i < 4; i++) req.write(chunk); // 128 KiB > 64 KiB + 41
+    req.end();
+  });
+  check("9g chunked upload exceeding item limit rejected with 413 from real stream", chunkStatus === 413, `status=${chunkStatus}`);
+
+  // 9h. Per-room R2 total byte quota (100 MiB): 5th x 21 MiB upload rejected with 413; deleting one frees quota
+  PA.send({
+    t: "op",
+    op: {
+      op: "card.add",
+      card: { id: "quota-card", kind: "thread", x: 0, y: 0, updatedAt: shareAt, ownerId: alice.id, parentId: null, title: "Quota", goal: "", t3: null, facts: null, closed: null },
+    },
+  });
+  await PB.waitFor((m) => m.t === "op" && m.op.op === "card.add" && m.op.card.id === "quota-card", "quota-card added");
+  const buf21 = new Uint8Array(21 * 1024 * 1024);
+  const quotaStatuses = [];
+  for (let i = 0; i < 5; i++) {
+    const fid = `qfile-${i}`;
+    PA.send({
+      t: "op",
+      op: {
+        op: "context.add",
+        item: { id: fid, kind: "file", name: `q${i}.bin`, size: buf21.byteLength, addedBy: alice.id, at: shareAt, scope: { kind: "thread", cardId: "quota-card" } },
+      },
+    });
+    await PB.waitFor((m) => m.t === "op" && m.op.op === "context.add" && m.op.item.id === fid, `${fid} added`);
+    const r = await fetch(`${BASE}/rooms/${prodRoom.id}/content/${fid}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${prodRoom.secret}`, "X-Member-Id": alice.id },
+      body: buf21,
+    });
+    quotaStatuses.push(r.status);
+  }
+  // Delete card -> cascades all 4 stored objects, freeing room quota so a new upload succeeds and zero blobs remain
+  PA.send({ t: "op", op: { op: "card.del", id: "quota-card" } });
+  await PB.waitFor((m) => m.t === "op" && m.op.op === "card.del" && m.op.id === "quota-card", "quota-card deleted");
+  await sleep(200);
+  const blobsAfterCascade = countR2Blobs(persistDir);
+  check(
+    "9h per-room 100 MiB R2 quota rejects 5th 21 MiB upload (413) and card.del cascades all R2 blobs",
+    quotaStatuses.slice(0, 4).every((s) => s === 204) && quotaStatuses[4] === 413 && blobsAfterCascade === blobsBeforeOrphan,
+    `statuses=${quotaStatuses.join(",")} blobs=${blobsAfterCascade}/${blobsBeforeOrphan}`,
+  );
+
+  // 9i. Direct mode address lookup validation and persistence across restart
+  const badLookup1 = await fetch(`${BASE}/rooms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Bad", sharingMode: "direct", directLookup: { kind: "custom", server: "stun://evil.com:3478" } }),
+  });
+  const badLookup2 = await fetch(`${BASE}/rooms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Bad", sharingMode: "stored", directLookup: { kind: "none" } }),
+  });
+  const customLookupRoom = await (await fetch(`${BASE}/rooms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Custom Lookup", sharingMode: "direct", directLookup: { kind: "custom", server: "lookup.team.internal:3478" } }),
+  })).json();
+  PA.ws.close();
+  PB.ws.close();
+  await stopWrangler();
+  startWrangler();
+  await waitForHealth();
+  const LC = await join(customLookupRoom.id, customLookupRoom.secret, alice);
+  openSockets.push(LC);
+  check(
+    "9i Direct lookup validated on POST /rooms and persisted across restart",
+    badLookup1.status === 400 &&
+      badLookup2.status === 400 &&
+      LC.snapshot.board.directLookup?.kind === "custom" &&
+      LC.snapshot.board.directLookup?.server === "lookup.team.internal:3478",
+    `bad=${badLookup1.status},${badLookup2.status} persisted=${JSON.stringify(LC.snapshot.board.directLookup)}`,
+  );
+  LC.ws.close();
+
+  // 9j. Logs never contain any room secret
+  const allLogs = logs.join("");
+  check("9j service logs never contain room secrets", !allLogs.includes(secret) && !allLogs.includes(prodRoom.secret));
+
+  // 9k. Board creation flood rate limit (CREATE_ROOM_LIMITER: 20 per 60s per client address)
+  const floodStatuses = [];
+  for (let i = 0; i < 25; i++) {
+    const r = await fetch(`${BASE}/rooms`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: `Flood ${i}` }),
+    });
+    floodStatuses.push(r.status);
+  }
+  check(
+    "9k POST /rooms flood triggers 429 rate limit",
+    floodStatuses.includes(200) && floodStatuses.includes(429),
+    `200s=${floodStatuses.filter((s) => s === 200).length} 429s=${floodStatuses.filter((s) => s === 429).length}`,
+  );
 }
 
 try {

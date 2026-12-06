@@ -7,34 +7,17 @@ status, pull requests and the agent's latest line. Teammates see the cards updat
 
 - **New thread.** Add a card with a title, a goal and (optionally) the card it is part of. Then launch it in T3 Code
   (the goal and its parents' goals become the first message) or attach a thread you already have.
-- **Status comes from T3 Code.** Working, Needs someone, In review, Idle, or Ready to finish when every PR is merged.
+- **Status comes from T3 Code.** Working, Needs someone, In review, Idle, or Landing when every PR is merged.
   You mark a card Done or Dropped; it stays on the board.
-- **Open in T3 Code** jumps to the thread in the desktop app.
-- Drag cards around; everyone sees the move. The board still works when T3 Code isn't connected. You just can't
-  launch or attach until it is.
-
-## How it works
-
-Each developer works in their own T3 Code. Every thread shows up as a card on one shared canvas, linked to the
-thread it is part of. This is the design mock the app is being built towards:
-
-![Design mock: threads as cards on a shared canvas, wired to context such as Notion, PDF, Figma and GitHub](docs/screenshots/design-mock.png)
-
-The mock shows the full idea. Context cards (Notion, files, Figma, Slack, GitHub) and sticky notes are designed
-but not built yet.
-
-What the app does today: thread cards with owner, goal, status and the agent's latest line, in a parent and child
-tree that everyone on the board sees live.
-
-![The CollabCore app: a board with four thread cards owned by two people](docs/screenshots/app-board.png)
-
-Select one of your own cards to edit its goal, open the thread in T3 Code, mark it done, or add a child thread.
-
-![The CollabCore app: side panel for a selected thread with Open in T3 Code](docs/screenshots/app-thread-panel.png)
+- **Context and Notion.** Attach links, local files (on a thread), or Notion pages to a board or thread.
+  Connect Notion in the app to browse, search, fetch, refresh, and send page text straight to your agent.
+- **Asks and notes.** Ask a teammate (or anyone on the board) to look at a thread, and see what needs you in For you.
+- **Open in T3 Code** jumps to the thread in the desktop app. The board still works when T3 Code isn't connected;
+  you just can't launch or attach until it is.
 
 ## Install
 
-The desktop app is native (Rust and GPUI) and runs on Apple silicon Macs.
+The desktop app is native (Rust and GPUI) and runs on Apple silicon Macs (macOS 13+).
 
 ```sh
 brew install --cask roseneezar/collabcore/collabcore
@@ -42,42 +25,59 @@ brew install --cask roseneezar/collabcore/collabcore
 
 Then open CollabCore from Applications. To update, run `brew upgrade --cask collabcore`.
 
-The app connects to a board room at `http://127.0.0.1:8787` unless `COLLABCORE_ROOM_URL` says otherwise.
-Until a hosted room exists, start one locally with `npm run service:dev` (see below).
-
-## Run the web client from source
-
-Needs Node 22 and, for launching and status, T3 Code running on this machine.
+To build from source instead (requires Rust toolchain `1.100.1`):
 
 ```sh
-npm install
-npm run service:dev          # the shared room, on http://127.0.0.1:8787
-npm run build && npm start   # the app, on http://127.0.0.1:4317
+cargo +1.100.1 build --release --manifest-path native/Cargo.toml
 ```
 
-On first run, pick a name, then **Create a board** or **Join with a link** (a teammate's **Share link**). Click
-**Connect** in the top bar to sign in to T3 Code.
+## First run
 
-- `COLLABCORE_DATA`: where your name, boards and T3 Code sign-in are kept (default `./.data`).
-- `COLLABCORE_SERVICE`: the room service for new boards (default `http://127.0.0.1:8787`).
-- `npm run dev` runs the server with a live-reloading UI on http://127.0.0.1:5317.
-- `npm run app` builds and opens the desktop app.
+1. **Enter your name.** This is how teammates see you on the board.
+2. **Create or join a board.** Pick a board name and a content sharing mode, or paste an invite link from a teammate.
+   Saved boards stay listed whenever you come back, even if a board is unreachable.
+3. **Copy invite link.** Share the link in the top right with your team. Invite links carry the room secret (and the
+   encryption key for Stored boards) in the URL fragment, never in query parameters.
+4. **Connect T3 Code.** Click Connect in the left rail. If the `t3` command is installed, CollabCore creates a pairing
+   link automatically and opens T3 Code's approval screen inside the app. Otherwise, paste a pairing link from T3 Code.
+
+## Content sharing modes
+
+Each board chooses how attached files and fetched Notion page text are shared with teammates. You can start with
+**Not shared** and turn sharing on later, but once a sharing mode is set for a board it cannot be switched.
+
+- **Not shared.** Links and titles only. Files and fetched page text stay on each person's machine.
+- **Direct between teammates.** Content is sent straight from the owner's machine to a teammate while both are online,
+  with nothing stored on a server. When you pick Direct, you also choose how machines find each other's network address:
+  - *Use the default lookup server* (default),
+  - *Use our own* (`host:port` for teams that run their own lookup server), or
+  - *None, same network only* (no outside network call at all).
+  Address lookup only finds your network address. No board or file content ever goes there.
+- **Stored, encrypted.** Content is encrypted on your machine with the board's secret key before being uploaded, so
+  teammates can get it even when you are offline. Unsharing or deleting an item removes the stored copy immediately.
+
+## Room service
+
+By default, CollabCore connects to the hosted live room at `https://collabcore-room.rforlyffe.workers.dev`.
+Each saved board remembers the service address it was created on.
+
+To point new boards at a local or self-hosted room instead, set `COLLABCORE_ROOM_URL`:
+
+```sh
+npm run service:dev
+COLLABCORE_ROOM_URL=http://127.0.0.1:8787 open -a CollabCore
+```
 
 ## Layout
 
-- `src/shared/board.ts`: the board contract (cards, ops, `applyOp`, `statusOf`). The room and every app run it.
-- `service/`: the room, one Cloudflare Durable Object per board (`wrangler dev` locally).
-- `src/server/`: the local app. It holds the T3 Code sign-in, the connection to the room, and a 3-second loop that
-  reads your threads and updates the cards you own.
-- `src/web/`: the canvas (React + React Flow).
+- `native/`: the desktop app (Rust and GPUI), including `native/src/board.rs` (`apply_op`, `status_of`).
+- `src/shared/board.ts`: the shared board contract (`applyOp`) run by the room service.
+- `service/`: the Cloudflare Worker, SQLite Durable Object (`BoardRoom`), and encrypted content bucket.
 
 ## Checks
 
 ```sh
 npm run typecheck
-npm run test:room   # the room service, against a real wrangler dev
-npm run test:e2e    # two members on one board, A signed in to the real T3 Code (launches one small Haiku thread)
+npm run test:room       # the room service, against a real wrangler dev
+node native/e2e/run.mjs # the native app end-to-end against a real room and T3 Code
 ```
-
-`test:e2e` starts its own room and two app servers, uses a copy of `.data/auth.json` for member A, and archives
-the thread it launches.

@@ -1,9 +1,203 @@
 // Port of src/shared/board.ts. The room runs the TS version, so field names and semantics must match it.
+use serde::de::{DeserializeOwned, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub type Json = Map<String, Value>;
+
+pub const MAX_BOARD_NAME: usize = 200;
+pub const MAX_TITLE: usize = 200;
+pub const MAX_GOAL: usize = 2000;
+pub const MAX_NOTE: usize = 500;
+pub const MAX_REASON: usize = 500;
+pub const MAX_PRS: usize = 50;
+pub const MAX_URL: usize = 2048;
+pub const MAX_THREAD_CONTEXT: usize = 20;
+pub const MAX_BOARD_CONTEXT: usize = 50;
+pub const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
+pub const MAX_SHARED_TEXT_BYTES: u64 = 64 * 1024;
+pub const PROTOCOL_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum DirectLookup {
+    #[default]
+    Default,
+    Custom { server: String },
+    None,
+}
+
+impl DirectLookup {
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::Default => "Default lookup server".into(),
+            Self::Custom { server } => server.clone(),
+            Self::None => "Same network only".into(),
+        }
+    }
+}
+
+/// Validates `host:port` (or `[ipv6]:port`) for custom Direct lookup servers, matching the room service validator.
+pub fn is_valid_host_port(v: &str) -> bool {
+    if v.len() < 3 || v.len() > 255 {
+        return false;
+    }
+    if v.contains("://")
+        || v.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\\' | '@'))
+    {
+        return false;
+    }
+    let (host, port_str) = if v.starts_with('[') {
+        let Some((h, p)) = v.strip_prefix('[').and_then(|rest| rest.split_once("]:")) else {
+            return false;
+        };
+        if h.is_empty() || !h.contains(':') || !h.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') {
+            return false;
+        }
+        (h, p)
+    } else {
+        let Some((h, p)) = v.rsplit_once(':') else {
+            return false;
+        };
+        if h.contains(':') || h.is_empty() || h.len() > 253 || h.starts_with('.') || h.ends_with('.') || h.contains("..") {
+            return false;
+        }
+        if !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+            return false;
+        }
+        if h.split('.').any(|label| label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')) {
+            return false;
+        }
+        (h, p)
+    };
+    let _ = host;
+    if port_str.is_empty() || port_str.len() > 5 || port_str.starts_with('0') || !port_str.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    port_str.parse::<u16>().is_ok_and(|p| p >= 1)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SharingMode {
+    #[default]
+    None,
+    Direct,
+    Stored,
+}
+
+impl SharingMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Not shared",
+            Self::Direct => "Direct between teammates",
+            Self::Stored => "Stored, encrypted",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::None => "Links and titles only. Files and page text stay on each person's machine.",
+            Self::Direct => "Sent straight between machines while online. Nothing stored on a server.",
+            Self::Stored => "Encrypted on your machine before saving so teammates can get it anytime.",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Direct => "direct",
+            Self::Stored => "stored",
+        }
+    }
+}
+
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    if rest.is_empty() || url.len() > MAX_URL || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+pub fn is_https_url(url: &str) -> bool {
+    url_host(url).is_some()
+}
+
+pub fn default_title_for_url(url: &str) -> String {
+    let Some(host) = url_host(url) else {
+        return String::new();
+    };
+    let after_scheme = url.strip_prefix("https://").unwrap_or(url);
+    let path_and_more = after_scheme.split_once('/').map(|(_, p)| p).unwrap_or("");
+    let path = path_and_more.split(['?', '#']).next().unwrap_or("");
+    let raw_seg = path.split('/').rev().find(|s| !s.is_empty()).unwrap_or("");
+    let decoded = raw_seg.replace("%20", " ").replace('+', " ");
+    let mut cleaned = decoded.trim().to_string();
+    // Strip Notion's trailing 32-hex page id (e.g. "Checkout-spec-0123456789abcdef...")
+    if let Some((prefix, tail)) = cleaned.rsplit_once('-') {
+        if tail.len() == 32 && tail.chars().all(|c| c.is_ascii_hexdigit()) && !prefix.is_empty() {
+            cleaned = prefix.to_string();
+        }
+    }
+    let candidate = cleaned.replace(['-', '_'], " ");
+    let candidate = candidate.split_whitespace().collect::<Vec<_>>().join(" ");
+    let use_host = candidate.is_empty()
+        || (candidate.len() >= 20 && candidate.chars().all(|c| c.is_ascii_hexdigit()));
+    let title = if use_host {
+        host.strip_prefix("www.").unwrap_or(&host).to_string()
+    } else {
+        candidate
+    };
+    title.chars().take(MAX_TITLE).collect()
+}
+
+pub fn human_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < MB {
+        let kb = bytes as f64 / KB as f64;
+        if kb < 10.0 {
+            format!("{kb:.1} KB")
+        } else {
+            format!("{:.0} KB", kb)
+        }
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    }
+}
+
+fn deserialize_lossy_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let items: Vec<Value> = Vec::deserialize(d)?;
+    Ok(items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+}
+
+fn deserialize_lossy_map<'de, D, T>(d: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let entries: Map<String, Value> = Map::deserialize(d)?;
+    Ok(entries.into_iter().filter_map(|(k, v)| serde_json::from_value(v).ok().map(|val| (k, val))).collect())
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Member {
@@ -56,6 +250,7 @@ pub struct Latest {
 pub struct ThreadFacts {
     pub run: Run,
     pub pending_requests: u64,
+    #[serde(default, deserialize_with = "deserialize_lossy_vec")]
     pub pull_requests: Vec<PullRequest>,
     pub latest: Option<Latest>,
     pub seen_at: String,
@@ -125,13 +320,318 @@ pub struct Wire {
     pub to: String,
 }
 
+/// One member asking another to look at a thread, or anyone when `to` is None. Asks on the board are always open.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ask {
+    pub id: String,
+    pub card_id: String,
+    pub from: String,
+    pub to: Option<String>,
+    pub note: String,
+    pub at: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AskOutcome {
+    Accepted,
+    Dismissed,
+    Withdrawn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContextSource {
+    Notion,
+    GoogleDrive,
+    Figma,
+    Slack,
+    Github,
+    Link,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContextVia {
+    Mcp,
+    Link,
+}
+
+impl ContextSource {
+    pub fn from_url(url: &str) -> Self {
+        let Some(host) = url_host(url) else {
+            return Self::Link;
+        };
+        if host == "notion.so" || host.ends_with(".notion.so") || host == "notion.site" || host.ends_with(".notion.site") {
+            Self::Notion
+        } else if matches!(
+            host.as_str(),
+            "drive.google.com" | "docs.google.com" | "sheets.google.com" | "slides.google.com" | "forms.google.com"
+        ) {
+            Self::GoogleDrive
+        } else if host == "figma.com" || host.ends_with(".figma.com") {
+            Self::Figma
+        } else if host == "slack.com" || host.ends_with(".slack.com") {
+            Self::Slack
+        } else if host == "github.com" || host.ends_with(".github.com") || host == "gist.github.com" {
+            Self::Github
+        } else {
+            Self::Link
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Notion => "Notion",
+            Self::GoogleDrive => "Google Drive",
+            Self::Figma => "Figma",
+            Self::Slack => "Slack",
+            Self::Github => "GitHub",
+            Self::Link => "Link",
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Notion => "N",
+            Self::GoogleDrive => "D",
+            Self::Figma => "F",
+            Self::Slack => "S",
+            Self::Github => "G",
+            Self::Link => "L",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ContextScope {
+    Board,
+    Thread {
+        #[serde(rename = "cardId")]
+        card_id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ContextItem {
+    Link {
+        id: String,
+        url: String,
+        title: String,
+        source: ContextSource,
+        #[serde(rename = "docKind", default, skip_serializing_if = "Option::is_none")]
+        doc_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<ContextVia>,
+        #[serde(rename = "fetchedAt", default, skip_serializing_if = "Option::is_none")]
+        fetched_at: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shared: bool,
+        #[serde(rename = "sharedSize", default, skip_serializing_if = "Option::is_none")]
+        shared_size: Option<u64>,
+        #[serde(rename = "sharedHash", default, skip_serializing_if = "Option::is_none")]
+        shared_hash: Option<String>,
+        #[serde(rename = "addedBy")]
+        added_by: String,
+        at: String,
+        scope: ContextScope,
+    },
+    File {
+        id: String,
+        name: String,
+        size: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shared: bool,
+        #[serde(rename = "sharedSize", default, skip_serializing_if = "Option::is_none")]
+        shared_size: Option<u64>,
+        #[serde(rename = "sharedHash", default, skip_serializing_if = "Option::is_none")]
+        shared_hash: Option<String>,
+        #[serde(rename = "addedBy")]
+        added_by: String,
+        at: String,
+        scope: ContextScope,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextLinkPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(rename = "docKind", skip_serializing_if = "Option::is_none")]
+    pub doc_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<ContextVia>,
+    #[serde(rename = "fetchedAt", skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<String>,
+}
+
+impl ContextItem {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Link { id, .. } | Self::File { id, .. } => id,
+        }
+    }
+
+    pub fn is_shared(&self) -> bool {
+        match self {
+            Self::Link { shared, .. } | Self::File { shared, .. } => *shared,
+        }
+    }
+
+    pub fn shared_size(&self) -> Option<u64> {
+        match self {
+            Self::Link { shared_size, .. } | Self::File { shared_size, .. } => *shared_size,
+        }
+    }
+
+    pub fn shared_hash(&self) -> Option<&str> {
+        match self {
+            Self::Link { shared_hash, .. } | Self::File { shared_hash, .. } => shared_hash.as_deref(),
+        }
+    }
+
+    pub fn is_file(&self) -> bool {
+        matches!(self, Self::File { .. })
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Link { title, .. } => title,
+            Self::File { name, .. } => name,
+        }
+    }
+
+    pub fn added_by(&self) -> &str {
+        match self {
+            Self::Link { added_by, .. } | Self::File { added_by, .. } => added_by,
+        }
+    }
+
+    pub fn at(&self) -> &str {
+        match self {
+            Self::Link { at, .. } | Self::File { at, .. } => at,
+        }
+    }
+
+    pub fn scope(&self) -> &ContextScope {
+        match self {
+            Self::Link { scope, .. } | Self::File { scope, .. } => scope,
+        }
+    }
+
+    pub fn is_board(&self) -> bool {
+        matches!(self.scope(), ContextScope::Board)
+    }
+
+    pub fn thread_card_id(&self) -> Option<&str> {
+        match self.scope() {
+            ContextScope::Thread { card_id } => Some(card_id.as_str()),
+            ContextScope::Board => None,
+        }
+    }
+
+    pub fn badge(&self) -> String {
+        match self {
+            Self::Link { source, .. } => source.badge().to_string(),
+            Self::File { name, .. } => name
+                .rsplit_once('.')
+                .and_then(|(_, ext)| ext.chars().find(|c| c.is_ascii_alphanumeric()))
+                .map(|c| c.to_ascii_uppercase().to_string())
+                .unwrap_or_else(|| "F".to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum HistoryEvent {
+    Created,
+    Linked,
+    Closed {
+        #[serde(rename = "as")]
+        as_: CloseAs,
+    },
+    Reopened,
+    Goal,
+    Asked {
+        to: Option<String>,
+    },
+    Answered {
+        #[serde(rename = "as")]
+        as_: AskOutcome,
+        from: String,
+        to: Option<String>,
+    },
+    Pr {
+        number: u64,
+        state: PrState,
+    },
+    #[serde(rename = "context-added")]
+    ContextAdded {
+        label: String,
+    },
+    #[serde(rename = "context-removed")]
+    ContextRemoved {
+        label: String,
+    },
+}
+
+/// Written only by the room, oldest first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    pub id: u64,
+    pub at: String,
+    pub by: String,
+    pub card_id: String,
+    pub event: HistoryEvent,
+}
+
+pub const HISTORY_CAP: usize = 500;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Board {
     pub id: String,
     pub name: String,
+    #[serde(default, rename = "sharingMode")]
+    pub sharing_mode: SharingMode,
+    #[serde(default, rename = "directLookup", skip_serializing_if = "Option::is_none")]
+    pub direct_lookup: Option<DirectLookup>,
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
     pub members: BTreeMap<String, Member>,
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
     pub cards: BTreeMap<String, Json>,
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
     pub wires: BTreeMap<String, Wire>,
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
+    pub asks: BTreeMap<String, Ask>,
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
+    pub contexts: BTreeMap<String, ContextItem>,
+    #[serde(default, deserialize_with = "deserialize_lossy_vec")]
+    pub history: Vec<HistoryEntry>,
+}
+
+impl Board {
+    /// Board-level shared context items, oldest first.
+    pub fn board_contexts(&self) -> Vec<&ContextItem> {
+        let mut items: Vec<&ContextItem> = self.contexts.values().filter(|c| c.is_board()).collect();
+        items.sort_by(|a, b| a.at().cmp(b.at()).then_with(|| a.id().cmp(b.id())));
+        items
+    }
+
+    /// Applicable context for a thread: thread's own items + board-level shared items, thread items first then shared.
+    pub fn contexts_for_thread(&self, card_id: &str) -> Vec<&ContextItem> {
+        let mut items: Vec<&ContextItem> = self
+            .contexts
+            .values()
+            .filter(|c| c.is_board() || c.thread_card_id() == Some(card_id))
+            .collect();
+        items.sort_by(|a, b| a.is_board().cmp(&b.is_board()).then_with(|| a.at().cmp(b.at())).then_with(|| a.id().cmp(b.id())));
+        items
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -139,6 +639,12 @@ pub struct Board {
 pub enum Op {
     #[serde(rename = "board.rename")]
     BoardRename { name: String },
+    #[serde(rename = "board.sharing")]
+    BoardSharing {
+        mode: SharingMode,
+        #[serde(default, rename = "directLookup", skip_serializing_if = "Option::is_none")]
+        direct_lookup: Option<DirectLookup>,
+    },
     #[serde(rename = "member.put")]
     MemberPut { member: Member },
     #[serde(rename = "card.add")]
@@ -151,13 +657,57 @@ pub enum Op {
     WireAdd { wire: Wire },
     #[serde(rename = "wire.del")]
     WireDel { id: String },
+    #[serde(rename = "ask.add")]
+    AskAdd { ask: Ask },
+    #[serde(rename = "ask.resolve")]
+    AskResolve {
+        id: String,
+        #[serde(rename = "as")]
+        as_: AskOutcome,
+    },
+    #[serde(rename = "context.add")]
+    ContextAdd { item: ContextItem },
+    #[serde(rename = "context.patch")]
+    ContextPatch { id: String, patch: ContextLinkPatch },
+    #[serde(rename = "context.share")]
+    ContextShare {
+        id: String,
+        shared: bool,
+        #[serde(rename = "sharedSize", default, skip_serializing_if = "Option::is_none")]
+        shared_size: Option<u64>,
+        #[serde(rename = "sharedHash", default, skip_serializing_if = "Option::is_none")]
+        shared_hash: Option<String>,
+    },
+    #[serde(rename = "context.del")]
+    ContextDel { id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum PeerSignal {
+    Offer { sdp: String },
+    Answer { sdp: String },
+    Candidate { candidate: String },
+    Reject { reason: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum ClientMessage {
-    Hello { member: Member },
+    Hello {
+        member: Member,
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u32,
+    },
     Op { op: Op },
+    Signal {
+        to: String,
+        #[serde(rename = "transferId")]
+        transfer_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+        signal: PeerSignal,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -166,21 +716,80 @@ pub enum ServerMessage {
     Snapshot { board: Board, online: Vec<String> },
     Op { op: Op, by: String },
     Presence { online: Vec<String> },
+    History { entry: HistoryEntry },
+    Pong,
+    Signal {
+        from: String,
+        #[serde(rename = "transferId")]
+        transfer_id: String,
+        #[serde(rename = "itemId")]
+        item_id: String,
+        signal: PeerSignal,
+    },
+}
+
+fn valid_parent(board: &Board, card_id: &str, parent_id: Option<&str>) -> bool {
+    let Some(pid) = parent_id else { return true };
+    if pid == card_id {
+        return false;
+    }
+    if board.cards.get(pid).and_then(|c| c.get("kind")).and_then(Value::as_str) != Some("thread") {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    seen.insert(card_id);
+    let mut cur = Some(pid);
+    while let Some(id) = cur {
+        if !seen.insert(id) {
+            return false;
+        }
+        cur = board
+            .cards
+            .get(id)
+            .filter(|c| c.get("kind").and_then(Value::as_str) == Some("thread"))
+            .and_then(|c| c.get("parentId"))
+            .and_then(Value::as_str);
+    }
+    true
 }
 
 /// The one place board state changes, mirroring applyOp in board.ts.
 pub fn apply_op(board: &mut Board, op: &Op) {
     match op {
         Op::BoardRename { name } => board.name = name.clone(),
+        Op::BoardSharing { mode, direct_lookup } => {
+            if board.sharing_mode == SharingMode::None && matches!(mode, SharingMode::Direct | SharingMode::Stored) {
+                board.sharing_mode = *mode;
+                if *mode == SharingMode::Direct {
+                    board.direct_lookup = direct_lookup.clone();
+                }
+            }
+        }
         Op::MemberPut { member } => {
             board.members.insert(member.id.clone(), member.clone());
         }
         Op::CardAdd { card } => {
             if let Some(id) = card.get("id").and_then(Value::as_str) {
+                if board.cards.contains_key(id) {
+                    return;
+                }
+                if card.get("kind").and_then(Value::as_str) == Some("thread") {
+                    let pid = card.get("parentId").and_then(Value::as_str);
+                    if !valid_parent(board, id, pid) {
+                        return;
+                    }
+                }
                 board.cards.insert(id.to_string(), card.clone());
             }
         }
         Op::CardPatch { id, patch } => {
+            let is_thread = board.cards.get(id).and_then(|c| c.get("kind")).and_then(Value::as_str) == Some("thread");
+            if is_thread && patch.contains_key("parentId") {
+                let pid = patch.get("parentId").and_then(Value::as_str);
+                if !valid_parent(board, id, pid) {
+                    return;
+                }
+            }
             let Some(card) = board.cards.get_mut(id) else { return };
             let (card_id, kind) = (card.get("id").cloned(), card.get("kind").cloned());
             for (k, v) in patch {
@@ -199,16 +808,101 @@ pub fn apply_op(board: &mut Board, op: &Op) {
                     c.insert("parentId".into(), Value::Null);
                 }
             }
+            board.asks.retain(|_, a| &a.card_id != id);
+            board.contexts.retain(|_, c| c.thread_card_id() != Some(id.as_str()));
         }
         Op::WireAdd { wire } => {
-            if board.cards.contains_key(&wire.from) && board.cards.contains_key(&wire.to) {
+            if wire.from != wire.to
+                && board.cards.contains_key(&wire.from)
+                && board.cards.contains_key(&wire.to)
+                && !board.wires.contains_key(&wire.id)
+                && !board.wires.values().any(|w| w.from == wire.from && w.to == wire.to)
+            {
                 board.wires.insert(wire.id.clone(), wire.clone());
             }
         }
         Op::WireDel { id } => {
             board.wires.remove(id);
         }
+        Op::AskAdd { ask } => {
+            let card = board.cards.get(&ask.card_id);
+            let open_thread = card.and_then(|c| c.get("kind")).and_then(Value::as_str) == Some("thread")
+                && card.and_then(|c| c.get("closed")).is_none_or(Value::is_null);
+            if open_thread && !board.asks.contains_key(&ask.id) {
+                board.asks.insert(ask.id.clone(), ask.clone());
+            }
+        }
+        Op::AskResolve { id, .. } => {
+            board.asks.remove(id);
+        }
+        Op::ContextAdd { item } => {
+            if board.contexts.contains_key(item.id()) {
+                return;
+            }
+            match item.scope() {
+                ContextScope::Thread { card_id } => {
+                    let is_thread = board.cards.get(card_id).and_then(|c| c.get("kind")).and_then(Value::as_str) == Some("thread");
+                    if !is_thread {
+                        return;
+                    }
+                }
+                ContextScope::Board => {
+                    if matches!(item, ContextItem::File { .. }) {
+                        return;
+                    }
+                }
+            }
+            board.contexts.insert(item.id().to_string(), item.clone());
+        }
+        Op::ContextPatch { id, patch } => {
+            if let Some(ContextItem::Link { title, doc_kind, via, fetched_at, .. }) = board.contexts.get_mut(id) {
+                if let Some(t) = &patch.title {
+                    *title = t.clone();
+                }
+                if let Some(k) = &patch.doc_kind {
+                    *doc_kind = Some(k.clone());
+                }
+                if let Some(v) = patch.via {
+                    *via = Some(v);
+                }
+                if let Some(f) = &patch.fetched_at {
+                    *fetched_at = Some(f.clone());
+                }
+            }
+        }
+        Op::ContextShare { id, shared, shared_size, shared_hash } => {
+            if board.sharing_mode == SharingMode::None {
+                return;
+            }
+            if let Some(item) = board.contexts.get_mut(id) {
+                let (s, sz, sh) = match item {
+                    ContextItem::Link { shared, shared_size, shared_hash, .. }
+                    | ContextItem::File { shared, shared_size, shared_hash, .. } => (shared, shared_size, shared_hash),
+                };
+                if *shared {
+                    if let (Some(size), Some(hash)) = (shared_size, shared_hash) {
+                        *s = true;
+                        *sz = Some(*size);
+                        *sh = Some(hash.clone());
+                    }
+                } else {
+                    *s = false;
+                    *sz = None;
+                    *sh = None;
+                }
+            }
+        }
+        Op::ContextDel { id } => {
+            board.contexts.remove(id);
+        }
     }
+}
+
+/// Appends a room-written entry, keeping only the newest HISTORY_CAP, mirroring addHistory in board.ts.
+pub fn add_history(board: &mut Board, entry: HistoryEntry) {
+    board.history.push(entry);
+    let over = board.history.len().saturating_sub(HISTORY_CAP);
+    board.history.drain(..over);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,7 +924,7 @@ impl Status {
             Status::Working => "Working",
             Status::NeedsSomeone => "Needs someone",
             Status::InReview => "In review",
-            Status::ReadyToFinish => "Ready to finish",
+            Status::ReadyToFinish => "Landing",
             Status::Idle => "Idle",
             Status::Done => "Done",
             Status::Dropped => "Dropped",

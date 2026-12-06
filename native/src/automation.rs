@@ -1,6 +1,7 @@
 // Env-gated e2e hook (feature "automation" + COLLABCORE_AUTOMATION=1): reads commands from stdin and drives the
 // real window with gpui-kit's pointer/keyboard simulation, then answers one `@@ <json>` line per command.
 use crate::app::CollabCore;
+use crate::webview::PresentFlush;
 use futures::StreamExt;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::*;
@@ -19,7 +20,17 @@ pub fn start(window: AnyWindowHandle, app: Entity<CollabCore>, cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         while let Some(line) = rx.next().await {
-            let reply = cx.update(|cx| run(line.trim(), window, &app, cx));
+            let trimmed = line.trim();
+            let reply = match trimmed.strip_prefix("web-find ") {
+                Some(text) => web_find(text, &app, cx).await,
+                None => {
+                    let (reply, flush) = cx.update(|cx| run(trimmed, window, &app, cx));
+                    if let Some(flush) = flush {
+                        flush.flush();
+                    }
+                    reply
+                }
+            };
             let mut out = std::io::stdout().lock();
             let _ = writeln!(out, "@@ {reply}");
             let _ = out.flush();
@@ -29,11 +40,37 @@ pub fn start(window: AnyWindowHandle, app: Entity<CollabCore>, cx: &mut App) {
     .detach();
 }
 
+/// Where the web view's first button, radio or label whose text starts with `text` sits, relative to the web view
+/// (CSS pixels, which are points here), scrolled into view first. `web-click` does the clicking.
+async fn web_find(text: &str, app: &Entity<CollabCore>, cx: &mut AsyncApp) -> Value {
+    let script = format!(
+        "const want = {};
+         const el = [...document.querySelectorAll('button, [role=radio], label')].find((e) => e.innerText.trim().startsWith(want));
+         if (!el) return '';
+         el.scrollIntoView({{ block: 'center' }});
+         const r = el.getBoundingClientRect();
+         const checked = el.matches('[aria-checked=true]') || !!el.querySelector('[aria-checked=true]');
+         return JSON.stringify({{ rect: [r.x, r.y, r.width, r.height], disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true', checked }});",
+        Value::String(text.to_string())
+    );
+    let Some(pending) = cx.update(|cx| app.read(cx).thread_view.as_ref().map(|v| v.eval(&script))) else { return json!({"ok": false, "error": "no web view"}) };
+    for _ in 0..100 {
+        if let Some(found) = pending.lock().unwrap().take() {
+            return match serde_json::from_str::<Value>(&found) {
+                Ok(v) => json!({"ok": true, "rect": v["rect"], "disabled": v["disabled"], "checked": v["checked"]}),
+                Err(_) => json!({"ok": false, "error": format!("nothing reading {text}")}),
+            };
+        }
+        cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+    }
+    json!({"ok": false, "error": "the page didn't answer"})
+}
+
 fn id(name: &str) -> ElementId {
     ElementId::Name(name.to_string().into())
 }
 
-fn run(line: &str, window: AnyWindowHandle, app: &Entity<CollabCore>, cx: &mut App) -> Value {
+fn run(line: &str, window: AnyWindowHandle, app: &Entity<CollabCore>, cx: &mut App) -> (Value, Option<PresentFlush>) {
     let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
     let result = window.update(cx, |_, window, cx| -> Value {
         match cmd {
@@ -51,10 +88,6 @@ fn run(line: &str, window: AnyWindowHandle, app: &Entity<CollabCore>, cx: &mut A
                 window.input(arg, cx);
                 json!({"ok": true})
             }
-            "press" => {
-                window.press(arg, cx);
-                json!({"ok": true})
-            }
             "drag" => {
                 let n: Vec<f32> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
                 if n.len() != 4 {
@@ -66,19 +99,34 @@ fn run(line: &str, window: AnyWindowHandle, app: &Entity<CollabCore>, cx: &mut A
             "scroll" => {
                 let n: Vec<f32> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
                 if n.len() != 4 {
-                    return json!({"ok": false, "error": "scroll x y dx dy [cmd]"});
+                    return json!({"ok": false, "error": "scroll x y dx dy"});
                 }
-                let modifiers = Modifiers { platform: arg.ends_with(" cmd"), ..Default::default() };
-                let event = ScrollEvent { position: point(px(n[0]), px(n[1])), delta: ScrollDelta::Pixels(point(px(n[2]), px(n[3]))), modifiers, ..Default::default() };
+                let event = ScrollEvent { position: point(px(n[0]), px(n[1])), delta: ScrollDelta::Pixels(point(px(n[2]), px(n[3]))), ..Default::default() };
                 window.dispatch_event(event.to_platform_input(), cx);
                 json!({"ok": true})
             }
-            "quit" => {
-                cx.quit();
+            "web-click" => {
+                let n: Vec<f64> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                let Some(view) = app.read(cx).thread_view.as_ref().filter(|_| n.len() == 2) else { return json!({"ok": false, "error": "web-click x y (needs the web view)"}) };
+                view.click_at(n[0], n[1]);
                 json!({"ok": true})
+            }
+            "add-file" => {
+                let path = std::path::PathBuf::from(arg.trim());
+                let card_id = app.read(cx).selected.clone();
+                let Some(card_id) = card_id else {
+                    return json!({"ok": false, "error": "add-file needs a selected thread"});
+                };
+                match app.update(cx, |s, cx| s.add_context_file_from_path(&card_id, &path, cx)) {
+                    Ok(id) => json!({"ok": true, "id": id}),
+                    Err(error) => json!({"ok": false, "error": error}),
+                }
             }
             _ => json!({"ok": false, "error": format!("unknown command {cmd}")}),
         }
     });
-    result.unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
+    let flush = matches!(cmd, "bounds" | "click")
+        .then(|| app.read(cx).thread_view.as_ref().map(|v| v.present_flush()))
+        .flatten();
+    (result.unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()})), flush)
 }

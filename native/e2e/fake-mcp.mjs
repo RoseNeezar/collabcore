@@ -1,0 +1,310 @@
+// Local test-only remote MCP server for e2e: speaks the exact RFC 9728 + RFC 8414 + RFC 7591 DCR +
+// OAuth 2.1 PKCE (S256) + Streamable HTTP JSON-RPC 2.0 protocol used by Notion's official remote MCP.
+import http from "node:http";
+import { createHash, randomBytes } from "node:crypto";
+
+function base64url(buf) {
+  return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+  });
+}
+
+export async function startFakeMcpServer() {
+  const clients = new Map();
+  const codes = new Map();
+  const tokens = new Set();
+  const sessions = new Set();
+
+  let version = 1;
+  const control = {
+    failSearch: false,
+    failFetch: false,
+    bumpVersion() {
+      version += 1;
+    },
+    stats: {
+      registrations: 0,
+      authorizations: 0,
+      tokenExchanges: 0,
+      searches: 0,
+      fetches: 0,
+    },
+  };
+
+  function docs() {
+    const vSuffix = version > 1 ? ` (v${version})` : "";
+    return [
+      {
+        id: "0123456789abcdef0123456789abcdef",
+        url: "https://www.notion.so/Checkout-spec-0123456789abcdef0123456789abcdef",
+        title: `Checkout spec${vSuffix}`,
+        type: "page",
+        highlight: "Payments & checkout architecture",
+        text: `# Checkout spec${vSuffix}\n\nPrimary checkout latency target is ${version > 1 ? "150ms" : "200ms"}.\nUNIQUE_MCP_BODY_V${version}`,
+      },
+      {
+        id: "fedcba9876543210fedcba9876543210",
+        url: "https://www.notion.so/Auth-rollout-fedcba9876543210fedcba9876543210",
+        title: "Auth rollout plan",
+        type: "page",
+        highlight: "OAuth PKCE workspace rollout",
+        text: "# Auth rollout plan\n\nRoll out OAuth PKCE to 100% of workspaces.\nUNIQUE_PASTE_BODY_V1",
+      },
+      {
+        id: "11112222333344445555666677778888",
+        url: "https://www.notion.so/Failing-page-11112222333344445555666677778888",
+        title: "Failing fetch page",
+        type: "page",
+        highlight: "Triggers fetch fallback",
+        text: "# Never returned",
+      },
+    ];
+  }
+
+  let origin = "";
+
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, origin);
+    const json = (code, obj, extra = {}) => {
+      const body = JSON.stringify(obj);
+      res.writeHead(code, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body), ...extra });
+      res.end(body);
+    };
+
+    // RFC 9728 Protected Resource Metadata
+    if (req.method === "GET" && (u.pathname === "/.well-known/oauth-protected-resource/mcp" || u.pathname === "/.well-known/oauth-protected-resource")) {
+      return json(200, {
+        resource: `${origin}/mcp`,
+        authorization_servers: [origin],
+        scopes_supported: ["default"],
+        bearer_methods_supported: ["header"],
+        resource_name: "Fake Notion MCP (e2e)",
+      });
+    }
+
+    // RFC 8414 Authorization Server Metadata
+    if (req.method === "GET" && u.pathname === "/.well-known/oauth-authorization-server") {
+      return json(200, {
+        issuer: origin,
+        authorization_endpoint: `${origin}/authorize`,
+        token_endpoint: `${origin}/token`,
+        registration_endpoint: `${origin}/register`,
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+        token_endpoint_auth_methods_supported: ["none"],
+      });
+    }
+
+    // RFC 7591 Dynamic Client Registration
+    if (req.method === "POST" && u.pathname === "/register") {
+      const raw = await readBody(req);
+      let body;
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        return json(400, { error: "invalid_client_metadata" });
+      }
+      if (!Array.isArray(body.redirect_uris) || body.redirect_uris.length === 0) {
+        return json(400, { error: "invalid_redirect_uri" });
+      }
+      const client_id = `fake_client_${randomBytes(8).toString("hex")}`;
+      const client = {
+        client_id,
+        client_name: body.client_name || "CollabCore",
+        redirect_uris: body.redirect_uris,
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      };
+      clients.set(client_id, client);
+      control.stats.registrations++;
+      return json(201, client);
+    }
+
+    // OAuth Authorization Page (rendered inside the app's WKWebView)
+    if (req.method === "GET" && u.pathname === "/authorize") {
+      const client_id = u.searchParams.get("client_id") || "";
+      const redirect_uri = u.searchParams.get("redirect_uri") || "";
+      const state = u.searchParams.get("state") || "";
+      const code_challenge = u.searchParams.get("code_challenge") || "";
+      const method = u.searchParams.get("code_challenge_method") || "";
+      const client = clients.get(client_id);
+      if (!client || !client.redirect_uris.includes(redirect_uri) || method !== "S256" || !code_challenge) {
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        return res.end("Invalid OAuth authorize request");
+      }
+      const code = `fake_code_${randomBytes(10).toString("hex")}`;
+      codes.set(code, { client_id, redirect_uri, code_challenge });
+      control.stats.authorizations++;
+      const approveUrl = `${redirect_uri}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
+      const html = `<!doctype html><html><body style="margin:0;padding:36px;background:#15171c;color:#eceae4;font-family:-apple-system,sans-serif">
+        <h2>Connect Notion (e2e)</h2>
+        <p>CollabCore wants read access to your workspace pages.</p>
+        <button id="approve" style="padding:10px 18px;font-size:15px;cursor:pointer">Approve access</button>
+        <script>document.getElementById("approve").addEventListener("click", function () { location.href = ${JSON.stringify(approveUrl)}; });</script>
+      </body></html>`;
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(html) });
+      return res.end(html);
+    }
+
+    // OAuth Token Endpoint (PKCE S256 verified)
+    if (req.method === "POST" && u.pathname === "/token") {
+      const raw = await readBody(req);
+      const params = new URLSearchParams(raw);
+      const grant = params.get("grant_type");
+      if (grant === "authorization_code") {
+        const code = params.get("code") || "";
+        const verifier = params.get("code_verifier") || "";
+        const client_id = params.get("client_id") || "";
+        const redirect_uri = params.get("redirect_uri") || "";
+        const rec = codes.get(code);
+        codes.delete(code);
+        if (!rec || rec.client_id !== client_id || rec.redirect_uri !== redirect_uri) {
+          return json(400, { error: "invalid_grant" });
+        }
+        const computed = base64url(createHash("sha256").update(verifier).digest());
+        if (computed !== rec.code_challenge) {
+          return json(400, { error: "invalid_grant", error_description: "PKCE mismatch" });
+        }
+        const access_token = `fake_tok_${randomBytes(12).toString("hex")}`;
+        const refresh_token = `fake_ref_${randomBytes(12).toString("hex")}`;
+        tokens.add(access_token);
+        control.stats.tokenExchanges++;
+        return json(200, { access_token, refresh_token, token_type: "Bearer", expires_in: 3600 });
+      }
+      return json(400, { error: "unsupported_grant_type" });
+    }
+
+    // Streamable HTTP MCP Endpoint
+    if (req.method === "POST" && u.pathname === "/mcp") {
+      const auth = req.headers.authorization || "";
+      const tok = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+      if (!tok || !tokens.has(tok)) {
+        res.writeHead(401, {
+          "WWW-Authenticate": `Bearer realm="OAuth", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", scope="default"`,
+          "Content-Type": "text/plain",
+        });
+        return res.end("Unauthorized");
+      }
+      const raw = await readBody(req);
+      let msg;
+      try {
+        msg = JSON.parse(raw);
+      } catch {
+        return json(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+      }
+      if (msg.method === "initialize") {
+        const sid = `sess_${randomBytes(8).toString("hex")}`;
+        sessions.add(sid);
+        return json(
+          200,
+          {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "fake-notion-mcp", version: "0.1" },
+            },
+          },
+          { "Mcp-Session-Id": sid },
+        );
+      }
+      if (msg.method === "notifications/initialized") {
+        res.writeHead(202);
+        return res.end();
+      }
+      const sid = req.headers["mcp-session-id"];
+      if (!sid || !sessions.has(sid)) {
+        return json(404, { jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32000, message: "Unknown session" } });
+      }
+      if (msg.method === "tools/list") {
+        return json(200, {
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            tools: [
+              { name: "notion-list-recent-pages", description: "List recent Notion pages" },
+              { name: "notion-search", description: "Search Notion pages" },
+              { name: "notion-fetch", description: "Fetch a Notion page by ID or URL" },
+            ],
+          },
+        });
+      }
+      if (msg.method === "tools/call") {
+        const name = msg.params?.name;
+        const args = msg.params?.arguments || {};
+        if (name === "notion-list-recent-pages" || name === "notion-search") {
+          control.stats.searches++;
+          if (control.failSearch) {
+            return json(200, {
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { isError: true, content: [{ type: "text", text: "Upstream workspace temporarily unavailable" }] },
+            });
+          }
+          const q = String(args.query || "").trim().toLowerCase();
+          const all = docs();
+          const filtered = q ? all.filter((d) => d.title.toLowerCase().includes(q) || d.highlight.toLowerCase().includes(q)) : all;
+          const payload = {
+            results: filtered.map(({ id, url, title, type, highlight }) => ({ id, url, title, type, highlight })),
+          };
+          return json(200, {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { content: [{ type: "text", text: JSON.stringify(payload) }] },
+          });
+        }
+        if (name === "notion-fetch") {
+          control.stats.fetches++;
+          const want = String(args.id || "");
+          if (control.failFetch || want.includes("11112222333344445555666677778888")) {
+            return json(200, {
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { isError: true, content: [{ type: "text", text: "Page could not be read from Notion" }] },
+            });
+          }
+          const clean = want.replace(/-/g, "").toLowerCase();
+          const doc = docs().find((d) => clean.includes(d.id) || d.url === want);
+          if (!doc) {
+            return json(200, {
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { isError: true, content: [{ type: "text", text: "Page not found" }] },
+            });
+          }
+          const payload = { id: doc.id, url: doc.url, title: doc.title, type: doc.type, text: doc.text };
+          return json(200, {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { content: [{ type: "text", text: JSON.stringify(payload) }] },
+          });
+        }
+        return json(200, { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Unknown tool ${name}` } });
+      }
+      return json(400, { jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32601, message: "Unknown method" } });
+    }
+
+    res.writeHead(404);
+    res.end("Not found");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  origin = `http://127.0.0.1:${port}`;
+  return {
+    port,
+    origin,
+    url: `${origin}/mcp`,
+    control,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
