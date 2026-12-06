@@ -1390,7 +1390,7 @@ impl CollabCore {
 
     pub fn connect_context_source(&mut self, source: ContextSource, target: ContextMenuTarget, window: &mut Window, cx: &mut Context<Self>) {
         let adapter = adapter_for(source);
-        let McpSupport::Supported { endpoint, can_search, scopes } = adapter.mcp_support() else {
+        let McpSupport::Supported { endpoint, can_search, scopes, oauth } = adapter.mcp_support() else {
             return self.open_context_form(source, target, None, None, None, Some(window), cx);
         };
         if let Err(e) = self.web_view(window, cx) {
@@ -1418,8 +1418,15 @@ impl CollabCore {
         let mut saved = self.context_auth.get(&key).cloned().unwrap_or_default();
         let begin_endpoint = endpoint.clone();
         let begin_scopes = scopes.clone();
+        let begin_oauth = oauth.clone();
+        let proxy_base = std::env::var("COLLABCORE_OAUTH_PROXY_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.cfg.room_url.clone());
         let begin_task = cx.background_executor().spawn(async move {
-            mcp::begin_oauth(&begin_endpoint, &begin_scopes, &mut saved).map(|(url, pending)| (url, pending, saved))
+            mcp::begin_oauth(&begin_endpoint, &begin_scopes, &begin_oauth, Some(&proxy_base), &mut saved)
+                .map(|(url, pending)| (url, pending, saved))
         });
 
         cx.spawn(async move |this, cx| {

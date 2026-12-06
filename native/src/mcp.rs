@@ -216,6 +216,40 @@ pub fn discover_oauth(endpoint: &str) -> Result<OAuthDiscovery, McpError> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OAuthRedirect {
+    /// Dynamic loopback port: `http://127.0.0.1:<port>/callback`.
+    LoopbackAnyPort,
+    /// Fixed loopback host and port: `http://<host>:<port>/callback` (e.g. Slack PKCE).
+    FixedLoopback { host: &'static str, port: u16 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthOptions {
+    /// Pre-registered static OAuth client_id. When None, uses RFC 7591 dynamic client registration.
+    pub client_id: Option<String>,
+    /// Callback redirect policy.
+    pub redirect: OAuthRedirect,
+    /// Whether to include RFC 8707 `resource` on /authorize and /token.
+    pub send_resource: bool,
+    /// If Some(source), exchange and refresh tokens via `<service>/oauth/token` so client secrets stay off-device.
+    pub token_proxy_source: Option<&'static str>,
+    /// Extra query parameters appended to /authorize (e.g. `("access_type", "offline")`).
+    pub extra_auth_params: Vec<(&'static str, &'static str)>,
+}
+
+impl Default for OAuthOptions {
+    fn default() -> Self {
+        Self {
+            client_id: None,
+            redirect: OAuthRedirect::LoopbackAnyPort,
+            send_resource: true,
+            token_proxy_source: None,
+            extra_auth_params: Vec::new(),
+        }
+    }
+}
+
 pub struct OAuthPending {
     pub listener: TcpListener,
     pub redirect: String,
@@ -224,79 +258,129 @@ pub struct OAuthPending {
     verifier: String,
     client_id: String,
     token_endpoint: String,
-    resource: String,
+    resource: Option<String>,
+    token_proxy: Option<(String, String)>,
 }
 
 fn saved_callback_port(auth: &SourceAuthState) -> Option<u16> {
     let uri = auth.client.as_ref()?.get("redirect_uris")?.as_array()?.first()?.as_str()?;
-    let port = uri.strip_prefix("http://127.0.0.1:")?.split('/').next()?;
+    let rest = uri
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| uri.strip_prefix("http://localhost:"))?;
+    let port = rest.split('/').next()?;
     port.parse().ok()
 }
 
-/// Starts OAuth 2.1 + PKCE + RFC 7591 DCR for a remote MCP server.
-pub fn begin_oauth(endpoint: &str, requested_scopes: &[String], saved: &mut SourceAuthState) -> Result<(String, OAuthPending), McpError> {
+/// Starts OAuth 2.1 + PKCE (pre-registered client or RFC 7591 DCR) for a remote MCP server.
+pub fn begin_oauth(
+    endpoint: &str,
+    requested_scopes: &[String],
+    options: &OAuthOptions,
+    token_proxy_base_url: Option<&str>,
+    saved: &mut SourceAuthState,
+) -> Result<(String, OAuthPending), McpError> {
     let disc = discover_oauth(endpoint)?;
     let same_endpoint = saved.endpoint.as_deref() == Some(endpoint);
-    let listener = if same_endpoint {
-        saved_callback_port(saved)
-            .and_then(|p| TcpListener::bind(("127.0.0.1", p)).ok())
-            .or_else(|| TcpListener::bind(("127.0.0.1", 0)).ok())
-    } else {
-        TcpListener::bind(("127.0.0.1", 0)).ok()
-    }
-    .ok_or_else(|| McpError::Http("Couldn't open local sign-in callback port".into()))?;
-    let port = listener.local_addr().map_err(|e| McpError::Http(e.to_string()))?.port();
-    let redirect = format!("http://127.0.0.1:{port}/callback");
 
-    let reuse = same_endpoint
-        && saved
-            .client
-            .as_ref()
-            .and_then(|c| c.get("redirect_uris"))
-            .and_then(Value::as_array)
-            .is_some_and(|u| u.iter().any(|v| v.as_str() == Some(&redirect)));
+    let (listener, redirect) = match options.redirect {
+        OAuthRedirect::FixedLoopback { host, port } => {
+            let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|_| {
+                McpError::Http(format!("Local sign-in port {port} is busy; close what is using it and try again"))
+            })?;
+            (listener, format!("http://{host}:{port}/callback"))
+        }
+        OAuthRedirect::LoopbackAnyPort => {
+            let listener = if same_endpoint && options.client_id.is_none() {
+                saved_callback_port(saved)
+                    .and_then(|p| TcpListener::bind(("127.0.0.1", p)).ok())
+                    .or_else(|| TcpListener::bind(("127.0.0.1", 0)).ok())
+            } else {
+                TcpListener::bind(("127.0.0.1", 0)).ok()
+            }
+            .ok_or_else(|| McpError::Http("Couldn't open local sign-in callback port".into()))?;
+            let port = listener.local_addr().map_err(|e| McpError::Http(e.to_string()))?.port();
+            (listener, format!("http://127.0.0.1:{port}/callback"))
+        }
+    };
 
-    let client_id = if reuse {
-        saved
-            .client
-            .as_ref()
-            .and_then(|c| c.get("client_id"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| McpError::Protocol("Saved client missing client_id".into()))?
-            .to_string()
-    } else {
-        let reg_url = disc.registration_endpoint.as_deref().ok_or(McpError::NoDynamicRegistration)?;
-        let mut reg_body = json!({
-            "client_name": "CollabCore",
-            "redirect_uris": [&redirect],
-            "grant_types": ["authorization_code", "refresh_token"],
-            "response_types": ["code"],
-            "token_endpoint_auth_method": "none"
-        });
-        if !requested_scopes.is_empty() {
-            reg_body["scope"] = json!(requested_scopes.join(" "));
+    let resource_opt = if options.send_resource { Some(disc.resource.clone()) } else { None };
+    let token_proxy = options.token_proxy_source.and_then(|src| {
+        let base = token_proxy_base_url?.trim().trim_end_matches('/');
+        if base.is_empty() {
+            None
+        } else {
+            Some((format!("{base}/oauth/token"), src.to_string()))
         }
-        let mut res = http()
-            .post(reg_url)
-            .header("Accept", "application/json")
-            .send_json(&reg_body)
-            .map_err(|e| McpError::Http(format!("Couldn't register client: {e}")))?;
-        let status = res.status().as_u16();
-        let text = res.body_mut().read_to_string().unwrap_or_default();
-        if status != 200 && status != 201 {
-            return Err(McpError::RegistrationRejected(status, text.chars().take(120).collect()));
-        }
-        let client: Value = serde_json::from_str(&text).map_err(|_| McpError::Protocol("Invalid registration response".into()))?;
-        let cid = client
-            .get("client_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| McpError::Protocol("Registration response missing client_id".into()))?
-            .to_string();
+    });
+
+    let client_id = if let Some(static_cid) = options.client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let cid = static_cid.to_string();
         saved.endpoint = Some(endpoint.to_string());
-        saved.resource = Some(disc.resource.clone());
+        saved.resource = resource_opt.clone();
         saved.token_endpoint = Some(disc.token_endpoint.clone());
-        saved.client = Some(client);
+        saved.token_proxy_url = token_proxy.as_ref().map(|(u, _)| u.clone());
+        saved.token_proxy_source = token_proxy.as_ref().map(|(_, s)| s.clone());
+        saved.client = Some(json!({
+            "client_id": &cid,
+            "redirect_uris": [&redirect],
+            "pre_registered": true
+        }));
         cid
+    } else {
+        let reuse = same_endpoint
+            && saved
+                .client
+                .as_ref()
+                .and_then(|c| c.get("redirect_uris"))
+                .and_then(Value::as_array)
+                .is_some_and(|u| u.iter().any(|v| v.as_str() == Some(&redirect)));
+
+        if reuse {
+            saved.token_proxy_url = token_proxy.as_ref().map(|(u, _)| u.clone());
+            saved.token_proxy_source = token_proxy.as_ref().map(|(_, s)| s.clone());
+            saved
+                .client
+                .as_ref()
+                .and_then(|c| c.get("client_id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| McpError::Protocol("Saved client missing client_id".into()))?
+                .to_string()
+        } else {
+            let reg_url = disc.registration_endpoint.as_deref().ok_or(McpError::NoDynamicRegistration)?;
+            let mut reg_body = json!({
+                "client_name": "CollabCore",
+                "redirect_uris": [&redirect],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none"
+            });
+            if !requested_scopes.is_empty() {
+                reg_body["scope"] = json!(requested_scopes.join(" "));
+            }
+            let mut res = http()
+                .post(reg_url)
+                .header("Accept", "application/json")
+                .send_json(&reg_body)
+                .map_err(|e| McpError::Http(format!("Couldn't register client: {e}")))?;
+            let status = res.status().as_u16();
+            let text = res.body_mut().read_to_string().unwrap_or_default();
+            if status != 200 && status != 201 {
+                return Err(McpError::RegistrationRejected(status, text.chars().take(120).collect()));
+            }
+            let client: Value = serde_json::from_str(&text).map_err(|_| McpError::Protocol("Invalid registration response".into()))?;
+            let cid = client
+                .get("client_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| McpError::Protocol("Registration response missing client_id".into()))?
+                .to_string();
+            saved.endpoint = Some(endpoint.to_string());
+            saved.resource = resource_opt.clone();
+            saved.token_endpoint = Some(disc.token_endpoint.clone());
+            saved.token_proxy_url = token_proxy.as_ref().map(|(u, _)| u.clone());
+            saved.token_proxy_source = token_proxy.as_ref().map(|(_, s)| s.clone());
+            saved.client = Some(client);
+            cid
+        }
     };
 
     let mut rand = [0u8; 32];
@@ -313,10 +397,15 @@ pub fn begin_oauth(endpoint: &str, requested_scopes: &[String], saved: &mut Sour
         ("code_challenge", challenge),
         ("code_challenge_method", "S256".to_string()),
         ("state", state.clone()),
-        ("resource", disc.resource.clone()),
     ];
+    if let Some(res) = &resource_opt {
+        params.push(("resource", res.clone()));
+    }
     if !requested_scopes.is_empty() {
         params.push(("scope", requested_scopes.join(" ")));
+    }
+    for (k, v) in &options.extra_auth_params {
+        params.push((*k, (*v).to_string()));
     }
     let query: String = params.iter().map(|(k, v)| format!("{k}={}", urlencode(v))).collect::<Vec<_>>().join("&");
     let sep = if disc.authorization_endpoint.contains('?') { '&' } else { '?' };
@@ -332,7 +421,8 @@ pub fn begin_oauth(endpoint: &str, requested_scopes: &[String], saved: &mut Sour
             verifier,
             client_id,
             token_endpoint: disc.token_endpoint,
-            resource: disc.resource,
+            resource: resource_opt,
+            token_proxy,
         },
     ))
 }
@@ -382,31 +472,65 @@ pub fn finish_oauth(pending: OAuthPending, saved: &mut SourceAuthState, endpoint
     let _ = stream.flush();
 
     let code = result?;
-    let form = [
-        ("grant_type", "authorization_code"),
-        ("code", code.as_str()),
-        ("redirect_uri", pending.redirect.as_str()),
-        ("client_id", pending.client_id.as_str()),
-        ("code_verifier", pending.verifier.as_str()),
-        ("resource", pending.resource.as_str()),
-    ];
-    let mut res = http()
-        .post(&pending.token_endpoint)
-        .header("Accept", "application/json")
-        .send_form(form)
-        .map_err(|e| McpError::Http(format!("Token exchange failed: {e}")))?;
+    let mut res = if let Some((proxy_url, proxy_source)) = &pending.token_proxy {
+        let payload = json!({
+            "source": proxy_source,
+            "grant_type": "authorization_code",
+            "client_id": pending.client_id,
+            "code": code,
+            "redirect_uri": pending.redirect,
+            "code_verifier": pending.verifier,
+        });
+        http()
+            .post(proxy_url)
+            .header("Accept", "application/json")
+            .send_json(&payload)
+            .map_err(|e| McpError::Http(format!("Token exchange failed: {e}")))?
+    } else {
+        let mut form: Vec<(&str, &str)> = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", pending.redirect.as_str()),
+            ("client_id", pending.client_id.as_str()),
+            ("code_verifier", pending.verifier.as_str()),
+        ];
+        if let Some(res_uri) = pending.resource.as_deref() {
+            form.push(("resource", res_uri));
+        }
+        http()
+            .post(&pending.token_endpoint)
+            .header("Accept", "application/json")
+            .send_form(form)
+            .map_err(|e| McpError::Http(format!("Token exchange failed: {e}")))?
+    };
     let code_status = res.status().as_u16();
     let text = res.body_mut().read_to_string().unwrap_or_default();
     if code_status != 200 {
-        return Err(McpError::Http(format!("Token exchange failed (HTTP {code_status})")));
+        let err_code = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from));
+        let msg = match err_code {
+            Some(c) if !c.is_empty() => format!("Token exchange failed ({c})"),
+            _ => format!("Token exchange failed (HTTP {code_status})"),
+        };
+        return Err(McpError::Http(msg));
     }
     let tokens: Value = serde_json::from_str(&text).map_err(|_| McpError::Protocol("Invalid token response".into()))?;
+    if tokens.get("ok").and_then(Value::as_bool) == Some(false) {
+        let err_code = tokens.get("error").and_then(Value::as_str).unwrap_or("unknown");
+        return Err(McpError::Http(format!("Token exchange failed ({err_code})")));
+    }
     if tokens.get("access_token").and_then(Value::as_str).unwrap_or("").is_empty() {
+        if let Some(err_code) = tokens.get("error").and_then(Value::as_str) {
+            return Err(McpError::Http(format!("Token exchange failed ({err_code})")));
+        }
         return Err(McpError::Protocol("Token response missing access_token".into()));
     }
     saved.endpoint = Some(endpoint.to_string());
-    saved.resource = Some(pending.resource);
+    saved.resource = pending.resource;
     saved.token_endpoint = Some(pending.token_endpoint);
+    saved.token_proxy_url = pending.token_proxy.as_ref().map(|(u, _)| u.clone());
+    saved.token_proxy_source = pending.token_proxy.as_ref().map(|(_, s)| s.clone());
     saved.tokens = Some(tokens);
     Ok(())
 }
@@ -416,30 +540,47 @@ pub fn refresh_oauth(saved: &mut SourceAuthState) -> Result<bool, McpError> {
     let Some(refresh) = saved.refresh_token().map(String::from) else {
         return Ok(false);
     };
-    let Some(token_endpoint) = saved.token_endpoint.clone() else {
-        return Ok(false);
-    };
     let Some(client_id) = saved.client.as_ref().and_then(|c| c.get("client_id")).and_then(Value::as_str).map(String::from) else {
         return Ok(false);
     };
-    let mut form: Vec<(&str, &str)> = vec![
-        ("grant_type", "refresh_token"),
-        ("refresh_token", refresh.as_str()),
-        ("client_id", client_id.as_str()),
-    ];
-    let resource = saved.resource.clone();
-    if let Some(res) = resource.as_deref() {
-        form.push(("resource", res));
-    }
-    let mut res = http()
-        .post(&token_endpoint)
-        .header("Accept", "application/json")
-        .send_form(form)
-        .map_err(|e| McpError::Http(format!("Token refresh failed: {e}")))?;
+    let mut res = if let (Some(proxy_url), Some(proxy_source)) = (saved.token_proxy_url.as_deref(), saved.token_proxy_source.as_deref()) {
+        let payload = json!({
+            "source": proxy_source,
+            "grant_type": "refresh_token",
+            "client_id": client_id,
+            "refresh_token": refresh,
+        });
+        http()
+            .post(proxy_url)
+            .header("Accept", "application/json")
+            .send_json(&payload)
+            .map_err(|e| McpError::Http(format!("Token refresh failed: {e}")))?
+    } else {
+        let Some(token_endpoint) = saved.token_endpoint.clone() else {
+            return Ok(false);
+        };
+        let mut form: Vec<(&str, &str)> = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+            ("client_id", client_id.as_str()),
+        ];
+        let resource = saved.resource.clone();
+        if let Some(res) = resource.as_deref() {
+            form.push(("resource", res));
+        }
+        http()
+            .post(&token_endpoint)
+            .header("Accept", "application/json")
+            .send_form(form)
+            .map_err(|e| McpError::Http(format!("Token refresh failed: {e}")))?
+    };
     if res.status().as_u16() != 200 {
         return Ok(false);
     }
     let mut tokens: Value = res.body_mut().read_json().map_err(|_| McpError::Protocol("Invalid refresh response".into()))?;
+    if tokens.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Ok(false);
+    }
     if tokens.get("access_token").and_then(Value::as_str).unwrap_or("").is_empty() {
         return Ok(false);
     }

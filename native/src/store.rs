@@ -234,6 +234,10 @@ pub struct SourceAuthState {
     pub resource: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_proxy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_proxy_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

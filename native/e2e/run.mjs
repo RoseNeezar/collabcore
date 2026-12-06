@@ -2122,6 +2122,194 @@ try {
     await V99.click("back-to-boards");
     await V99.until((s) => s.screen === "pick", 5000, "V99 back-to-boards returns to board picker");
     await V99.stop();
+
+    // A6: Pre-registered confidential OAuth client (no DCR) + Worker POST /oauth/token exchange & refresh
+    const GH_TEST_CID = "fake_gh_client_id";
+    const GH_TEST_SECRET = "fake_gh_secret_e2e_only";
+    const fakeGhMcp = await startFakeMcpServer({
+      mode: "github",
+      disableDcr: true,
+      preRegisteredClient: {
+        client_id: GH_TEST_CID,
+        client_secret: GH_TEST_SECRET,
+        allowLoopbackAnyPort: true,
+      },
+    });
+    prodCleanups.push(() => fakeGhMcp.close());
+    const oauthPort = await freePort();
+    const oauthUrl = `http://127.0.0.1:${oauthPort}`;
+    const oauthPersist = path.join(tmp, "room-oauth");
+    const oauthLogPath = path.join(tmp, "oauth-wrangler.log");
+    const oauthWrangler = spawn(
+      path.join(ROOT, "node_modules/.bin/wrangler"),
+      [
+        "dev",
+        "--config",
+        path.join(ROOT, "service/wrangler.jsonc"),
+        "--ip",
+        "127.0.0.1",
+        "--port",
+        String(oauthPort),
+        "--persist-to",
+        oauthPersist,
+        "--var",
+        `OAUTH_GITHUB_CLIENT_ID:${GH_TEST_CID}`,
+        "--var",
+        `OAUTH_GITHUB_CLIENT_SECRET:${GH_TEST_SECRET}`,
+        "--var",
+        `OAUTH_GITHUB_TOKEN_URL:${fakeGhMcp.origin}/token`,
+        "--show-interactive-dev-session=false",
+      ],
+      {
+        cwd: ROOT,
+        detached: true,
+        stdio: ["ignore", openSync(oauthLogPath, "a"), openSync(oauthLogPath, "a")],
+        env: { ...process.env, CI: "1", WRANGLER_SEND_METRICS: "false" },
+      },
+    );
+    prodCleanups.push(() => {
+      try { process.kill(-oauthWrangler.pid, "SIGTERM"); } catch {}
+    });
+    await waitFor(
+      async () => {
+        try {
+          return (await fetch(`${oauthUrl}/health`)).ok;
+        } catch {
+          return false;
+        }
+      },
+      30000,
+      "oauth wrangler health",
+    );
+
+    // Worker /oauth/token negative security checks
+    const badSourceRes = await fetch(`${oauthUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: "evil", grant_type: "refresh_token", client_id: GH_TEST_CID, refresh_token: "x" }),
+    });
+    const badCidRes = await fetch(`${oauthUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: "github", grant_type: "refresh_token", client_id: "wrong_cid", refresh_token: "x" }),
+    });
+    const badRedirectRes = await fetch(`${oauthUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: "github",
+        grant_type: "authorization_code",
+        client_id: GH_TEST_CID,
+        code: "abc",
+        redirect_uri: "https://evil.example/callback",
+        code_verifier: "a".repeat(43),
+      }),
+    });
+    const unconfiguredRes = await fetch(`${oauthUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: "google-drive", grant_type: "refresh_token", client_id: "any", refresh_token: "x" }),
+    });
+    check(
+      badSourceRes.status === 400 &&
+        badCidRes.status === 403 &&
+        badRedirectRes.status === 400 &&
+        unconfiguredRes.status === 503,
+      `A6: Worker /oauth/token rejects bad source (${badSourceRes.status}), mismatched client_id (${badCidRes.status}), non-loopback redirect (${badRedirectRes.status}), and unconfigured provider (${unconfiguredRes.status})`,
+    );
+
+    const oauthRoom = await (await fetch(`${oauthUrl}/rooms`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Pre-reg OAuth Board" }),
+    })).json();
+    const dataGh = path.join(tmp, "gh-prereg");
+    extraDirs.push(dataGh);
+    mkdirSync(dataGh, { recursive: true });
+    writeFileSync(path.join(dataGh, "identity.json"), readFileSync(path.join(dataPA, "identity.json")));
+    writeFileSync(
+      path.join(dataGh, "rooms.json"),
+      JSON.stringify({
+        current: oauthRoom.id,
+        rooms: [{ id: oauthRoom.id, secret: oauthRoom.secret, name: oauthRoom.name, service: oauthUrl }],
+      }),
+    );
+    const GH = new App("GH", dataGh, {
+      COLLABCORE_ROOM_URL: oauthUrl,
+      COLLABCORE_MCP_GITHUB_URL: fakeGhMcp.url,
+      COLLABCORE_MCP_GITHUB_CLIENT_ID: GH_TEST_CID,
+      T3_ORIGIN: `http://127.0.0.1:${deadT3}`,
+    });
+    apps.push(GH);
+    GH.start();
+    await GH.until((s) => s.screen === "board" && s.live, 20000, "GH board open");
+    await GH.click("view-context");
+    await GH.click("board-ctx-add");
+    await GH.click("ctx-menu-github");
+    await GH.until(
+      (s) =>
+        s.sourceConnect?.source === "github" &&
+        s.sourceConnect?.stage === "signing-in" &&
+        s.webview?.shown &&
+        s.webview.current?.startsWith(`${fakeGhMcp.origin}/authorize`),
+      20000,
+      "GH: pre-registered GitHub OAuth sign-in page loaded in WKWebView",
+    );
+    await GH.webClick("Approve access", false, "source-connect-view");
+    let ghState = await GH.until(
+      (s) =>
+        s.connectedSources?.includes("github") &&
+        s.contextPicker?.source === "github" &&
+        !s.contextPicker.loading &&
+        s.contextPicker.hits.length >= 1,
+      20000,
+      "GH: connected via Worker /oauth/token and picker populated",
+    );
+    const ghAuthPath = path.join(dataGh, "context-auth.json");
+    const ghAuthRaw = readFileSync(ghAuthPath, "utf8");
+    const ghAuthMode = statSync(ghAuthPath).mode & 0o777;
+    check(
+      ghAuthMode === 0o600 &&
+        fakeGhMcp.control.stats.registrations === 0 &&
+        fakeGhMcp.control.stats.authorizations === 1 &&
+        fakeGhMcp.control.stats.tokenExchanges === 1 &&
+        !ghAuthRaw.includes(GH_TEST_SECRET),
+      "A6: pre-registered client skipped DCR, exchanged code via Worker /oauth/token with server-side secret, and kept secret off disk",
+    );
+
+    await GH.click("ctx-pick-0");
+    ghState = await GH.until(
+      (s) => s.contexts.some((c) => c.title === "Pre-registered MCP issue" && c.via === "mcp"),
+      15000,
+      "GH: picked GitHub issue added",
+    );
+    const ghCtx = ghState.contexts.find((c) => c.title === "Pre-registered MCP issue");
+    const ghCacheFile = path.join(dataGh, "context-cache", `${ghCtx.id}.md`);
+    check(
+      ghCtx.source === "GitHub" &&
+        ghCtx.via === "mcp" &&
+        existsSync(ghCacheFile) &&
+        readFileSync(ghCacheFile, "utf8").includes("GH_BODY_V1"),
+      "A6: pre-registered GitHub adapter fetched and cached issue body",
+    );
+
+    // Expire access token so Refresh must call Worker POST /oauth/token (grant_type=refresh_token)
+    fakeGhMcp.control.expireAccessTokens();
+    fakeGhMcp.control.bumpVersion();
+    await GH.click(`ctx-refresh-${ghCtx.id}`);
+    await GH.until(
+      (s) => s.contexts.find((c) => c.id === ghCtx.id)?.title === "Pre-registered MCP issue (v2)",
+      15000,
+      "GH: refreshed GitHub item after access token expiry via Worker refresh_token proxy",
+    );
+    const oauthLogs = existsSync(oauthLogPath) ? readFileSync(oauthLogPath, "utf8") : "";
+    check(
+      fakeGhMcp.control.stats.tokenRefreshes >= 1 &&
+        readFileSync(ghCacheFile, "utf8").includes("GH_BODY_V2") &&
+        !oauthLogs.includes(GH_TEST_SECRET),
+      "A6: token refresh succeeded via Worker /oauth/token and Worker logs never leaked client secret",
+    );
+    await GH.stop();
   } finally {
     for (const fn of prodCleanups.reverse()) await Promise.resolve(fn()).catch(() => {});
   }

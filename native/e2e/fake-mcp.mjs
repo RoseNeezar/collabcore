@@ -15,10 +15,23 @@ function readBody(req) {
   });
 }
 
-export async function startFakeMcpServer() {
+export async function startFakeMcpServer(opts = {}) {
+  const mode = opts.mode || "notion";
+  const disableDcr = Boolean(opts.disableDcr);
+  const preRegistered = opts.preRegisteredClient || null;
+
   const clients = new Map();
+  if (preRegistered?.client_id) {
+    clients.set(preRegistered.client_id, {
+      client_id: preRegistered.client_id,
+      client_secret: preRegistered.client_secret || null,
+      redirect_uris: preRegistered.redirect_uris || [],
+      allowLoopbackAnyPort: Boolean(preRegistered.allowLoopbackAnyPort),
+    });
+  }
   const codes = new Map();
   const tokens = new Set();
+  const refreshTokens = new Map();
   const sessions = new Set();
 
   let version = 1;
@@ -28,10 +41,14 @@ export async function startFakeMcpServer() {
     bumpVersion() {
       version += 1;
     },
+    expireAccessTokens() {
+      tokens.clear();
+    },
     stats: {
       registrations: 0,
       authorizations: 0,
       tokenExchanges: 0,
+      tokenRefreshes: 0,
       searches: 0,
       fetches: 0,
     },
@@ -90,20 +107,24 @@ export async function startFakeMcpServer() {
 
     // RFC 8414 Authorization Server Metadata
     if (req.method === "GET" && u.pathname === "/.well-known/oauth-authorization-server") {
-      return json(200, {
+      const meta = {
         issuer: origin,
         authorization_endpoint: `${origin}/authorize`,
         token_endpoint: `${origin}/token`,
-        registration_endpoint: `${origin}/register`,
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code", "refresh_token"],
         code_challenge_methods_supported: ["S256"],
-        token_endpoint_auth_methods_supported: ["none"],
-      });
+        token_endpoint_auth_methods_supported: [preRegistered?.client_secret ? "client_secret_post" : "none"],
+      };
+      if (!disableDcr) meta.registration_endpoint = `${origin}/register`;
+      return json(200, meta);
     }
 
     // RFC 7591 Dynamic Client Registration
     if (req.method === "POST" && u.pathname === "/register") {
+      if (disableDcr) {
+        return json(404, { error: "registration_not_supported" });
+      }
       const raw = await readBody(req);
       let body;
       try {
@@ -136,7 +157,11 @@ export async function startFakeMcpServer() {
       const code_challenge = u.searchParams.get("code_challenge") || "";
       const method = u.searchParams.get("code_challenge_method") || "";
       const client = clients.get(client_id);
-      if (!client || !client.redirect_uris.includes(redirect_uri) || method !== "S256" || !code_challenge) {
+      const redirectOk =
+        client &&
+        (client.redirect_uris.includes(redirect_uri) ||
+          (client.allowLoopbackAnyPort && /^http:\/\/127\.0\.0\.1:\d+\/callback$/.test(redirect_uri)));
+      if (!client || !redirectOk || method !== "S256" || !code_challenge) {
         res.writeHead(400, { "Content-Type": "text/plain" });
         return res.end("Invalid OAuth authorize request");
       }
@@ -144,8 +169,9 @@ export async function startFakeMcpServer() {
       codes.set(code, { client_id, redirect_uri, code_challenge });
       control.stats.authorizations++;
       const approveUrl = `${redirect_uri}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
+      const providerLabel = mode === "github" ? "GitHub" : "Notion";
       const html = `<!doctype html><html><body style="margin:0;padding:36px;background:#15171c;color:#eceae4;font-family:-apple-system,sans-serif">
-        <h2>Connect Notion (e2e)</h2>
+        <h2>Connect ${providerLabel} (e2e)</h2>
         <p>CollabCore wants read access to your workspace pages.</p>
         <button id="approve" style="padding:10px 18px;font-size:15px;cursor:pointer">Approve access</button>
         <script>document.getElementById("approve").addEventListener("click", function () { location.href = ${JSON.stringify(approveUrl)}; });</script>
@@ -154,15 +180,19 @@ export async function startFakeMcpServer() {
       return res.end(html);
     }
 
-    // OAuth Token Endpoint (PKCE S256 verified)
+    // OAuth Token Endpoint (PKCE S256 + optional client_secret verified)
     if (req.method === "POST" && u.pathname === "/token") {
       const raw = await readBody(req);
       const params = new URLSearchParams(raw);
       const grant = params.get("grant_type");
+      const client_id = params.get("client_id") || "";
+      const client = clients.get(client_id);
+      if (client?.client_secret && params.get("client_secret") !== client.client_secret) {
+        return json(401, { error: "invalid_client" });
+      }
       if (grant === "authorization_code") {
         const code = params.get("code") || "";
         const verifier = params.get("code_verifier") || "";
-        const client_id = params.get("client_id") || "";
         const redirect_uri = params.get("redirect_uri") || "";
         const rec = codes.get(code);
         codes.delete(code);
@@ -176,8 +206,22 @@ export async function startFakeMcpServer() {
         const access_token = `fake_tok_${randomBytes(12).toString("hex")}`;
         const refresh_token = `fake_ref_${randomBytes(12).toString("hex")}`;
         tokens.add(access_token);
+        refreshTokens.set(refresh_token, client_id);
         control.stats.tokenExchanges++;
         return json(200, { access_token, refresh_token, token_type: "Bearer", expires_in: 3600 });
+      }
+      if (grant === "refresh_token") {
+        const refresh = params.get("refresh_token") || "";
+        if (!refresh || refreshTokens.get(refresh) !== client_id) {
+          return json(400, { error: "invalid_grant" });
+        }
+        refreshTokens.delete(refresh);
+        const access_token = `fake_tok_${randomBytes(12).toString("hex")}`;
+        const next_refresh = `fake_ref_${randomBytes(12).toString("hex")}`;
+        tokens.add(access_token);
+        refreshTokens.set(next_refresh, client_id);
+        control.stats.tokenRefreshes++;
+        return json(200, { access_token, refresh_token: next_refresh, token_type: "Bearer", expires_in: 3600 });
       }
       return json(400, { error: "unsupported_grant_type" });
     }
@@ -226,21 +270,60 @@ export async function startFakeMcpServer() {
         return json(404, { jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32000, message: "Unknown session" } });
       }
       if (msg.method === "tools/list") {
+        const tools =
+          mode === "github"
+            ? [
+                { name: "search_repositories", description: "Search repositories" },
+                { name: "search_issues", description: "Search issues" },
+                { name: "issue_read", description: "Read an issue" },
+                { name: "pull_request_read", description: "Read a pull request" },
+                { name: "get_file_contents", description: "Read file contents" },
+              ]
+            : [
+                { name: "notion-list-recent-pages", description: "List recent Notion pages" },
+                { name: "notion-search", description: "Search Notion pages" },
+                { name: "notion-fetch", description: "Fetch a Notion page by ID or URL" },
+              ];
         return json(200, {
           jsonrpc: "2.0",
           id: msg.id,
-          result: {
-            tools: [
-              { name: "notion-list-recent-pages", description: "List recent Notion pages" },
-              { name: "notion-search", description: "Search Notion pages" },
-              { name: "notion-fetch", description: "Fetch a Notion page by ID or URL" },
-            ],
-          },
+          result: { tools },
         });
       }
       if (msg.method === "tools/call") {
         const name = msg.params?.name;
         const args = msg.params?.arguments || {};
+        if (mode === "github" && (name === "search_repositories" || name === "search_issues")) {
+          control.stats.searches++;
+          const vSuffix = version > 1 ? ` (v${version})` : "";
+          const payload = {
+            items: [
+              {
+                html_url: "https://github.com/RoseNeezar/collabcore/issues/42",
+                title: `Pre-registered MCP issue${vSuffix}`,
+                state: "open",
+              },
+            ],
+          };
+          return json(200, {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { content: [{ type: "text", text: JSON.stringify(payload) }] },
+          });
+        }
+        if (mode === "github" && (name === "issue_read" || name === "pull_request_read" || name === "get_file_contents")) {
+          control.stats.fetches++;
+          const vSuffix = version > 1 ? ` (v${version})` : "";
+          const payload = {
+            title: `Pre-registered MCP issue${vSuffix}`,
+            body: `Fetched via pre-registered GitHub client + Worker token proxy. GH_BODY_V${version}`,
+          };
+          return json(200, {
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { content: [{ type: "text", text: JSON.stringify(payload) }] },
+          });
+        }
         if (name === "notion-list-recent-pages" || name === "notion-search") {
           control.stats.searches++;
           if (control.failSearch) {

@@ -50,13 +50,41 @@ pub struct ContextSearchHit {
     pub subtitle: Option<String>,
 }
 
-/// Whether a source can connect via remote MCP with zero-config OAuth + DCR today.
+/// Pre-registered OAuth client IDs (public, non-secret).
+/// Client secrets must never be shipped in the native binary; configure them as Cloudflare Worker
+/// secrets (`OAUTH_GITHUB_CLIENT_SECRET`, `OAUTH_GOOGLE_DRIVE_CLIENT_SECRET`, `OAUTH_SLACK_CLIENT_SECRET`).
+/// Populate each `Some("...")` once registered (or set the matching `COLLABCORE_MCP_*_CLIENT_ID` env var).
+const GITHUB_OAUTH_CLIENT_ID: Option<&str> = None;
+const GOOGLE_DRIVE_OAUTH_CLIENT_ID: Option<&str> = None;
+const SLACK_OAUTH_CLIENT_ID: Option<&str> = None;
+
+/// Fixed localhost callback port registered on the Slack app (`http://localhost:43821/callback`, PKCE enabled).
+const SLACK_OAUTH_CALLBACK_PORT: u16 = 43821;
+
+fn resolve_client_id(baked: Option<&str>, env_key: &str) -> Option<String> {
+    std::env::var(env_key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| baked.map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+}
+
+fn slack_callback_port() -> u16 {
+    std::env::var("COLLABCORE_MCP_SLACK_CALLBACK_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(SLACK_OAUTH_CALLBACK_PORT)
+}
+
+/// Whether a source can connect via remote MCP (OAuth + DCR or pre-registered client).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpSupport {
     Supported {
         endpoint: String,
         can_search: bool,
         scopes: Vec<String>,
+        oauth: crate::mcp::OAuthOptions,
     },
     LinkOnly {
         /// Plain one-line user-facing explanation (no jargon).
@@ -263,6 +291,7 @@ impl ContextAdapter for NotionAdapter {
             endpoint,
             can_search: true,
             scopes: vec![],
+            oauth: crate::mcp::OAuthOptions::default(),
         }
     }
 
@@ -395,11 +424,26 @@ impl ContextAdapter for GoogleDriveAdapter {
         "https://docs.google.com/document/d/..."
     }
     fn mcp_support(&self) -> McpSupport {
-        if let Some(endpoint) = env_url("COLLABCORE_MCP_GOOGLE_DRIVE_URL") {
+        let client_id = resolve_client_id(GOOGLE_DRIVE_OAUTH_CLIENT_ID, "COLLABCORE_MCP_GOOGLE_DRIVE_CLIENT_ID");
+        let custom_url = env_url("COLLABCORE_MCP_GOOGLE_DRIVE_URL");
+        if client_id.is_some() || custom_url.is_some() {
+            let endpoint = custom_url.unwrap_or_else(|| "https://drivemcp.googleapis.com/mcp/v1".into());
+            let oauth = if client_id.is_some() {
+                crate::mcp::OAuthOptions {
+                    client_id,
+                    redirect: crate::mcp::OAuthRedirect::LoopbackAnyPort,
+                    send_resource: false,
+                    token_proxy_source: Some("google-drive"),
+                    extra_auth_params: vec![("access_type", "offline")],
+                }
+            } else {
+                crate::mcp::OAuthOptions::default()
+            };
             McpSupport::Supported {
                 endpoint,
                 can_search: true,
                 scopes: vec!["https://www.googleapis.com/auth/drive.readonly".into()],
+                oauth,
             }
         } else {
             McpSupport::LinkOnly {
@@ -426,7 +470,15 @@ impl ContextAdapter for GoogleDriveAdapter {
         let val = if q.is_empty() && mcp.has_tool("list_recent_files") {
             mcp.call_tool("list_recent_files", json!({ "pageSize": 20 }))?
         } else {
-            mcp.call_tool("search_files", json!({ "query": q, "pageSize": 20 }))?
+            let drive_query = if q.is_empty() {
+                "trashed = false".to_string()
+            } else if q.contains(" contains ") || q.contains('=') {
+                q.to_string()
+            } else {
+                let escaped = q.replace('\\', "\\\\").replace('\'', "\\'");
+                format!("fullText contains '{escaped}' and trashed = false")
+            };
+            mcp.call_tool("search_files", json!({ "query": drive_query, "pageSize": 20 }))?
         };
         let arr = val.get("files").or_else(|| val.get("results")).and_then(Value::as_array).cloned().unwrap_or_default();
         let mut hits = Vec::new();
@@ -533,6 +585,7 @@ impl ContextAdapter for FigmaAdapter {
                 endpoint,
                 can_search: false,
                 scopes: vec!["mcp:connect".into()],
+                oauth: crate::mcp::OAuthOptions::default(),
             }
         } else {
             McpSupport::LinkOnly {
@@ -639,11 +692,43 @@ impl ContextAdapter for SlackAdapter {
         "https://your-team.slack.com/archives/..."
     }
     fn mcp_support(&self) -> McpSupport {
-        if let Some(endpoint) = env_url("COLLABCORE_MCP_SLACK_URL") {
+        let client_id = resolve_client_id(SLACK_OAUTH_CLIENT_ID, "COLLABCORE_MCP_SLACK_CLIENT_ID");
+        let custom_url = env_url("COLLABCORE_MCP_SLACK_URL");
+        if client_id.is_some() || custom_url.is_some() {
+            let endpoint = custom_url.unwrap_or_else(|| "https://mcp.slack.com/mcp".into());
+            let oauth = if client_id.is_some() {
+                crate::mcp::OAuthOptions {
+                    client_id,
+                    redirect: crate::mcp::OAuthRedirect::FixedLoopback {
+                        host: "localhost",
+                        port: slack_callback_port(),
+                    },
+                    send_resource: false,
+                    token_proxy_source: Some("slack"),
+                    extra_auth_params: vec![],
+                }
+            } else {
+                crate::mcp::OAuthOptions::default()
+            };
             McpSupport::Supported {
                 endpoint,
                 can_search: true,
-                scopes: vec!["search:read.public".into(), "channels:history".into(), "channels:read".into()],
+                scopes: vec![
+                    "search:read.public".into(),
+                    "search:read.private".into(),
+                    "search:read.mpim".into(),
+                    "search:read.im".into(),
+                    "channels:history".into(),
+                    "channels:read".into(),
+                    "groups:history".into(),
+                    "groups:read".into(),
+                    "im:history".into(),
+                    "im:read".into(),
+                    "mpim:history".into(),
+                    "mpim:read".into(),
+                    "users:read".into(),
+                ],
+                oauth,
             }
         } else {
             McpSupport::LinkOnly {
@@ -661,6 +746,8 @@ impl ContextAdapter for SlackAdapter {
         let q = query.trim();
         let val = if q.is_empty() && mcp.has_tool("slack_search_channels") {
             mcp.call_tool("slack_search_channels", json!({ "query": "", "limit": 20 }))?
+        } else if mcp.has_tool("slack_search_public_and_private") {
+            mcp.call_tool("slack_search_public_and_private", json!({ "query": q, "limit": 20 }))?
         } else {
             mcp.call_tool("slack_search_public", json!({ "query": q, "limit": 20 }))?
         };
@@ -772,11 +859,29 @@ impl ContextAdapter for GitHubAdapter {
         "https://github.com/owner/repo/issues/..."
     }
     fn mcp_support(&self) -> McpSupport {
-        if let Some(endpoint) = env_url("COLLABCORE_MCP_GITHUB_URL") {
+        let client_id = resolve_client_id(GITHUB_OAUTH_CLIENT_ID, "COLLABCORE_MCP_GITHUB_CLIENT_ID");
+        let custom_url = env_url("COLLABCORE_MCP_GITHUB_URL");
+        if client_id.is_some() || custom_url.is_some() {
+            let endpoint = custom_url.unwrap_or_else(|| "https://api.githubcopilot.com/mcp/readonly".into());
+            let (scopes, oauth) = if client_id.is_some() {
+                (
+                    vec!["offline_access".into()],
+                    crate::mcp::OAuthOptions {
+                        client_id,
+                        redirect: crate::mcp::OAuthRedirect::LoopbackAnyPort,
+                        send_resource: false,
+                        token_proxy_source: Some("github"),
+                        extra_auth_params: vec![],
+                    },
+                )
+            } else {
+                (vec![], crate::mcp::OAuthOptions::default())
+            };
             McpSupport::Supported {
                 endpoint,
                 can_search: true,
-                scopes: vec!["repo".into()],
+                scopes,
+                oauth,
             }
         } else {
             McpSupport::LinkOnly {
@@ -837,9 +942,15 @@ impl ContextAdapter for GitHubAdapter {
                 let n: u64 = num.parse().map_err(|_| AdapterError::Failed("Invalid PR number".into()))?;
                 (mcp.call_tool("pull_request_read", json!({ "method": "get", "owner": owner, "repo": repo, "pullNumber": n }))?, "pr")
             }
-            ["blob", git_ref, path @ ..] if !path.is_empty() => {
+            ["blob" | "tree", git_ref, path @ ..] if !path.is_empty() => {
                 let p = path.join("/");
-                (mcp.call_tool("get_file_contents", json!({ "owner": owner, "repo": repo, "path": p, "ref": format!("refs/heads/{git_ref}") }))?, "file")
+                let is_sha = git_ref.len() == 40 && git_ref.chars().all(|c| c.is_ascii_hexdigit());
+                let args = if is_sha {
+                    json!({ "owner": owner, "repo": repo, "path": p, "sha": git_ref })
+                } else {
+                    json!({ "owner": owner, "repo": repo, "path": p, "ref": git_ref })
+                };
+                (mcp.call_tool("get_file_contents", args)?, "file")
             }
             _ => (mcp.call_tool("get_file_contents", json!({ "owner": owner, "repo": repo, "path": "README.md" }))?, "repo"),
         };

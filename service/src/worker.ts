@@ -19,7 +19,28 @@ export interface Env {
   CONTENT_BUCKET: R2Bucket;
   CREATE_ROOM_LIMITER?: RateLimiter;
   MIN_PROTOCOL_VERSION?: string;
+  OAUTH_GITHUB_CLIENT_ID?: string;
+  OAUTH_GITHUB_CLIENT_SECRET?: string;
+  OAUTH_GITHUB_TOKEN_URL?: string;
+  OAUTH_GOOGLE_DRIVE_CLIENT_ID?: string;
+  OAUTH_GOOGLE_DRIVE_CLIENT_SECRET?: string;
+  OAUTH_GOOGLE_DRIVE_TOKEN_URL?: string;
+  OAUTH_SLACK_CLIENT_ID?: string;
+  OAUTH_SLACK_CLIENT_SECRET?: string;
+  OAUTH_SLACK_TOKEN_URL?: string;
 }
+
+type OAuthSource = "github" | "google-drive" | "slack";
+
+interface OAuthProviderConfig {
+  tokenUrl: string;
+  expectedClientId?: string;
+  clientSecret?: string;
+  requireSecret: boolean;
+}
+
+const LOOPBACK_CALLBACK = /^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}\/callback$/;
+const PKCE_VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 
 const ORIGIN = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
 const WS_ROUTE = /^\/rooms\/([A-Za-z0-9_-]{1,64})\/ws$/;
@@ -230,12 +251,209 @@ async function handleContent(request: Request, env: Env, roomId: string, itemId:
   return reply(request, null, 204);
 }
 
+function oauthProviderConfig(source: unknown, env: Env): { source: OAuthSource; config: OAuthProviderConfig } | null {
+  if (source === "github") {
+    return {
+      source,
+      config: {
+        tokenUrl: env.OAUTH_GITHUB_TOKEN_URL?.trim() || "https://github.com/login/oauth/access_token",
+        expectedClientId: env.OAUTH_GITHUB_CLIENT_ID?.trim() || undefined,
+        clientSecret: env.OAUTH_GITHUB_CLIENT_SECRET?.trim() || undefined,
+        requireSecret: true,
+      },
+    };
+  }
+  if (source === "google-drive") {
+    return {
+      source,
+      config: {
+        tokenUrl: env.OAUTH_GOOGLE_DRIVE_TOKEN_URL?.trim() || "https://oauth2.googleapis.com/token",
+        expectedClientId: env.OAUTH_GOOGLE_DRIVE_CLIENT_ID?.trim() || undefined,
+        clientSecret: env.OAUTH_GOOGLE_DRIVE_CLIENT_SECRET?.trim() || undefined,
+        requireSecret: true,
+      },
+    };
+  }
+  if (source === "slack") {
+    return {
+      source,
+      config: {
+        tokenUrl: env.OAUTH_SLACK_TOKEN_URL?.trim() || "https://slack.com/api/oauth.v2.user.access",
+        expectedClientId: env.OAUTH_SLACK_CLIENT_ID?.trim() || undefined,
+        clientSecret: env.OAUTH_SLACK_CLIENT_SECRET?.trim() || undefined,
+        requireSecret: false,
+      },
+    };
+  }
+  return null;
+}
+
+function nonEmptyString(v: unknown, maxLen: number): string | null {
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  if (!s || s.length > maxLen) return null;
+  return s;
+}
+
+async function exchangeOAuthToken(request: Request, env: Env): Promise<Response> {
+  if (env.CREATE_ROOM_LIMITER) {
+    const { success } = await env.CREATE_ROOM_LIMITER.limit({ key: `oauth:${clientAddress(request)}` });
+    if (!success) {
+      logEvent("warn", "oauth_token_rate_limited", { status: 429 });
+      return reply(request, JSON.stringify({ error: "rate_limited" }), 429, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+        "Retry-After": "60",
+      });
+    }
+  }
+  const rawBytes = await readBodyBounded(request, MAX_BODY_BYTES);
+  if (rawBytes === "empty") {
+    return reply(request, JSON.stringify({ error: "invalid_request" }), 400, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    });
+  }
+  if (rawBytes === "too_large") {
+    return reply(request, JSON.stringify({ error: "request_too_large" }), 413, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    });
+  }
+  let body: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(rawBytes));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return reply(request, JSON.stringify({ error: "invalid_request" }), 400, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      });
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return reply(request, JSON.stringify({ error: "invalid_request" }), 400, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    });
+  }
+
+  const provider = oauthProviderConfig(body.source, env);
+  if (!provider) {
+    return reply(request, JSON.stringify({ error: "unsupported_source" }), 400, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    });
+  }
+  const { source, config } = provider;
+
+  const grantType = body.grant_type;
+  if (grantType !== "authorization_code" && grantType !== "refresh_token") {
+    return reply(request, JSON.stringify({ error: "unsupported_grant_type" }), 400, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    });
+  }
+
+  const clientId = nonEmptyString(body.client_id, 256);
+  if (!clientId) {
+    return reply(request, JSON.stringify({ error: "invalid_client" }), 400, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    });
+  }
+  if (config.expectedClientId && clientId !== config.expectedClientId) {
+    logEvent("warn", "oauth_client_mismatch", { source, status: 403 });
+    return reply(request, JSON.stringify({ error: "invalid_client" }), 403, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    });
+  }
+
+  if (config.requireSecret && !config.clientSecret) {
+    logEvent("warn", "oauth_not_configured", { source, status: 503 });
+    return reply(request, JSON.stringify({ error: "oauth_not_configured" }), 503, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    });
+  }
+
+  const form = new URLSearchParams();
+  form.set("grant_type", grantType);
+  form.set("client_id", clientId);
+  if (config.clientSecret) {
+    form.set("client_secret", config.clientSecret);
+  }
+
+  if (grantType === "authorization_code") {
+    const code = nonEmptyString(body.code, 2048);
+    const redirectUri = nonEmptyString(body.redirect_uri, 256);
+    const codeVerifier = nonEmptyString(body.code_verifier, 128);
+    if (!code || !redirectUri || !LOOPBACK_CALLBACK.test(redirectUri) || !codeVerifier || !PKCE_VERIFIER.test(codeVerifier)) {
+      return reply(request, JSON.stringify({ error: "invalid_request" }), 400, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      });
+    }
+    form.set("code", code);
+    form.set("redirect_uri", redirectUri);
+    form.set("code_verifier", codeVerifier);
+  } else {
+    const refreshToken = nonEmptyString(body.refresh_token, 4096);
+    if (!refreshToken) {
+      return reply(request, JSON.stringify({ error: "invalid_request" }), 400, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      });
+    }
+    form.set("refresh_token", refreshToken);
+  }
+
+  let upstream: Response;
+  try {
+    upstream = await fetch(config.tokenUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+        "User-Agent": "CollabCore-OAuth/0.2",
+      },
+      body: form.toString(),
+    });
+  } catch {
+    logEvent("warn", "oauth_upstream_unreachable", { source, status: 502 });
+    return reply(request, JSON.stringify({ error: "upstream_unreachable" }), 502, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    });
+  }
+
+  const text = await upstream.text();
+  try {
+    JSON.parse(text);
+  } catch {
+    logEvent("warn", "oauth_upstream_invalid_json", { source, status: 502 });
+    return reply(request, JSON.stringify({ error: "upstream_invalid_response" }), 502, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    });
+  }
+
+  if (upstream.status >= 400) {
+    logEvent("warn", "oauth_token_exchange_failed", { source, grantType, status: upstream.status });
+  }
+  return reply(request, text, upstream.status, {
+    "Content-Type": "application/json",
+    "Cache-Control": "no-store",
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return reply(request, null, corsHeaders(request) ? 204 : 403);
     if (url.pathname === "/health") return reply(request, "ok");
     if (url.pathname === "/rooms" && request.method === "POST") return createRoom(request, env);
+    if (url.pathname === "/oauth/token" && request.method === "POST") return exchangeOAuthToken(request, env);
     const ws = WS_ROUTE.exec(url.pathname);
     if (ws && request.method === "GET") {
       const roomId = ws[1];
