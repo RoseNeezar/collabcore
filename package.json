@@ -2,9 +2,15 @@
   "name": "collabcore",
   "version": "0.2.0",
   "description": "A shared board for developers running agents in T3 Code: one live card per thread, never the chat.",
+  "license": "MIT",
+  "author": "neezar",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/RoseNeezar/collabcore.git"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit -p service",
-    "service:dev": "wrangler dev --config service/wrangler.jsonc --port 8787",
+    "service:dev": "wrangler dev --config service/wrangler.selfhost.jsonc --port 8787",
     "test:room": "node e2e/room.e2e.mjs"
   },
   "devDependencies": {

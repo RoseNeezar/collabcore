@@ -626,6 +626,10 @@ impl Render for CollabCore {
                 s.set_value(title_val, window, cx);
             });
         }
+        if self.pending_clear_board_input {
+            self.pending_clear_board_input = false;
+            self.inputs.board.update(cx, |s, cx| s.set_value("", window, cx));
+        }
         if let Some(placeholder) = self.pending_picker_focus.take() {
             self.inputs.context_search.update(cx, |s, cx| {
                 s.set_placeholder(placeholder, window, cx);
@@ -639,6 +643,8 @@ impl Render for CollabCore {
             self.render_pick(cx).into_any_element()
         } else if self.update_required {
             self.render_update_required(cx).into_any_element()
+        } else if self.board_expired {
+            self.render_board_expired(cx).into_any_element()
         } else if self.board.is_none() {
             self.render_opening_or_offline(cx).into_any_element()
         } else {
@@ -661,6 +667,8 @@ impl Render for CollabCore {
             .when_some(self.context_picker.clone(), |d, picker| d.child(self.render_context_picker(picker, cx)))
             .when_some(self.context_form.clone(), |d, form| d.child(self.render_context_form(form, cx)))
             .when_some(self.source_connect.clone(), |d, sc| d.child(self.render_source_connect(sc, window, cx)))
+            .when_some(self.room_sign_in.clone(), |d, rs| d.child(self.render_room_sign_in(rs, window, cx)))
+            .when(self.room_settings_open, |d| d.child(self.render_room_settings(cx)))
             .when(self.connection.connecting(), |d| d.child(self.render_connect(window, cx)))
             .when_some(self.toast.clone(), |d, (text, _)| {
                 d.child(
@@ -675,12 +683,141 @@ impl Render for CollabCore {
 
 impl CollabCore {
     fn render_name(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().relative().flex().items_center().justify_center().child(dots(1., point(0., 0.))).child(
-            modal_card("Welcome to CollabCore", 420., 24., 14., 20.)
-                .child(div().text_color(c(MUTED)).child("Share what your agents are working on with your team. Your chats stay on your machine."))
-                .child(block("Your name", text_input("in-name", &self.inputs.name)))
-                .child(div().flex().child(button("continue", "Continue", Kind::Primary, blank(&self.inputs.name, cx), cx.listener(|s, _, _, cx| s.submit_name(cx))))),
-        )
+        if self.auth_required() && self.current_session().is_none() && !self.skip_welcome_sign_in {
+            let limits_line = self
+                .service_config
+                .as_ref()
+                .filter(|cfg| cfg.limits_enabled)
+                .map(|cfg| {
+                    let stored = cfg.limits.max_stored_boards;
+                    let direct = cfg.limits.max_direct_boards;
+                    let storage = human_size(cfg.limits.max_account_storage_bytes);
+                    let days = (cfg.limits.idle_expire_seconds / 86_400).max(1);
+                    let stored_word = if stored == 1 { "stored encrypted board" } else { "stored encrypted boards" };
+                    let direct_word = if direct == 1 { "direct board" } else { "direct boards" };
+                    let day_word = if days == 1 { "day" } else { "days" };
+                    format!(
+                        "Free allowance: {stored} {stored_word}, {direct} {direct_word}, and {storage} total storage. Inactive boards expire after {days} {day_word}."
+                    )
+                });
+            let not_ready = self.service_config.as_ref().is_some_and(|cfg| !cfg.auth_configured);
+            return div()
+                .id("welcome-signin-screen")
+                .size_full()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(dots(1., point(0., 0.)))
+                .child(
+                    modal_card("Sign in to CollabCore", 450., 24., 14., 20.)
+                        .child(
+                            div()
+                                .text_color(c(MUTED))
+                                .child("Sign in once with GitHub to create boards on the hosted room. Your name on boards comes from your account."),
+                        )
+                        .when_some(limits_line, |d, line| {
+                            d.child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(10.))
+                                    .rounded(px(8.))
+                                    .bg(c(GROUND))
+                                    .border_1()
+                                    .border_color(c(LINE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(TEXT))
+                                            .child(glyph(Shape::Dot, 8., c(TEXT)))
+                                            .child("Hosted room"),
+                                    )
+                                    .child(div().text_size(px(11.5)).text_color(c(MUTED)).child(line)),
+                            )
+                        })
+                        .when(not_ready, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .text_size(px(12.))
+                                    .text_color(c(MUTED))
+                                    .child(glyph(Shape::Triangle, 9., c(TEXT)))
+                                    .child("Sign in is not configured on this room yet."),
+                            )
+                        })
+                        .child(div().flex().child(button(
+                            "sign-in-btn",
+                            "Sign in with GitHub",
+                            Kind::Primary,
+                            self.room_sign_in.is_some() || not_ready,
+                            cx.listener(|s, _, window, cx| s.start_room_sign_in(window, cx)),
+                        )))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .pt(px(2.))
+                                .child(button(
+                                    "skip-to-join",
+                                    "Join with a link instead",
+                                    Kind::Secondary,
+                                    false,
+                                    cx.listener(|s, _, _, cx| {
+                                        s.skip_welcome_sign_in = true;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(button(
+                                    "open-room-settings",
+                                    "Use our own room",
+                                    Kind::Ghost,
+                                    false,
+                                    cx.listener(|s, _, window, cx| s.open_room_settings(window, cx)),
+                                )),
+                        ),
+                )
+                .test_support()
+                .into_any_element();
+        }
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(dots(1., point(0., 0.)))
+            .child(
+                modal_card("Welcome to CollabCore", 420., 24., 14., 20.)
+                    .child(div().text_color(c(MUTED)).child("Share what your agents are working on with your team. Your chats stay on your machine."))
+                    .child(block("Your name", text_input("in-name", &self.inputs.name)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(button("continue", "Continue", Kind::Primary, blank(&self.inputs.name, cx), cx.listener(|s, _, _, cx| s.submit_name(cx))))
+                            .child(button(
+                                "open-room-settings",
+                                "Use our own room",
+                                Kind::Ghost,
+                                false,
+                                cx.listener(|s, _, window, cx| s.open_room_settings(window, cx)),
+                            )),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_sharing_choice(
@@ -778,6 +915,116 @@ impl CollabCore {
             )
             .into_any_element(),
         )
+    }
+
+    fn render_board_expired(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let room_id = self.room.as_ref().map(|r| r.id.clone());
+        div()
+            .id("board-expired-screen")
+            .size_full()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(dots(1., point(0., 0.)))
+            .child(
+                modal_card("Board expired", 440., 24., 14., 20.)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(TEXT))
+                            .child(glyph(Shape::Ring, 9., c(TEXT)))
+                            .child("Removed after inactivity"),
+                    )
+                    .child(
+                        div()
+                            .text_color(c(MUTED))
+                            .child("This board and its stored files were removed from the hosted room after being inactive."),
+                    )
+                    .children(self.render_saved_boards_block(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(button(
+                                "back-to-boards",
+                                "Back to boards",
+                                Kind::Primary,
+                                false,
+                                cx.listener(|s, _, _, cx| s.leave_current_room(cx)),
+                            ))
+                            .when_some(room_id, |d, id| {
+                                d.child(button(
+                                    "remove-expired-board",
+                                    "Remove from list",
+                                    Kind::Secondary,
+                                    false,
+                                    cx.listener(move |s, _, _, cx| s.remove_saved_room(id.clone(), cx)),
+                                ))
+                            }),
+                    ),
+            )
+            .test_support()
+    }
+
+    fn render_limit_notice(&self, notice: &LimitNotice, cx: &mut Context<Self>) -> AnyElement {
+        let is_stored_cap = notice.code == "stored_board_limit_reached";
+        div()
+            .id("limit-notice")
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(8.))
+            .bg(c(RAISED))
+            .border_1()
+            .border_color(c(TEXT))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(TEXT))
+                    .child(glyph(Shape::Triangle, 10., c(TEXT)))
+                    .child("Free limit reached"),
+            )
+            .child(div().id("limit-notice-message").text_size(px(12.)).text_color(c(TEXT)).child(notice.message.clone()).test_support())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(is_stored_cap, |d| {
+                        d.child(button(
+                            "limit-use-direct",
+                            "Use Direct sharing",
+                            Kind::Primary,
+                            false,
+                            cx.listener(|s, _, _, cx| {
+                                s.create_sharing_mode = SharingMode::Direct;
+                                s.limit_notice = None;
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(button(
+                        "limit-use-own-room",
+                        "Use our own room",
+                        Kind::Secondary,
+                        false,
+                        cx.listener(|s, _, window, cx| s.open_room_settings(window, cx)),
+                    )),
+            )
+            .test_support()
+            .into_any_element()
     }
 
     fn render_update_required(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1004,19 +1251,133 @@ impl CollabCore {
 
     fn render_pick(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode_choices = [SharingMode::None, SharingMode::Direct, SharingMode::Stored];
+        let auth_req = self.auth_required();
+        let session = self.current_session().cloned();
+        let needs_sign_in_to_create = auth_req && session.is_none();
+        let usage_text = if let (Some(usage), Some(cfg)) = (&self.account_usage, &self.service_config) {
+            if cfg.limits_enabled {
+                Some(format!(
+                    "{} of {} stored boards, {} of {} direct boards, {} of {} stored",
+                    usage.stored_boards,
+                    cfg.limits.max_stored_boards,
+                    usage.direct_boards,
+                    cfg.limits.max_direct_boards,
+                    human_size(usage.storage_bytes),
+                    human_size(cfg.limits.max_account_storage_bytes),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let room_label = if self.is_using_custom_room() {
+            format!("Own room: {}", self.active_room_url())
+        } else {
+            "Hosted room".to_string()
+        };
         div()
             .id("pick-screen")
             .size_full()
             .relative()
             .overflow_y_scroll()
             .flex()
+            .flex_col()
             .items_center()
-            .justify_center()
-            .py(px(20.))
+            .py(px(28.))
             .child(dots(1., point(0., 0.)))
             .child(
                 modal_card("Pick a board", 480., 22., 12., 18.)
+                    .flex_none()
+                    .my_auto()
                     .children(self.render_saved_boards_block(cx))
+                    .when(auth_req, |d| {
+                        let card = match session {
+                            Some(sess) => div()
+                                .id("account-status-card")
+                                .px(px(12.))
+                                .py(px(10.))
+                                .rounded(px(8.))
+                                .bg(c(GROUND))
+                                .border_1()
+                                .border_color(c(LINE))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.))
+                                                .min_w_0()
+                                                .child(glyph(Shape::Dot, 8., c(TEXT)))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(c(TEXT))
+                                                        .truncate()
+                                                        .child(format!("Signed in as {} (@{})", sess.account.name, sess.account.login)),
+                                                ),
+                                        )
+                                        .child(button(
+                                            "sign-out-btn",
+                                            "Sign out",
+                                            Kind::Ghost,
+                                            false,
+                                            cx.listener(|s, _, _, cx| s.sign_out_room(cx)),
+                                        )),
+                                )
+                                .when_some(usage_text.clone(), |d, line| {
+                                    d.child(div().id("account-usage-line").text_size(px(11.5)).text_color(c(MUTED)).child(line).test_support())
+                                })
+                                .test_support(),
+                            None => div()
+                                .id("account-status-card")
+                                .px(px(12.))
+                                .py(px(10.))
+                                .rounded(px(8.))
+                                .bg(c(GROUND))
+                                .border_1()
+                                .border_color(c(LINE))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(TEXT))
+                                        .child(glyph(Shape::Ring, 8., c(TEXT)))
+                                        .child("Not signed in"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(c(MUTED))
+                                        .child("Sign in to create a board on this room. Joining with a link works without signing in."),
+                                )
+                                .child(div().flex().child(button(
+                                    "sign-in-btn",
+                                    "Sign in with GitHub",
+                                    Kind::Primary,
+                                    self.room_sign_in.is_some(),
+                                    cx.listener(|s, _, window, cx| s.start_room_sign_in(window, cx)),
+                                )))
+                                .test_support(),
+                        };
+                        d.child(card)
+                    })
+                    .when_some(self.limit_notice.as_ref(), |d, notice| d.child(self.render_limit_notice(notice, cx)))
                     .child(block("Board name", text_input("in-board", &self.inputs.board)))
                     .child(block(
                         "Content sharing",
@@ -1058,7 +1419,7 @@ impl CollabCore {
                         "create-board",
                         "Create a board",
                         Kind::Primary,
-                        blank(&self.inputs.board, cx) || self.busy,
+                        blank(&self.inputs.board, cx) || self.busy || needs_sign_in_to_create,
                         cx.listener(|s, _, _, cx| s.create_board(cx)),
                     )))
                     .child(
@@ -1079,13 +1440,32 @@ impl CollabCore {
                         Kind::Secondary,
                         blank(&self.inputs.link, cx) || self.busy,
                         cx.listener(|s, _, _, cx| s.join_board(cx)),
-                    ))),
+                    )))
+                    .child(
+                        div()
+                            .pt(px(6.))
+                            .border_t_1()
+                            .border_color(c(LINE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(div().text_size(px(11.5)).text_color(c(MUTED)).truncate().child(room_label))
+                            .child(button(
+                                "open-room-settings",
+                                "Use our own room",
+                                Kind::Ghost,
+                                false,
+                                cx.listener(|s, _, window, cx| s.open_room_settings(window, cx)),
+                            )),
+                    ),
             )
     }
 
     /// The window's title bar: AppKit draws the traffic lights over its left end, and pressing anywhere else moves the window.
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let on_board = self.board.is_some();
+        let room_btn_label = if self.is_using_custom_room() { "Own room" } else { "Room" };
         div()
             .id("header")
             .flex_none()
@@ -1121,14 +1501,29 @@ impl CollabCore {
                     .gap(px(8.))
                     .min_w(px(52.))
                     .when(on_board, |d| {
-                        d.child(div().id("here-now").text_size(px(12.)).text_color(c(MUTED)).child(self.here_now()).test_support()).child(button(
-                            "share-link",
-                            if self.copied { "Link copied" } else { "Copy invite link" },
-                            Kind::Secondary,
-                            false,
-                            cx.listener(|s, _, _, cx| s.copy_link(cx)),
-                        ))
-                    }),
+                        d.child(div().id("here-now").text_size(px(12.)).text_color(c(MUTED)).child(self.here_now()).test_support())
+                            .child(button(
+                                "switch-boards",
+                                "Boards",
+                                Kind::Ghost,
+                                false,
+                                cx.listener(|s, _, _, cx| s.leave_current_room(cx)),
+                            ))
+                            .child(button(
+                                "share-link",
+                                if self.copied { "Link copied" } else { "Copy invite link" },
+                                Kind::Secondary,
+                                false,
+                                cx.listener(|s, _, _, cx| s.copy_link(cx)),
+                            ))
+                    })
+                    .child(button(
+                        "room-settings-btn",
+                        room_btn_label,
+                        Kind::Ghost,
+                        false,
+                        cx.listener(|s, _, window, cx| s.open_room_settings(window, cx)),
+                    )),
             )
     }
 
@@ -1184,11 +1579,61 @@ impl CollabCore {
                 .child(msg)
                 .test_support()
         });
+        let expiry_banner = self.board_expiry.as_ref().filter(|e| e.warning).map(|exp| {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let left_ms = exp.expires_at.saturating_sub(now_ms);
+            let left_days = (left_ms + 86_399_999) / 86_400_000;
+            let when = if left_ms < 86_400_000 {
+                "less than a day".to_string()
+            } else if left_days == 1 {
+                "1 day".to_string()
+            } else {
+                format!("{left_days} days")
+            };
+            div()
+                .id("expiry-banner")
+                .flex_none()
+                .px(px(14.))
+                .py(px(8.))
+                .bg(c(PANEL))
+                .border_b_1()
+                .border_color(c(LINE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .text_color(c(TEXT))
+                        .child(glyph(Shape::Triangle, 9., c(TEXT)))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Inactive board:"))
+                        .child(format!(
+                            "This board and its stored files will be removed in {when} unless there is activity."
+                        )),
+                )
+                .child(button(
+                    "expiry-keep-active",
+                    "Keep active",
+                    Kind::Secondary,
+                    false,
+                    cx.listener(|s, _, _, cx| s.keep_board_active(cx)),
+                ))
+                .test_support()
+        });
         div()
             .size_full()
             .flex()
             .flex_col()
             .children(offline_banner)
+            .children(expiry_banner)
             .child(div().flex_1().min_h_0().flex().child(self.render_rail(cx)).child(centre).children(pane))
             .into_any_element()
     }
@@ -2007,7 +2452,9 @@ impl CollabCore {
         let modal_open = self.dialog.is_some()
             || self.context_form.is_some()
             || self.context_picker.is_some()
-            || self.source_connect.is_some();
+            || self.source_connect.is_some()
+            || self.room_sign_in.is_some()
+            || self.room_settings_open;
         let below = match self.thread_page() {
             Some(url) => {
                 let connecting = self.connection.connecting();
@@ -2484,6 +2931,9 @@ impl CollabCore {
                                                 .text_color(c(MUTED))
                                                 .child("Once set, this board's sharing mode can't be changed."),
                                         )
+                                        .when_some(self.limit_notice.as_ref(), |d, notice| {
+                                            d.child(self.render_limit_notice(notice, cx))
+                                        })
                                         .child(
                                             div()
                                                 .flex()
@@ -3204,6 +3654,246 @@ impl CollabCore {
             div().id("source-connect-view").flex_1().min_h_0().child(view).test_support().into_any_element()
         };
         scrim.child(header).child(body).test_support()
+    }
+
+    fn render_room_sign_in(&mut self, rs: RoomSignIn, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scrim = div()
+            .id("room-signin-scrim")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(c(GROUND))
+            .flex()
+            .flex_col();
+        let cancel = button(
+            "room-signin-cancel",
+            "Cancel",
+            Kind::Ghost,
+            false,
+            cx.listener(|s, _, _, cx| s.cancel_room_sign_in(cx)),
+        );
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .px(px(20.))
+            .py(px(12.))
+            .border_b_1()
+            .border_color(c(LINE))
+            .child(
+                div()
+                    .id("room-signin-title")
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Sign in with GitHub")
+                    .test_support(),
+            )
+            .child(cancel);
+        let body = if rs.stage == SourceConnectStage::Discovering {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(c(MUTED))
+                .child("Opening GitHub sign in...")
+                .into_any_element()
+        } else {
+            let view = match self.web_view(window, cx) {
+                Ok(view) => view.native.clone().into_any_element(),
+                Err(e) => div().p(px(24.)).text_color(c(MUTED)).child(format!("Couldn't show sign in view: {e}")).into_any_element(),
+            };
+            div().id("room-signin-view").flex_1().min_h_0().child(view).test_support().into_any_element()
+        };
+        scrim.child(header).child(body).test_support()
+    }
+
+    fn render_room_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let custom = self.room_settings_custom;
+        let opt_row = |id: &'static str, title: &'static str, desc: &'static str, selected: bool, is_custom: bool| {
+            div()
+                .id(id)
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if selected { c(TEXT) } else { c(LINE) })
+                .bg(if selected { c(RAISED) } else { c(GROUND) })
+                .cursor_pointer()
+                .hover(|s| s.bg(c(RAISED)))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.room_settings_custom = is_custom;
+                    s.room_settings_error = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .mt(px(3.))
+                        .size(px(12.))
+                        .flex_none()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if selected { c(TEXT) } else { c(MUTED) })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |d| d.child(div().size(px(6.)).rounded_full().bg(c(TEXT)))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(title))
+                        .child(div().text_size(px(11.5)).text_color(c(MUTED)).child(desc)),
+                )
+                .test_support()
+        };
+        let status_summary = self.service_config.as_ref().map(|cfg| {
+            let auth_word = if cfg.auth_required { "GitHub" } else { "Off" };
+            let limits_word = if cfg.limits_enabled {
+                let sw = if cfg.limits.max_stored_boards == 1 { "stored board" } else { "stored boards" };
+                format!(
+                    "{} {}, {} direct, {}",
+                    cfg.limits.max_stored_boards,
+                    sw,
+                    cfg.limits.max_direct_boards,
+                    human_size(cfg.limits.max_account_storage_bytes)
+                )
+            } else {
+                "Off".to_string()
+            };
+            format!("Current room: {}. Sign in: {}. Limits: {}.", self.active_room_url(), auth_word, limits_word)
+        });
+        div()
+            .id("room-settings-scrim")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x0b0c0f99))
+            .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| s.close_room_settings(cx)))
+            .child(
+                div()
+                    .id("room-settings-modal")
+                    .w(px(470.))
+                    .p(px(22.))
+                    .bg(c(PANEL))
+                    .border_1()
+                    .border_color(c(LINE))
+                    .rounded(px(12.))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Room service"))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(c(MUTED))
+                            .child("Choose where new boards are created. Boards you already joined keep using their own room."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(opt_row(
+                                "room-opt-hosted",
+                                "Hosted room",
+                                "Default CollabCore room. Requires GitHub sign in and includes a free allowance.",
+                                !custom,
+                                false,
+                            ))
+                            .child(opt_row(
+                                "room-opt-custom",
+                                "Use our own room",
+                                "Point the app at a room deployed on your own Cloudflare account. Sign in and limits are off by default.",
+                                custom,
+                                true,
+                            )),
+                    )
+                    .when(custom, |d| {
+                        d.child(block("Room address", text_input("in-room-url", &self.inputs.room_url)))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(c(MUTED))
+                                    .child("Deploy your own room using docs/self-hosting.md, then paste its workers.dev or custom domain URL here."),
+                            )
+                    })
+                    .when_some(status_summary, |d, line| {
+                        d.child(
+                            div()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(7.))
+                                .bg(c(GROUND))
+                                .border_1()
+                                .border_color(c(LINE))
+                                .flex()
+                                .items_start()
+                                .gap(px(7.))
+                                .text_size(px(11.5))
+                                .text_color(c(MUTED))
+                                .child(div().mt(px(4.)).flex_none().child(glyph(Shape::Dot, 7., c(TEXT))))
+                                .child(div().flex_1().min_w_0().child(line)),
+                        )
+                    })
+                    .when_some(self.room_settings_error.clone(), |d, err| {
+                        d.child(
+                            div()
+                                .id("room-settings-error")
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(7.))
+                                .bg(c(RAISED))
+                                .border_1()
+                                .border_color(c(TEXT))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .text_size(px(12.))
+                                .text_color(c(TEXT))
+                                .child(glyph(Shape::Triangle, 9., c(TEXT)))
+                                .child(err)
+                                .test_support(),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(button(
+                                "room-settings-cancel",
+                                "Cancel",
+                                Kind::Ghost,
+                                self.room_settings_busy,
+                                cx.listener(|s, _, _, cx| s.close_room_settings(cx)),
+                            ))
+                            .child(button(
+                                "save-room-settings",
+                                if self.room_settings_busy { "Checking room..." } else { "Save room" },
+                                Kind::Primary,
+                                self.room_settings_busy || (custom && blank(&self.inputs.room_url, cx)),
+                                cx.listener(|s, _, _, cx| s.save_room_settings(cx)),
+                            )),
+                    )
+                    .test_support(),
+            )
+            .test_support()
     }
 
     fn render_context_picker(&self, picker: ContextPicker, cx: &mut Context<Self>) -> impl IntoElement {

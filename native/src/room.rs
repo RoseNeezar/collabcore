@@ -1,8 +1,10 @@
-// Room service client: POST /rooms, share links, and the board WebSocket on its own thread.
+// Room service client: POST /rooms, room auth, config, share links, and the board WebSocket on its own thread.
 use crate::board::{ClientMessage, DirectLookup, Member, Op, PROTOCOL_VERSION, PeerSignal, ServerMessage, SharingMode};
-use crate::store::SavedRoom;
+use crate::store::{AccountInfo, RoomSession, SavedRoom};
 use futures::channel::mpsc::UnboundedSender;
-use std::net::{TcpStream, ToSocketAddrs};
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -21,10 +23,120 @@ const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 const ACTIVE_WINDOW: Duration = Duration::from_secs(2);
 const BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 15, 30];
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceLimits {
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub max_stored_boards: u64,
+    #[serde(default)]
+    pub max_direct_boards: u64,
+    #[serde(default)]
+    pub max_account_storage_bytes: u64,
+    #[serde(default)]
+    pub max_room_storage_bytes: u64,
+    #[serde(default)]
+    pub idle_warn_seconds: u64,
+    #[serde(default)]
+    pub idle_expire_seconds: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceConfig {
+    #[serde(default)]
+    pub service_version: u32,
+    #[serde(default)]
+    pub auth_required: bool,
+    #[serde(default)]
+    pub auth_provider: String,
+    #[serde(default = "default_true")]
+    pub auth_configured: bool,
+    #[serde(default)]
+    pub limits_enabled: bool,
+    #[serde(default)]
+    pub idle_cleanup_enabled: bool,
+    #[serde(default)]
+    pub limits: ServiceLimits,
+    /// True when the server did not expose /config (pre-redeploy hosted room).
+    #[serde(default)]
+    pub legacy: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl ServiceConfig {
+    pub fn legacy() -> Self {
+        Self {
+            service_version: 2,
+            auth_required: false,
+            auth_provider: "none".into(),
+            auth_configured: true,
+            limits_enabled: false,
+            idle_cleanup_enabled: false,
+            limits: ServiceLimits::default(),
+            legacy: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUsage {
+    #[serde(default)]
+    pub stored_boards: u64,
+    #[serde(default)]
+    pub direct_boards: u64,
+    #[serde(default)]
+    pub storage_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSummary {
+    pub account: AccountInfo,
+    #[serde(default)]
+    pub usage: AccountUsage,
+    #[serde(default)]
+    pub limits: ServiceLimits,
+}
+
+#[derive(Clone, Debug)]
+pub struct RoomSignInResult {
+    pub session: RoomSession,
+    pub usage: AccountUsage,
+    pub limits: ServiceLimits,
+}
+
+pub struct PendingRoomSignIn {
+    pub service: String,
+    pub auth_url: String,
+    pub redirect_uri: String,
+    pub state: String,
+    pub listener: TcpListener,
+}
+
+#[derive(Clone, Debug)]
+pub enum CreateRoomError {
+    AuthRequired(String),
+    LimitReached {
+        code: String,
+        message: String,
+        used: Option<u64>,
+        limit: Option<u64>,
+    },
+    RateLimited(String),
+    Other(String),
+}
+
 pub enum RoomEvent {
     Message(ServerMessage),
     Closed(String),
     UpdateRequired,
+    Expired,
 }
 
 pub struct RoomLink {
@@ -36,6 +148,12 @@ impl RoomLink {
     pub fn send(&self, op: &Op) {
         let msg = ClientMessage::Op { op: op.clone() };
         if let Ok(text) = serde_json::to_string(&msg) {
+            let _ = self.tx.send(text);
+        }
+    }
+
+    pub fn touch(&self) {
+        if let Ok(text) = serde_json::to_string(&ClientMessage::Touch) {
             let _ = self.tx.send(text);
         }
     }
@@ -110,12 +228,196 @@ pub fn parse_link(link: &str) -> Result<SavedRoom, String> {
     })
 }
 
+pub fn validate_custom_room_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Enter a room address like https://collabcore-room.your-team.workers.dev".into());
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err("Room address should not include a query or fragment.".into());
+    }
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| "Room address must start with https:// (or http://127.0.0.1 for local testing).".to_string())?;
+    let scheme = scheme.to_ascii_lowercase();
+    if rest.is_empty() || rest.contains('/') || rest.contains('@') {
+        return Err("Enter just the room origin, without a path.".into());
+    }
+    let host = rest.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let is_local = host == "127.0.0.1" || host == "localhost";
+    if scheme == "https" {
+        if host.is_empty() {
+            return Err("Enter a valid room address.".into());
+        }
+        Ok(format!("https://{rest}"))
+    } else if scheme == "http" && is_local {
+        Ok(format!("http://{rest}"))
+    } else {
+        Err("Use https:// for remote rooms, or http://127.0.0.1 for a local room.".into())
+    }
+}
+
+pub fn fetch_service_config(service: &str) -> Result<ServiceConfig, String> {
+    let service = service.trim_end_matches('/');
+    let mut res = crate::t3::http()
+        .get(&format!("{service}/config"))
+        .call()
+        .map_err(|e| format!("Could not reach the room service ({e})"))?;
+    let status = res.status().as_u16();
+    if status == 404 {
+        return Ok(ServiceConfig::legacy());
+    }
+    if !res.status().is_success() {
+        return Err(format!("Room service returned error {status}"));
+    }
+    res.body_mut().read_json::<ServiceConfig>().map_err(|e| e.to_string())
+}
+
+pub fn check_room_health(service: &str) -> Result<ServiceConfig, String> {
+    let service = service.trim_end_matches('/');
+    let res = crate::t3::http()
+        .get(&format!("{service}/health"))
+        .call()
+        .map_err(|_| "Could not reach that room. Check the address and try again.".to_string())?;
+    if !res.status().is_success() {
+        return Err("That address did not answer like a CollabCore room.".into());
+    }
+    fetch_service_config(service)
+}
+
+pub fn fetch_account(service: &str, token: &str) -> Result<Option<AccountSummary>, String> {
+    let service = service.trim_end_matches('/');
+    let mut res = crate::t3::http()
+        .get(&format!("{service}/account"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Could not check account ({e})"))?;
+    let status = res.status().as_u16();
+    if status == 401 || status == 404 {
+        return Ok(None);
+    }
+    if !res.status().is_success() {
+        return Err(format!("Account check failed ({status})"));
+    }
+    res.body_mut().read_json::<AccountSummary>().map(Some).map_err(|e| e.to_string())
+}
+
+pub fn begin_room_sign_in(service: &str) -> Result<PendingRoomSignIn, String> {
+    let service = service.trim_end_matches('/').to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Could not start local sign in listener ({e})"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let state = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let auth_url = format!(
+        "{service}/auth/start?redirect_uri={}&client_state={}",
+        encode(&redirect_uri),
+        encode(&state)
+    );
+    Ok(PendingRoomSignIn { service, auth_url, redirect_uri, state, listener })
+}
+
+pub fn finish_room_sign_in(pending: PendingRoomSignIn, cancel: &AtomicBool) -> Result<RoomSignInResult, String> {
+    let _ = pending.listener.set_nonblocking(true);
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut stream = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Sign in cancelled.".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("Sign in timed out. Please try again.".into());
+        }
+        match pending.listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(15)),
+            Err(e) => return Err(format!("Sign in listener error ({e})")),
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = [0u8; 8192];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let mut code = None;
+    let mut state = None;
+    let mut err = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "code" => code = Some(decode(v)),
+                "state" => state = Some(decode(v)),
+                "error" => err = Some(decode(v)),
+                _ => {}
+            }
+        }
+    }
+    let write_html = |stream: &mut TcpStream, status: &str, body: &str| {
+        let html = format!(
+            "<!doctype html><html><body style=\"background:#15171c;color:#eceae4;font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0\"><p>{body}</p></body></html>"
+        );
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    };
+    if let Some(e) = err {
+        write_html(&mut stream, "400 Bad Request", "Sign in was not completed. You can return to CollabCore.");
+        return Err(format!("Sign in did not finish ({e})."));
+    }
+    if state.as_deref() != Some(pending.state.as_str()) {
+        write_html(&mut stream, "400 Bad Request", "Sign in state did not match. Please try again.");
+        return Err("Sign in state mismatch. Please try again.".into());
+    }
+    let Some(code) = code.filter(|c| !c.is_empty()) else {
+        write_html(&mut stream, "400 Bad Request", "Missing sign in code. Please try again.");
+        return Err("Missing sign in code. Please try again.".into());
+    };
+    write_html(&mut stream, "200 OK", "Signed in. Returning to CollabCore...");
+
+    let mut res = crate::t3::http()
+        .post(&format!("{}/auth/exchange", pending.service))
+        .send_json(serde_json::json!({ "code": code, "state": pending.state }))
+        .map_err(|e| format!("Could not finish sign in ({e})"))?;
+    if !res.status().is_success() {
+        let status = res.status().as_u16();
+        let msg = res
+            .body_mut()
+            .read_to_string()
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(String::from))
+            .unwrap_or_else(|| format!("Sign in exchange failed ({status})"));
+        return Err(msg);
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ExchangeResp {
+        token: String,
+        #[serde(default)]
+        expires_at: u64,
+        account: AccountInfo,
+        #[serde(default)]
+        usage: AccountUsage,
+        #[serde(default)]
+        limits: ServiceLimits,
+    }
+    let ex: ExchangeResp = res.body_mut().read_json().map_err(|e| format!("Invalid sign in response ({e})"))?;
+    Ok(RoomSignInResult {
+        session: RoomSession { token: ex.token, expires_at: ex.expires_at, account: ex.account },
+        usage: ex.usage,
+        limits: ex.limits,
+    })
+}
+
 pub fn create_room(
     service: &str,
     name: &str,
     sharing_mode: SharingMode,
     direct_lookup: Option<DirectLookup>,
-) -> Result<SavedRoom, String> {
+    account_token: Option<&str>,
+) -> Result<SavedRoom, CreateRoomError> {
     let service = service.trim_end_matches('/');
     let mut body = serde_json::json!({ "name": name, "sharingMode": sharing_mode.as_str() });
     if sharing_mode == SharingMode::Direct {
@@ -127,18 +429,54 @@ pub fn create_room(
             }
         }
     }
-    let mut res = crate::t3::http()
-        .post(&format!("{service}/rooms"))
+    let mut req = crate::t3::http().post(&format!("{service}/rooms"));
+    if let Some(tok) = account_token {
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    }
+    let mut res = req
         .send_json(body)
-        .map_err(|e| format!("Couldn't create the board ({e})"))?;
+        .map_err(|e| CreateRoomError::Other(format!("Couldn't create the board ({e})")))?;
     let status = res.status().as_u16();
     if status == 429 {
-        return Err("Too many boards created just now. Try again in a minute.".into());
+        return Err(CreateRoomError::RateLimited(
+            "Too many boards created just now. Try again in a minute.".into(),
+        ));
     }
     if !res.status().is_success() {
-        return Err(format!("Couldn't create the board ({status})"));
+        let parsed = res
+            .body_mut()
+            .read_to_string()
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        let code = parsed
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(|x| x.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let message = parsed
+            .as_ref()
+            .and_then(|v| v.get("message").and_then(|x| x.as_str()))
+            .map(String::from);
+        if status == 401 {
+            return Err(CreateRoomError::AuthRequired(
+                message.unwrap_or_else(|| "Sign in to create a board on this room.".into()),
+            ));
+        }
+        if status == 403 && (code == "stored_board_limit_reached" || code == "direct_board_limit_reached") {
+            let used = parsed.as_ref().and_then(|v| v.get("used").and_then(|x| x.as_u64()));
+            let limit = parsed.as_ref().and_then(|v| v.get("limit").and_then(|x| x.as_u64()));
+            return Err(CreateRoomError::LimitReached {
+                code,
+                message: message.unwrap_or_else(|| "You reached the free board limit on this room.".into()),
+                used,
+                limit,
+            });
+        }
+        return Err(CreateRoomError::Other(
+            message.unwrap_or_else(|| format!("Couldn't create the board ({status})")),
+        ));
     }
-    let v: serde_json::Value = res.body_mut().read_json().map_err(|e| e.to_string())?;
+    let v: serde_json::Value = res.body_mut().read_json().map_err(|e| CreateRoomError::Other(e.to_string()))?;
     let field = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
     let sharing_key = (sharing_mode == SharingMode::Stored).then(crate::sharing::generate_board_key);
     Ok(SavedRoom {
@@ -154,14 +492,20 @@ type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
 enum OpenErr {
     LegacyNeedsQuerySecret,
+    Expired,
     Failed(String),
 }
 
-fn open_once(url: &str, bearer: Option<&str>, timeout: Duration) -> Result<(Socket, TcpStream), OpenErr> {
+fn open_once(url: &str, bearer: Option<&str>, account_token: Option<&str>, timeout: Duration) -> Result<(Socket, TcpStream), OpenErr> {
     let mut req = url.into_client_request().map_err(|e| OpenErr::Failed(e.to_string()))?;
     if let Some(secret) = bearer {
         let val = HeaderValue::from_str(&format!("Bearer {secret}")).map_err(|_| OpenErr::Failed("invalid secret".into()))?;
         req.headers_mut().insert("Authorization", val);
+    }
+    if let Some(tok) = account_token {
+        if let Ok(val) = HeaderValue::from_str(tok) {
+            req.headers_mut().insert("X-Account-Token", val);
+        }
     }
     let host = req.uri().host().unwrap_or("").trim_matches(['[', ']']).to_string();
     let port = req.uri().port_u16().unwrap_or(if req.uri().scheme_str() == Some("wss") { 443 } else { 80 });
@@ -190,6 +534,9 @@ fn open_once(url: &str, bearer: Option<&str>, timeout: Duration) -> Result<(Sock
         Ok((ws, _)) => Ok((ws, handle)),
         Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(res))) => {
             let status = res.status().as_u16();
+            if status == 410 {
+                return Err(OpenErr::Expired);
+            }
             if status == 403 && bearer.is_some() && !res.headers().contains_key("x-collabcore-service") {
                 return Err(OpenErr::LegacyNeedsQuerySecret);
             }
@@ -201,42 +548,47 @@ fn open_once(url: &str, bearer: Option<&str>, timeout: Duration) -> Result<(Sock
 
 /// Connects using `Authorization: Bearer <secret>` (no secret in URL).
 /// If talking to an older pre-redeploy room service (HTTP 403 without `X-CollabCore-Service`), falls back once to `?secret=`.
-fn open(url: &str, secret: &str, timeout: Duration) -> Result<(Socket, TcpStream), String> {
-    match open_once(url, Some(secret), timeout) {
+fn open(url: &str, secret: &str, account_token: Option<&str>, timeout: Duration) -> Result<(Socket, TcpStream), OpenErr> {
+    match open_once(url, Some(secret), account_token, timeout) {
         Ok(ok) => Ok(ok),
         Err(OpenErr::LegacyNeedsQuerySecret) => {
             let legacy = format!("{url}?secret={}", encode(secret));
-            match open_once(&legacy, None, timeout) {
-                Ok(ok) => Ok(ok),
-                Err(OpenErr::Failed(e)) => Err(e),
-                Err(OpenErr::LegacyNeedsQuerySecret) => Err("HTTP 403".into()),
-            }
+            open_once(&legacy, None, None, timeout)
         }
-        Err(OpenErr::Failed(e)) => Err(e),
+        Err(e) => Err(e),
     }
 }
 
 /// Opens and closes a socket, so a bad join link fails on the first screen.
-pub fn probe(r: &SavedRoom) -> Result<(), String> {
-    match open(&ws_url(r), &r.secret, Duration::from_secs(8)) {
+pub fn probe(r: &SavedRoom, account_token: Option<&str>) -> Result<(), String> {
+    match open(&ws_url(r), &r.secret, account_token, Duration::from_secs(8)) {
         Ok((mut ws, _)) => {
             let _ = ws.close(None);
             Ok(())
         }
-        Err(e) if e.contains("timed out") || e.contains("os error 60") => Err("The board didn't answer. Check the link and try again.".into()),
+        Err(OpenErr::Expired) => Err("This board expired after being inactive on the hosted room.".into()),
+        Err(OpenErr::Failed(e)) if e.contains("timed out") || e.contains("os error 60") => {
+            Err("The board didn't answer. Check the link and try again.".into())
+        }
         Err(_) => Err("That link didn't open a board. Check it and try again.".into()),
     }
 }
 
 /// Keeps a socket to the room open with exponential backoff, edge-friendly keepalive pings, and sleep/wake recovery.
-pub fn spawn(url: String, secret: String, member: Member, events: UnboundedSender<RoomEvent>) -> RoomLink {
+pub fn spawn(
+    url: String,
+    secret: String,
+    member: Member,
+    account_token: Option<String>,
+    events: UnboundedSender<RoomEvent>,
+) -> RoomLink {
     let (tx, rx) = channel::<String>();
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     let events_tx = events.clone();
     if let Err(e) = std::thread::Builder::new()
         .name("room".into())
-        .spawn(move || run(url, secret, member, rx, events_tx, stopped))
+        .spawn(move || run(url, secret, member, account_token, rx, events_tx, stopped))
     {
         let _ = events.unbounded_send(RoomEvent::Closed(format!("couldn't start connection: {e}")));
     }
@@ -246,15 +598,24 @@ pub fn spawn(url: String, secret: String, member: Member, events: UnboundedSende
 enum PumpExit {
     Closed { reason: String, got_snapshot: bool },
     UpdateRequired,
+    Expired,
     Stopped,
 }
 
-fn run(url: String, secret: String, member: Member, rx: Receiver<String>, events: UnboundedSender<RoomEvent>, stop: Arc<AtomicBool>) {
+fn run(
+    url: String,
+    secret: String,
+    member: Member,
+    account_token: Option<String>,
+    rx: Receiver<String>,
+    events: UnboundedSender<RoomEvent>,
+    stop: Arc<AtomicBool>,
+) {
     let mut attempt: usize = 0;
     while !stop.load(Ordering::Relaxed) {
         // Drop any stale pre-connect queued messages from rx before connecting (app.rs owns the offline op queue).
         while rx.try_recv().is_ok() {}
-        let exit = match open(&url, &secret, Duration::from_secs(8)) {
+        let exit = match open(&url, &secret, account_token.as_deref(), Duration::from_secs(8)) {
             Ok((mut ws, handle)) => {
                 let hello = serde_json::to_string(&ClientMessage::Hello {
                     member: member.clone(),
@@ -269,12 +630,18 @@ fn run(url: String, secret: String, member: Member, rx: Receiver<String>, events
                     res
                 }
             }
-            Err(e) => PumpExit::Closed { reason: e, got_snapshot: false },
+            Err(OpenErr::Expired) => PumpExit::Expired,
+            Err(OpenErr::Failed(e)) => PumpExit::Closed { reason: e, got_snapshot: false },
+            Err(OpenErr::LegacyNeedsQuerySecret) => PumpExit::Closed { reason: "HTTP 403".into(), got_snapshot: false },
         };
         match exit {
             PumpExit::Stopped => return,
             PumpExit::UpdateRequired => {
                 let _ = events.unbounded_send(RoomEvent::UpdateRequired);
+                return;
+            }
+            PumpExit::Expired => {
+                let _ = events.unbounded_send(RoomEvent::Expired);
                 return;
             }
             PumpExit::Closed { reason, got_snapshot } => {
@@ -405,6 +772,9 @@ fn pump(
                     let code = u16::from(f.code);
                     if code == 4426 || f.reason.as_str() == "update required" {
                         return PumpExit::UpdateRequired;
+                    }
+                    if code == 4410 || f.reason.as_str() == "board expired" {
+                        return PumpExit::Expired;
                     }
                     return PumpExit::Closed {
                         reason: format!("closed {code} {}", f.reason),

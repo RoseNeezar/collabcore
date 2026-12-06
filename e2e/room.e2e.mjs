@@ -25,10 +25,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let wrangler = null;
 const logs = [];
 
-function startWrangler() {
+function startWrangler(opts = {}) {
+  const config = opts.config ?? "service/wrangler.selfhost.jsonc";
+  const dir = opts.persistDir ?? persistDir;
+  const varArgs = [];
+  for (const [k, v] of Object.entries(opts.vars ?? {})) {
+    varArgs.push("--var", `${k}:${v}`);
+  }
   const child = spawn(
     path.join(root, "node_modules/.bin/wrangler"),
-    ["dev", "--config", "service/wrangler.jsonc", "--ip", "127.0.0.1", "--port", String(PORT), "--persist-to", persistDir, "--show-interactive-dev-session=false"],
+    ["dev", "--config", config, "--ip", "127.0.0.1", "--port", String(PORT), "--persist-to", dir, ...varArgs, "--show-interactive-dev-session=false"],
     { cwd: root, detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" } },
   );
   child.stdout.on("data", (d) => logs.push(String(d)));
@@ -78,6 +84,7 @@ function connect(id, secret, opts = {}) {
     ? `ws://127.0.0.1:${PORT}/rooms/${id}/ws?secret=${encodeURIComponent(secret)}`
     : `ws://127.0.0.1:${PORT}/rooms/${id}/ws`;
   const headers = opts.querySecret ? {} : { Authorization: `Bearer ${secret}` };
+  if (opts.accountToken) headers["X-Account-Token"] = opts.accountToken;
   const ws = new WebSocket(url, { headers });
   const client = { ws, messages: [], waiters: [], closed: null };
   client.opened = new Promise((resolve) => {
@@ -878,6 +885,409 @@ async function main() {
     floodStatuses.includes(200) && floodStatuses.includes(429),
     `200s=${floodStatuses.filter((s) => s === 200).length} 429s=${floodStatuses.filter((s) => s === 429).length}`,
   );
+
+  // ---- 10. Hosted mode: sign-in, verified identity, free allowance, idle cleanup, migration, self-host ----
+  const selfHostCfg = await (await fetch(`${BASE}/config`)).json();
+  check(
+    "10a self-host config disables sign-in, limits, and idle cleanup",
+    selfHostCfg.authRequired === false && selfHostCfg.limitsEnabled === false && selfHostCfg.idleCleanupEnabled === false,
+    JSON.stringify(selfHostCfg),
+  );
+
+  // Start a local fake GitHub OAuth server so hosted sign-in is exercised end-to-end.
+  const ghCodes = new Map();
+  let ghActiveUser = { id: 10042, login: "ava-gh", name: "Ava Chen" };
+  const fakeGh = http.createServer(async (req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/login/oauth/authorize" && req.method === "GET") {
+      const cb = new URL(u.searchParams.get("redirect_uri"));
+      const code = `gh_code_${Math.random().toString(36).slice(2)}`;
+      ghCodes.set(code, { ...ghActiveUser });
+      cb.searchParams.set("code", code);
+      cb.searchParams.set("state", u.searchParams.get("state") ?? "");
+      res.writeHead(302, { Location: cb.toString() });
+      res.end();
+      return;
+    }
+    if (u.pathname === "/login/oauth/access_token" && req.method === "POST") {
+      const chunks = [];
+      for await (const ch of req) chunks.push(ch);
+      const params = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+      const code = params.get("code") ?? "";
+      const user = ghCodes.get(code);
+      if (!user) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "bad_verification_code" }));
+        return;
+      }
+      ghCodes.delete(code);
+      const tok = `gho_tok_${code}`;
+      ghCodes.set(tok, user);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ access_token: tok, token_type: "bearer", scope: "read:user" }));
+      return;
+    }
+    if (u.pathname === "/user" && req.method === "GET") {
+      const tok = (req.headers.authorization ?? "").replace(/^Bearer\s+/, "");
+      const user = ghCodes.get(tok);
+      if (!user) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "Bad credentials" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(user));
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise((r) => fakeGh.listen(0, "127.0.0.1", r));
+  const ghOrigin = `http://127.0.0.1:${fakeGh.address().port}`;
+
+  const hostedPersistDir = mkdtempSync(path.join(tmpdir(), "collabcore-hosted-"));
+  const hostedVars = {
+    AUTH_GITHUB_CLIENT_ID: "test_gh_client_id",
+    AUTH_GITHUB_CLIENT_SECRET: "test_gh_client_secret",
+    AUTH_SESSION_SECRET: "test_session_secret_0123456789abcdef",
+    AUTH_GITHUB_AUTHORIZE_URL: `${ghOrigin}/login/oauth/authorize`,
+    AUTH_GITHUB_TOKEN_URL: `${ghOrigin}/login/oauth/access_token`,
+    AUTH_GITHUB_USER_URL: `${ghOrigin}/user`,
+    LIMIT_FREE_STORED_BOARDS: "2",
+    LIMIT_FREE_DIRECT_BOARDS: "2",
+    LIMIT_FREE_STORAGE_BYTES: "4096",
+    IDLE_WARN_SECONDS: "2",
+    IDLE_EXPIRE_SECONDS: "6",
+  };
+  try {
+    // Restart on the SAME persistDir in hosted mode (service/wrangler.jsonc) to prove migration preserves existing boards.
+    await stopWrangler();
+    startWrangler({ config: "service/wrangler.jsonc", persistDir, vars: hostedVars });
+    await waitForHealth();
+
+    // 10b. Hosted /config + migration of pre-existing board (from section 1/5) without data loss
+    const hostedCfg = await (await fetch(`${BASE}/config`)).json();
+    check(
+      "10b hosted config enables sign-in, limits, and idle cleanup",
+      hostedCfg.authRequired === true &&
+        hostedCfg.authProvider === "github" &&
+        hostedCfg.authConfigured === true &&
+        hostedCfg.limitsEnabled === true &&
+        hostedCfg.idleCleanupEnabled === true &&
+        hostedCfg.limits.maxStoredBoards === 2,
+      JSON.stringify(hostedCfg),
+    );
+
+    const migrated = await join(id, secret, alice);
+    openSockets.push(migrated);
+    check(
+      "10c pre-migration board opens after hosted upgrade with cards intact",
+      migrated.snapshot.board.name === "Renamed" &&
+        migrated.snapshot.board.cards["c1"]?.kind === "thread" &&
+        typeof migrated.snapshot.expiry?.expiresAt === "number",
+      JSON.stringify({ name: migrated.snapshot.board.name, c1: migrated.snapshot.board.cards["c1"]?.kind, expiry: migrated.snapshot.expiry }),
+    );
+    migrated.ws.close();
+
+    // Switch to a clean hosted persistDir (free of 9k's IP flood rate-limit state) for hosted auth/limits/expiry tests.
+    await stopWrangler();
+    startWrangler({ config: "service/wrangler.jsonc", persistDir: hostedPersistDir, vars: hostedVars });
+    await waitForHealth();
+
+    const hostedIp = {};
+
+    // 10d. Anonymous POST /rooms refused with 401 auth_required; non-loopback /auth/start refused
+    const anonCreate = await fetch(`${BASE}/rooms`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...hostedIp },
+      body: JSON.stringify({ name: "Anon board" }),
+    });
+    const anonBody = await anonCreate.json();
+    const badRedirect = await fetch(`${BASE}/auth/start?redirect_uri=https://evil.example/callback&client_state=0123456789abcdef`);
+    check(
+      "10d anonymous POST /rooms refused (401) and non-loopback redirect rejected (400)",
+      anonCreate.status === 401 && anonBody.error === "auth_required" && badRedirect.status === 400,
+      `anon=${anonCreate.status}:${anonBody.error} badRedirect=${badRedirect.status}`,
+    );
+
+    // 10e. Complete real GitHub OAuth flow via /auth/start -> fake GitHub -> /auth/callback -> /auth/exchange
+    async function signInAs(user) {
+      ghActiveUser = user;
+      const clientState = `state_${Math.random().toString(36).slice(2)}_${Date.now()}`;
+      const startRes = await fetch(
+        `${BASE}/auth/start?redirect_uri=${encodeURIComponent("http://127.0.0.1:45555/callback")}&client_state=${encodeURIComponent(clientState)}`,
+        { redirect: "manual" },
+      );
+      if (startRes.status !== 302) throw new Error(`auth/start ${startRes.status}`);
+      const ghRes = await fetch(startRes.headers.get("location"), { redirect: "manual" });
+      if (ghRes.status !== 302) throw new Error(`gh authorize ${ghRes.status}`);
+      const cbRes = await fetch(ghRes.headers.get("location"), { redirect: "manual" });
+      if (cbRes.status !== 302) throw new Error(`auth/callback ${cbRes.status}`);
+      const loopbackUrl = new URL(cbRes.headers.get("location"));
+      if (loopbackUrl.searchParams.get("state") !== clientState) throw new Error("state mismatch");
+      const exchangeCode = loopbackUrl.searchParams.get("code");
+      const exRes = await fetch(`${BASE}/auth/exchange`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...hostedIp },
+        body: JSON.stringify({ code: exchangeCode, state: clientState }),
+      });
+      if (exRes.status !== 200) throw new Error(`auth/exchange ${exRes.status}`);
+      return exRes.json();
+    }
+
+    const avaSession = await signInAs({ id: 10042, login: "ava-gh", name: "Ava Chen" });
+    check(
+      "10e GitHub OAuth flow mints signed session token with verified account",
+      typeof avaSession.token === "string" &&
+        avaSession.token.startsWith("cc1.") &&
+        avaSession.account.id === "github:10042" &&
+        avaSession.account.name === "Ava Chen" &&
+        avaSession.account.login === "ava-gh",
+      JSON.stringify(avaSession.account),
+    );
+
+    // 10f. Signed-in create works; member identity comes from sign-in (spoofed claim ignored); unsigned joiner works
+    const stored1Res = await fetch(`${BASE}/rooms`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${avaSession.token}`, ...hostedIp },
+      body: JSON.stringify({ name: "Stored 1", sharingMode: "stored" }),
+    });
+    const stored1 = await stored1Res.json();
+    const avaWs = connect(stored1.id, stored1.secret, { accountToken: avaSession.token });
+    openSockets.push(avaWs);
+    await avaWs.opened;
+    // Try to claim a fake name and fake id; server must enforce verified GitHub identity.
+    avaWs.send({ t: "hello", member: { id: "spoof-id", name: "Not Ava", color: "#5ec2b7" }, protocolVersion: PROTOCOL_VERSION });
+    const avaSnap = await avaWs.waitFor((m) => m.t === "snapshot", "ava snapshot");
+    const verifiedMember = avaSnap.board.members["github:10042"];
+    // Try spoofing rename via member.put
+    avaWs.send({ t: "op", op: { op: "member.put", member: { id: "github:10042", name: "Fake Name", color: "#5ec2b7" } } });
+    // Unsigned joiner by invite link works without sign-in, and cannot spoof github:* ID
+    const spoofJoin = connect(stored1.id, stored1.secret);
+    openSockets.push(spoofJoin);
+    await spoofJoin.opened;
+    spoofJoin.send({ t: "hello", member: { id: "github:99999", name: "Impostor", color: "#888" }, protocolVersion: PROTOCOL_VERSION });
+    const spoofClose = await spoofJoin.closedPromise;
+    const guestJoin = await join(stored1.id, stored1.secret, { id: "guest-1", name: "Guest Ben", color: "#c9956b" });
+    openSockets.push(guestJoin);
+    check(
+      "10f verified identity enforced from sign-in, spoof refused, unsigned invite join works",
+      stored1Res.status === 200 &&
+        verifiedMember?.name === "Ava Chen" &&
+        verifiedMember?.handle === "ava-gh" &&
+        verifiedMember?.verified === true &&
+        !avaSnap.board.members["spoof-id"] &&
+        spoofClose.code === 4400 &&
+        guestJoin.snapshot.board.members["github:10042"]?.name === "Ava Chen" &&
+        guestJoin.snapshot.board.members["guest-1"]?.verified === undefined,
+      JSON.stringify({ verifiedMember, spoofClose }),
+    );
+    guestJoin.ws.close();
+
+    // 10g. Free allowance enforced: stored boards capped at 2, direct/none capped at 2, upgrade none->stored capped
+    const stored2Res = await fetch(`${BASE}/rooms`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${avaSession.token}`, ...hostedIp },
+      body: JSON.stringify({ name: "Stored 2", sharingMode: "stored" }),
+    });
+    const stored2 = await stored2Res.json();
+    const stored3Res = await fetch(`${BASE}/rooms`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${avaSession.token}`, ...hostedIp },
+      body: JSON.stringify({ name: "Stored 3", sharingMode: "stored" }),
+    });
+    const stored3Body = await stored3Res.json();
+    const direct1Res = await fetch(`${BASE}/rooms`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${avaSession.token}`, ...hostedIp },
+      body: JSON.stringify({ name: "Direct 1", sharingMode: "direct" }),
+    });
+    const none1Res = await fetch(`${BASE}/rooms`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${avaSession.token}`, ...hostedIp },
+      body: JSON.stringify({ name: "None 1", sharingMode: "none" }),
+    });
+    const none1 = await none1Res.json();
+    const direct3Res = await fetch(`${BASE}/rooms`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${avaSession.token}`, ...hostedIp },
+      body: JSON.stringify({ name: "Direct 3", sharingMode: "direct" }),
+    });
+    const direct3Body = await direct3Res.json();
+    // Try upgrading none1 to stored while at stored cap -> server must refuse with {t:"error"}
+    const noneWs = connect(none1.id, none1.secret, { accountToken: avaSession.token });
+    openSockets.push(noneWs);
+    await noneWs.opened;
+    noneWs.send({ t: "hello", member: { id: "github:10042", name: "Ava Chen", color: "#5ec2b7" }, protocolVersion: PROTOCOL_VERSION });
+    await noneWs.waitFor((m) => m.t === "snapshot", "none snapshot");
+    noneWs.send({ t: "op", op: { op: "board.sharing", mode: "stored" } });
+    const upgradeErr = await noneWs.waitFor((m) => m.t === "error", "upgrade error");
+    noneWs.ws.close();
+    check(
+      "10g free board caps enforced (stored cap, direct cap, none->stored upgrade cap)",
+      stored2Res.status === 200 &&
+        stored3Res.status === 403 &&
+        stored3Body.error === "stored_board_limit_reached" &&
+        direct1Res.status === 200 &&
+        none1Res.status === 200 &&
+        direct3Res.status === 403 &&
+        direct3Body.error === "direct_board_limit_reached" &&
+        upgradeErr.code === "stored_board_limit_reached",
+      JSON.stringify({ s3: stored3Body.error, d3: direct3Body.error, upg: upgradeErr.code }),
+    );
+
+    // 10h. Cross-board account storage limit enforced (4096 B across stored1 + stored2) + delete frees quota
+    const stored2Ws = connect(stored2.id, stored2.secret, { accountToken: avaSession.token });
+    openSockets.push(stored2Ws);
+    await stored2Ws.opened;
+    stored2Ws.send({ t: "hello", member: { id: "github:10042", name: "Ava Chen", color: "#5ec2b7" }, protocolVersion: PROTOCOL_VERSION });
+    await stored2Ws.waitFor((m) => m.t === "snapshot", "stored2 snapshot");
+    // Add thread + file context items to stored1 and stored2
+    avaWs.send({
+      t: "op",
+      op: {
+        op: "card.add",
+        card: {
+          id: "t1",
+          kind: "thread",
+          x: 0,
+          y: 0,
+          updatedAt: "2026-12-06T00:00:00Z",
+          ownerId: "github:10042",
+          parentId: null,
+          title: "File test",
+          goal: "",
+          t3: null,
+          facts: null,
+          closed: null,
+        },
+      },
+    });
+    await avaWs.waitFor((m) => m.t === "op" && m.op.op === "card.add", "t1 card.add");
+    avaWs.send({
+      t: "op",
+      op: {
+        op: "context.add",
+        item: { id: "f1", kind: "file", name: "a.bin", size: 2500, addedBy: "github:10042", at: "2026-12-06T00:00:00Z", scope: { kind: "thread", cardId: "t1" } },
+      },
+    });
+    await avaWs.waitFor((m) => m.t === "op" && m.op.op === "context.add", "f1 context.add");
+    const put1 = await fetch(`${BASE}/rooms/${stored1.id}/content/f1`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${stored1.secret}`, "X-Member-Id": "github:10042" },
+      body: new Uint8Array(2600),
+    });
+    avaWs.send({
+      t: "op",
+      op: { op: "context.share", id: "f1", shared: true, sharedSize: 2500, sharedHash: "a".repeat(64) },
+    });
+    await avaWs.waitFor((m) => m.t === "op" && m.op.op === "context.share", "f1 context.share");
+
+    stored2Ws.send({
+      t: "op",
+      op: {
+        op: "card.add",
+        card: {
+          id: "t2",
+          kind: "thread",
+          x: 0,
+          y: 0,
+          updatedAt: "2026-12-06T00:00:00Z",
+          ownerId: "github:10042",
+          parentId: null,
+          title: "File test 2",
+          goal: "",
+          t3: null,
+          facts: null,
+          closed: null,
+        },
+      },
+    });
+    await stored2Ws.waitFor((m) => m.t === "op" && m.op.op === "card.add", "t2 card.add");
+    stored2Ws.send({
+      t: "op",
+      op: {
+        op: "context.add",
+        item: { id: "f2", kind: "file", name: "b.bin", size: 2000, addedBy: "github:10042", at: "2026-12-06T00:00:00Z", scope: { kind: "thread", cardId: "t2" } },
+      },
+    });
+    await stored2Ws.waitFor((m) => m.t === "op" && m.op.op === "context.add", "f2 context.add");
+    // 2600 + 2100 = 4700 > 4096 -> must fail with 413 account_storage_limit_reached
+    const put2Over = await fetch(`${BASE}/rooms/${stored2.id}/content/f2`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${stored2.secret}`, "X-Member-Id": "github:10042" },
+      body: new Uint8Array(2100),
+    });
+    const put2OverBody = await put2Over.json();
+    // Delete stored2 by owner -> frees stored board slot
+    const delRes = await fetch(`${BASE}/rooms/${stored2.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${avaSession.token}` },
+    });
+    const storedAfterDelRes = await fetch(`${BASE}/rooms`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${avaSession.token}`, ...hostedIp },
+      body: JSON.stringify({ name: "Stored replacement", sharingMode: "stored" }),
+    });
+    check(
+      "10h cross-board account storage cap (413) enforced and owner delete frees board slot",
+      put1.status === 204 &&
+        put2Over.status === 413 &&
+        put2OverBody.error === "account_storage_limit_reached" &&
+        delRes.status === 204 &&
+        storedAfterDelRes.status === 200,
+      JSON.stringify({ put1: put1.status, put2: put2Over.status, err: put2OverBody.error, del: delRes.status, repl: storedAfterDelRes.status }),
+    );
+    stored2Ws.ws.close();
+
+    // 10i. Idle cleanup: warning alarm after 2s, touch resets timer, untouched board expires after 6s + purges R2 + frees ledger
+    const waitAfter = async (client, startIdx, pred, what, timeout = 8000) => {
+      const deadline = Date.now() + timeout;
+      for (;;) {
+        for (let i = startIdx; i < client.messages.length; i++) {
+          if (pred(client.messages[i])) return { msg: client.messages[i], idx: i + 1 };
+        }
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+        await new Promise((resolve) => {
+          client.waiters.push(resolve);
+          setTimeout(resolve, 100);
+        });
+      }
+    };
+    let cursor = avaWs.messages.length;
+    const w1 = await waitAfter(avaWs, cursor, (m) => m.t === "expiry" && m.expiry.warning === true, "idle warning 1", 6000);
+    cursor = w1.idx;
+    // Touch resets timer and clears warning
+    avaWs.send({ t: "touch" });
+    const wReset = await waitAfter(avaWs, cursor, (m) => m.t === "expiry" && m.expiry.warning === false, "idle reset", 4000);
+    cursor = wReset.idx;
+    // Now leave stored1 untouched so it warns again (~2s) and expires (~6s)
+    const w2 = await waitAfter(avaWs, cursor, (m) => m.t === "expiry" && m.expiry.warning === true, "idle warning 2", 6000);
+    const expClose = await avaWs.waitClosed(9000);
+    const afterExpContent = await fetch(`${BASE}/rooms/${stored1.id}/content/f1`, {
+      headers: { Authorization: `Bearer ${stored1.secret}`, "X-Member-Id": "github:10042" },
+    });
+    const afterExpWs = await fetch(`${BASE}/rooms/${stored1.id}/ws`, {
+      headers: { Authorization: `Bearer ${stored1.secret}` },
+    });
+    const acctAfterExp = await (await fetch(`${BASE}/account`, { headers: { Authorization: `Bearer ${avaSession.token}` } })).json();
+    check(
+      "10i idle warning alarm, touch reset, full idle expiry (4410/410), R2 purge, and ledger decrement",
+      w1.msg.expiry.warning === true &&
+        wReset.msg.expiry.warning === false &&
+        w2.msg.expiry.warning === true &&
+        expClose?.code === 4410 &&
+        afterExpContent.status === 410 &&
+        afterExpWs.status === 410 &&
+        countR2Blobs(hostedPersistDir) === 0 &&
+        acctAfterExp.usage.storageBytes === 0 &&
+        acctAfterExp.usage.storedBoards === 0,
+      JSON.stringify({ expClose, content: afterExpContent.status, ws: afterExpWs.status, r2Blobs: countR2Blobs(hostedPersistDir), usage: acctAfterExp.usage }),
+    );
+  } finally {
+    fakeGh.close();
+    rmSync(hostedPersistDir, { recursive: true, force: true });
+  }
 }
 
 try {

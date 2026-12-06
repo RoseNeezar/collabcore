@@ -21,11 +21,22 @@
       }
     }
   ],
+  "vars": {
+    "AUTH_MODE": "github",
+    "LIMITS_ENABLED": "true",
+    "IDLE_CLEANUP_ENABLED": "true"
+  },
   "durable_objects": {
-    "bindings": [{ "name": "ROOMS", "class_name": "BoardRoom" }]
+    "bindings": [
+      { "name": "ROOMS", "class_name": "BoardRoom" },
+      { "name": "ACCOUNTS", "class_name": "AccountLedger" }
+    ]
   },
   "r2_buckets": [
     { "binding": "CONTENT_BUCKET", "bucket_name": "collabcore-content" }
   ],
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BoardRoom"] }]
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["BoardRoom"] },
+    { "tag": "v2", "new_sqlite_classes": ["AccountLedger"] }
+  ]
 }

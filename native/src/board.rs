@@ -204,6 +204,21 @@ pub struct Member {
     pub id: String,
     pub name: String,
     pub color: String,
+    #[serde(default, rename = "accountId", skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardExpiry {
+    pub last_activity_at: u64,
+    pub warn_at: u64,
+    pub expires_at: u64,
+    pub warning: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -708,12 +723,18 @@ pub enum ClientMessage {
         item_id: String,
         signal: PeerSignal,
     },
+    Touch,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum ServerMessage {
-    Snapshot { board: Board, online: Vec<String> },
+    Snapshot {
+        board: Board,
+        online: Vec<String>,
+        #[serde(default)]
+        expiry: Option<BoardExpiry>,
+    },
     Op { op: Op, by: String },
     Presence { online: Vec<String> },
     History { entry: HistoryEntry },
@@ -725,6 +746,15 @@ pub enum ServerMessage {
         #[serde(rename = "itemId")]
         item_id: String,
         signal: PeerSignal,
+    },
+    Expiry { expiry: BoardExpiry },
+    Error {
+        code: String,
+        message: String,
+        #[serde(default)]
+        limit: Option<u64>,
+        #[serde(default)]
+        used: Option<u64>,
     },
 }
 

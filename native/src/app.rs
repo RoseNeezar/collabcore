@@ -4,9 +4,11 @@ use crate::context_adapter::{
     AdapterError, ContextSearchHit, MAX_AGENT_TEXT_CHARS, McpSupport, NormalizedContext, adapter_for, cap_text,
 };
 use crate::mcp::{self, McpError, McpSession};
-use crate::room::{self, RoomEvent, RoomLink};
+use crate::room::{self, AccountUsage, CreateRoomError, RoomEvent, RoomLink, ServiceConfig};
 use crate::sharing::{self, ContentTransport, FetchAvailability, FetchRequest};
-use crate::store::{self, ContextAuthMap, FetchedHashes, LocalFiles, Rooms, SavedRoom};
+use crate::store::{
+    self, AppSettings, ContextAuthMap, FetchedHashes, LocalFiles, RoomAccountStore, RoomSession, Rooms, SavedRoom,
+};
 use crate::t3::{self, Bridge, Model, MyThread, Project, SignIn, T3, T3Error, T3McpServer, T3Status};
 use crate::webview::{self, Pending, Probe, ThreadView};
 use chrono::Utc;
@@ -153,6 +155,19 @@ pub enum DirectLookupChoice {
     None,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitNotice {
+    pub code: String,
+    pub message: String,
+    pub used: Option<u64>,
+    pub limit: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RoomSignIn {
+    pub stage: SourceConnectStage,
+}
+
 pub struct Inputs {
     pub name: Entity<InputState>,
     pub board: Entity<InputState>,
@@ -169,10 +184,26 @@ pub struct Inputs {
     pub context_title: Entity<InputState>,
     pub context_search: Entity<InputState>,
     pub direct_lookup_server: Entity<InputState>,
+    pub room_url: Entity<InputState>,
 }
 
 pub struct CollabCore {
     pub cfg: Config,
+    pub settings: AppSettings,
+    pub account_store: RoomAccountStore,
+    pub service_config: Option<ServiceConfig>,
+    pub account_usage: Option<AccountUsage>,
+    pub room_sign_in: Option<RoomSignIn>,
+    room_sign_in_cancel: Arc<AtomicBool>,
+    pub room_settings_open: bool,
+    pub room_settings_custom: bool,
+    pub room_settings_error: Option<String>,
+    pub room_settings_busy: bool,
+    pub limit_notice: Option<LimitNotice>,
+    pub board_expiry: Option<BoardExpiry>,
+    pub board_expired: bool,
+    pub skip_welcome_sign_in: bool,
+    pub pending_clear_board_input: bool,
     pub me: Option<Member>,
     pub room: Option<SavedRoom>,
     pub saved_rooms: Vec<SavedRoom>,
@@ -280,6 +311,7 @@ impl CollabCore {
             context_title: input(window, cx, "Title (optional)"),
             context_search: input(window, cx, "Search..."),
             direct_lookup_server: input(window, cx, "lookup.example.com:3478"),
+            room_url: input(window, cx, "https://collabcore-room.your-team.workers.dev"),
         };
         let mut subs = Vec::new();
         for state in [
@@ -296,6 +328,7 @@ impl CollabCore {
             &inputs.context_title,
             &inputs.context_search,
             &inputs.direct_lookup_server,
+            &inputs.room_url,
         ] {
             subs.push(cx.subscribe_in(state, window, |this: &mut Self, state, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -307,6 +340,8 @@ impl CollabCore {
         for state in [&inputs.goal, &inputs.edit_goal] {
             subs.push(cx.subscribe(state, |_, _, _: &InputEvent, cx| cx.notify()));
         }
+        let settings: AppSettings = store::read(&cfg.data_dir, "settings.json");
+        let account_store: RoomAccountStore = store::read(&cfg.data_dir, "account.json");
         let me: Option<Member> = store::read::<Option<Member>>(&cfg.data_dir, "identity.json");
         let rooms: Rooms = store::read_rooms(&cfg.data_dir);
         let saved_rooms = rooms.rooms.clone();
@@ -325,8 +360,24 @@ impl CollabCore {
             .collect();
         let t3 = Arc::new(T3::new(cfg.t3_origin.clone(), cfg.data_dir.clone()));
         let (poll_wake, wake_rx) = futures::channel::mpsc::unbounded();
+        let room_settings_custom = settings.custom_room_url.is_some();
         let mut app = CollabCore {
             cfg,
+            settings,
+            account_store,
+            service_config: None,
+            account_usage: None,
+            room_sign_in: None,
+            room_sign_in_cancel: Arc::default(),
+            room_settings_open: false,
+            room_settings_custom,
+            room_settings_error: None,
+            room_settings_busy: false,
+            limit_notice: None,
+            board_expiry: None,
+            board_expired: false,
+            skip_welcome_sign_in: false,
+            pending_clear_board_input: false,
             me,
             room: None,
             saved_rooms,
@@ -430,8 +481,314 @@ impl CollabCore {
                 .detach();
             }
         }
+        app.refresh_service_state(cx);
         app.start_poll(wake_rx, cx);
         app
+    }
+
+    pub fn active_room_url(&self) -> String {
+        self.settings
+            .custom_room_url
+            .clone()
+            .unwrap_or_else(|| self.cfg.room_url.clone())
+            .trim_end_matches('/')
+            .to_string()
+    }
+
+    pub fn is_using_custom_room(&self) -> bool {
+        self.settings.custom_room_url.is_some()
+    }
+
+    pub fn current_session(&self) -> Option<&RoomSession> {
+        let origin = self.active_room_url();
+        self.account_store.sessions.get(&origin)
+    }
+
+    pub fn session_for_service(&self, service: &str) -> Option<&RoomSession> {
+        self.account_store.sessions.get(service.trim_end_matches('/'))
+    }
+
+    pub fn auth_required(&self) -> bool {
+        self.service_config.as_ref().is_some_and(|c| c.auth_required)
+    }
+
+    pub fn refresh_service_state(&mut self, cx: &mut Context<Self>) {
+        let service = self.active_room_url();
+        let token = self.account_store.sessions.get(&service).map(|s| s.token.clone());
+        let svc_bg = service.clone();
+        let tok_bg = token.clone();
+        let task = cx.background_executor().spawn(async move {
+            let cfg = room::fetch_service_config(&svc_bg).ok();
+            let acct = match tok_bg {
+                Some(tok) => room::fetch_account(&svc_bg, &tok).ok(),
+                None => None,
+            };
+            (cfg, acct)
+        });
+        cx.spawn(async move |this, cx| {
+            let (cfg, acct) = task.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.active_room_url() != service {
+                    return;
+                }
+                if let Some(c) = cfg {
+                    s.service_config = Some(c);
+                }
+                if let Some(acct_res) = acct {
+                    match acct_res {
+                        Some(summary) => {
+                            s.account_usage = Some(summary.usage);
+                            if let Some(sess) = s.account_store.sessions.get_mut(&service) {
+                                sess.account = summary.account.clone();
+                                let _ = store::write(&s.cfg.data_dir, "account.json", &s.account_store);
+                            }
+                        }
+                        None => {
+                            // Token expired or rejected by this room service.
+                            if s.account_store.sessions.remove(&service).is_some() {
+                                let _ = store::write(&s.cfg.data_dir, "account.json", &s.account_store);
+                            }
+                            s.account_usage = None;
+                        }
+                    }
+                } else if token.is_none() {
+                    s.account_usage = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn start_room_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.room_sign_in.is_some() {
+            return;
+        }
+        if let Err(e) = self.web_view(window, cx) {
+            return self.toast(format!("Couldn't open sign in view ({e})"), cx);
+        }
+        let service = self.active_room_url();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.room_sign_in_cancel = cancel.clone();
+        self.room_sign_in = Some(RoomSignIn { stage: SourceConnectStage::Discovering });
+        cx.notify();
+
+        let begin_service = service.clone();
+        let begin_task = cx.background_executor().spawn(async move { room::begin_room_sign_in(&begin_service) });
+
+        cx.spawn(async move |this, cx| {
+            let pending = match begin_task.await {
+                Ok(pending) => {
+                    let redirect = pending.redirect_uri.clone();
+                    let auth_url = pending.auth_url.clone();
+                    let shown = auth_url.split('?').next().unwrap_or(&auth_url).to_string();
+                    let opened = this.update(cx, |s, cx| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        webview::set_oauth_mode(true, Some(&service));
+                        webview::allow_redirect(Some(&redirect));
+                        if let Some(view) = s.thread_view.as_mut() {
+                            view.open(&auth_url, &shown);
+                        }
+                        if let Some(rs) = s.room_sign_in.as_mut() {
+                            rs.stage = SourceConnectStage::SigningIn;
+                        }
+                        cx.notify();
+                        true
+                    });
+                    if !matches!(opened, Ok(true)) {
+                        return;
+                    }
+                    pending
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |s, cx| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        s.room_sign_in = None;
+                        s.toast(e, cx);
+                    });
+                    return;
+                }
+            };
+
+            let finish_cancel = cancel.clone();
+            let finish_res = cx
+                .background_executor()
+                .spawn(async move { room::finish_room_sign_in(pending, &finish_cancel) })
+                .await;
+
+            let _ = this.update(cx, |s, cx| {
+                webview::set_oauth_mode(false, None);
+                webview::allow_redirect(None);
+                if let Some(view) = s.thread_view.as_mut() {
+                    view.open("about:blank", "about:blank");
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                s.room_sign_in = None;
+                match finish_res {
+                    Ok(res) => {
+                        let acct = res.session.account.clone();
+                        s.account_store.sessions.insert(service.clone(), res.session);
+                        let _ = store::write(&s.cfg.data_dir, "account.json", &s.account_store);
+                        s.account_usage = Some(res.usage);
+                        if let Some(cfg) = s.service_config.as_mut() {
+                            if res.limits.max_stored_boards > 0 {
+                                cfg.limits = res.limits;
+                            }
+                        }
+                        s.limit_notice = None;
+                        s.skip_welcome_sign_in = false;
+                        // Member identity on new boards comes from verified sign-in rather than a typed claim.
+                        let pick = (uuid::Uuid::new_v4().as_u128() % COLORS.len() as u128) as usize;
+                        let color = s.me.as_ref().map(|m| m.color.clone()).unwrap_or_else(|| COLORS[pick].into());
+                        let me = Member {
+                            id: acct.id.clone(),
+                            name: acct.name.clone(),
+                            color,
+                            account_id: Some(acct.id.clone()),
+                            handle: Some(acct.login.clone()),
+                            verified: Some(true),
+                        };
+                        let _ = store::write(&s.cfg.data_dir, "identity.json", &me);
+                        s.me = Some(me);
+                        s.toast(format!("Signed in as {}", acct.name), cx);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        s.toast(e, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_room_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.room_sign_in_cancel.store(true, Ordering::Relaxed);
+        webview::set_oauth_mode(false, None);
+        webview::allow_redirect(None);
+        if let Some(view) = self.thread_view.as_mut() {
+            view.open("about:blank", "about:blank");
+        }
+        self.room_sign_in = None;
+        cx.notify();
+    }
+
+    pub fn sign_out_room(&mut self, cx: &mut Context<Self>) {
+        let service = self.active_room_url();
+        if self.account_store.sessions.remove(&service).is_some() {
+            let _ = store::write(&self.cfg.data_dir, "account.json", &self.account_store);
+        }
+        self.account_usage = None;
+        self.limit_notice = None;
+        self.toast("Signed out", cx);
+        cx.notify();
+    }
+
+    pub fn open_room_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.room_settings_open = true;
+        self.room_settings_custom = self.settings.custom_room_url.is_some();
+        self.room_settings_error = None;
+        self.room_settings_busy = false;
+        let current = self.settings.custom_room_url.clone().unwrap_or_default();
+        self.inputs.room_url.update(cx, |s, cx| s.set_value(current, window, cx));
+        cx.notify();
+    }
+
+    pub fn close_room_settings(&mut self, cx: &mut Context<Self>) {
+        self.room_settings_open = false;
+        self.room_settings_error = None;
+        self.room_settings_busy = false;
+        cx.notify();
+    }
+
+    pub fn save_room_settings(&mut self, cx: &mut Context<Self>) {
+        if self.room_settings_busy {
+            return;
+        }
+        if !self.room_settings_custom {
+            self.settings.custom_room_url = None;
+            if let Err(e) = store::write(&self.cfg.data_dir, "settings.json", &self.settings) {
+                self.room_settings_error = Some(e.to_string());
+                return cx.notify();
+            }
+            self.room_settings_open = false;
+            self.room_settings_error = None;
+            self.limit_notice = None;
+            self.service_config = None;
+            self.refresh_service_state(cx);
+            self.toast("Using the hosted room", cx);
+            return cx.notify();
+        }
+        let raw = self.inputs.room_url.read(cx).value().to_string();
+        let validated = match room::validate_custom_room_url(&raw) {
+            Ok(url) => url,
+            Err(e) => {
+                self.room_settings_error = Some(e);
+                return cx.notify();
+            }
+        };
+        self.room_settings_busy = true;
+        self.room_settings_error = None;
+        cx.notify();
+        let check_url = validated.clone();
+        let task = cx.background_executor().spawn(async move { room::check_room_health(&check_url) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.room_settings_busy = false;
+                match res {
+                    Ok(cfg) => {
+                        s.settings.custom_room_url = Some(validated.clone());
+                        if let Err(e) = store::write(&s.cfg.data_dir, "settings.json", &s.settings) {
+                            s.room_settings_error = Some(e.to_string());
+                            return cx.notify();
+                        }
+                        s.service_config = Some(cfg);
+                        s.room_settings_open = false;
+                        s.room_settings_error = None;
+                        s.limit_notice = None;
+                        s.account_usage = None;
+                        s.pending_clear_board_input = true;
+                        s.refresh_service_state(cx);
+                        s.toast("Using your own room", cx);
+                    }
+                    Err(e) => {
+                        s.room_settings_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn keep_board_active(&mut self, cx: &mut Context<Self>) {
+        if let Some(link) = &self.link {
+            link.touch();
+            self.toast("Board timer reset", cx);
+        }
+    }
+
+    pub fn remove_saved_room(&mut self, id: String, cx: &mut Context<Self>) {
+        let mut rooms: Rooms = store::read_rooms(&self.cfg.data_dir);
+        rooms.rooms.retain(|r| r.id != id);
+        if rooms.current.as_deref() == Some(id.as_str()) {
+            rooms.current = None;
+        }
+        self.saved_rooms = rooms.rooms.clone();
+        let _ = store::write(&self.cfg.data_dir, "rooms.json", &rooms);
+        if self.room.as_ref().is_some_and(|r| r.id == id) {
+            self.leave_current_room(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub fn my_id(&self) -> &str {
@@ -499,6 +856,8 @@ impl CollabCore {
             self.submit_context_link(cx);
         } else if id == self.inputs.context_search.entity_id() {
             self.search_context_picker(cx);
+        } else if id == self.inputs.room_url.entity_id() {
+            self.save_room_settings(cx);
         }
     }
 
@@ -512,6 +871,9 @@ impl CollabCore {
             id: self.me.as_ref().map(|m| m.id.clone()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             name,
             color: self.me.as_ref().map(|m| m.color.clone()).unwrap_or_else(|| COLORS[pick].into()),
+            account_id: None,
+            handle: None,
+            verified: None,
         };
         if let Err(e) = store::write(&self.cfg.data_dir, "identity.json", &me) {
             return self.toast(e.to_string(), cx);
@@ -526,6 +888,7 @@ impl CollabCore {
         rooms.rooms.push(r.clone());
         rooms.current = Some(r.id.clone());
         self.saved_rooms = rooms.rooms.clone();
+        self.pending_clear_board_input = true;
         if let Err(e) = store::write(&self.cfg.data_dir, "rooms.json", &rooms) {
             self.toast(e.to_string(), cx);
         }
@@ -552,8 +915,11 @@ impl CollabCore {
         self.live = false;
         self.room_error = None;
         self.update_required = false;
+        self.board_expiry = None;
+        self.board_expired = false;
         self.pending_ops.clear();
         self.selected = None;
+        self.refresh_service_state(cx);
         cx.notify();
     }
 
@@ -579,7 +945,8 @@ impl CollabCore {
         if name.chars().count() > MAX_BOARD_NAME {
             return self.toast(format!("Keep the board name under {MAX_BOARD_NAME} characters"), cx);
         }
-        let service = self.cfg.room_url.clone();
+        let service = self.active_room_url();
+        let account_token = self.session_for_service(&service).map(|s| s.token.clone());
         let mode = self.create_sharing_mode;
         let direct_lookup = if mode == SharingMode::Direct {
             match self.resolve_direct_lookup(self.create_direct_lookup, cx) {
@@ -589,10 +956,44 @@ impl CollabCore {
         } else {
             None
         };
+        self.busy = true;
+        self.limit_notice = None;
+        cx.notify();
         let task = cx
             .background_executor()
-            .spawn(async move { room::create_room(&service, &name, mode, direct_lookup) });
-        self.save_room_after(task, cx);
+            .spawn(async move { room::create_room(&service, &name, mode, direct_lookup, account_token.as_deref()) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |s, cx| {
+                s.busy = false;
+                match result {
+                    Ok(r) => {
+                        s.limit_notice = None;
+                        s.save_room(r, cx);
+                        s.refresh_service_state(cx);
+                    }
+                    Err(CreateRoomError::AuthRequired(msg)) => {
+                        let svc = s.active_room_url();
+                        if s.account_store.sessions.remove(&svc).is_some() {
+                            let _ = store::write(&s.cfg.data_dir, "account.json", &s.account_store);
+                        }
+                        s.account_usage = None;
+                        s.toast(msg, cx);
+                    }
+                    Err(CreateRoomError::LimitReached { code, message, used, limit }) => {
+                        s.toast = None;
+                        s.limit_notice = Some(LimitNotice { code, message: message.clone(), used, limit });
+                        s.refresh_service_state(cx);
+                    }
+                    Err(CreateRoomError::RateLimited(msg)) | Err(CreateRoomError::Other(msg)) => {
+                        s.toast(msg, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn join_board(&mut self, cx: &mut Context<Self>) {
@@ -604,7 +1005,10 @@ impl CollabCore {
             Ok(r) => r,
             Err(e) => return self.toast(e, cx),
         };
-        let task = cx.background_executor().spawn(async move { room::probe(&r).map(|_| r) });
+        let account_token = self.session_for_service(&r.service).map(|s| s.token.clone());
+        let task = cx
+            .background_executor()
+            .spawn(async move { room::probe(&r, account_token.as_deref()).map(|_| r) });
         self.save_room_after(task, cx);
     }
 
@@ -617,7 +1021,17 @@ impl CollabCore {
                 s.busy = false;
                 match result {
                     Ok(r) => s.save_room(r, cx),
-                    Err(e) => s.toast(e, cx),
+                    Err(e) => {
+                        if e.to_ascii_lowercase().contains("storage limit") {
+                            s.limit_notice = Some(LimitNotice {
+                                code: "storage_limit_reached".into(),
+                                message: e.clone(),
+                                used: None,
+                                limit: None,
+                            });
+                        }
+                        s.toast(e, cx);
+                    }
                 }
                 cx.notify();
             })
@@ -629,8 +1043,9 @@ impl CollabCore {
 
     fn open_room(&mut self, r: SavedRoom, cx: &mut Context<Self>) {
         let Some(me) = self.me.clone() else { return };
+        let account_token = self.session_for_service(&r.service).map(|s| s.token.clone());
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        self.link = Some(room::spawn(room::ws_url(&r), r.secret.clone(), me, tx));
+        self.link = Some(room::spawn(room::ws_url(&r), r.secret.clone(), me, account_token, tx));
         self.room = Some(r);
         self.board = None;
         self.transport = None;
@@ -639,6 +1054,8 @@ impl CollabCore {
         self.live = false;
         self.room_error = None;
         self.update_required = false;
+        self.board_expiry = None;
+        self.board_expired = false;
         self.pending_ops.clear();
         self.fit_passes = 0;
         self.hand_moved = false;
@@ -679,7 +1096,7 @@ impl CollabCore {
 
     fn on_room(&mut self, ev: RoomEvent, cx: &mut Context<Self>) {
         match ev {
-            RoomEvent::Message(ServerMessage::Snapshot { board, online }) => {
+            RoomEvent::Message(ServerMessage::Snapshot { board, online, expiry }) => {
                 // Keep saved room name fresh in rooms.json if it changed on the server.
                 if let Some(r) = self.room.as_mut() {
                     if r.name != board.name && !board.name.is_empty() {
@@ -689,8 +1106,28 @@ impl CollabCore {
                         }
                     }
                 }
+                // Sync local verified member identity with server-authoritative member record if signed in.
+                if let Some(room_svc) = self.room.as_ref().map(|r| r.service.clone()) {
+                    if let Some(sess) = self.session_for_service(&room_svc).cloned() {
+                        if let Some(me) = self.me.as_mut() {
+                            if !board.members.contains_key(&me.id) && board.members.contains_key(&sess.account.id) {
+                                me.id = sess.account.id.clone();
+                            }
+                            if let Some(srv_m) = board.members.get(&me.id) {
+                                if srv_m.verified == Some(true) {
+                                    me.name = srv_m.name.clone();
+                                    me.account_id = srv_m.account_id.clone();
+                                    me.handle = srv_m.handle.clone();
+                                    me.verified = srv_m.verified;
+                                }
+                            }
+                        }
+                    }
+                }
                 self.board = Some(board);
                 self.online = online;
+                self.board_expiry = expiry;
+                self.board_expired = false;
                 self.live = true;
                 self.room_error = None;
                 self.update_required = false;
@@ -791,16 +1228,37 @@ impl CollabCore {
                     );
                 }
             }
+            RoomEvent::Message(ServerMessage::Expiry { expiry }) => {
+                self.board_expiry = Some(expiry);
+            }
+            RoomEvent::Message(ServerMessage::Error { code, message, limit, used }) => {
+                if code == "stored_board_limit_reached"
+                    || code == "direct_board_limit_reached"
+                    || code == "account_storage_limit_reached"
+                {
+                    self.limit_notice = Some(LimitNotice { code, message: message.clone(), used, limit });
+                }
+                self.toast(message, cx);
+            }
             RoomEvent::Closed(reason) => {
                 eprintln!("room: disconnected: {reason}");
                 self.live = false;
-                if self.board.is_none() && !self.update_required {
+                if self.board.is_none() && !self.update_required && !self.board_expired {
                     self.room_error = Some("Can't reach this board right now.".into());
                 }
             }
             RoomEvent::UpdateRequired => {
                 self.live = false;
                 self.update_required = true;
+                self.room_error = None;
+                self.board = None;
+                self.link = None;
+                self.pending_ops.clear();
+            }
+            RoomEvent::Expired => {
+                self.live = false;
+                self.board_expired = true;
+                self.board_expiry = None;
                 self.room_error = None;
                 self.board = None;
                 self.link = None;
@@ -1423,7 +1881,7 @@ impl CollabCore {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.cfg.room_url.clone());
+            .unwrap_or_else(|| self.active_room_url());
         let begin_task = cx.background_executor().spawn(async move {
             mcp::begin_oauth(&begin_endpoint, &begin_scopes, &begin_oauth, Some(&proxy_base), &mut saved)
                 .map(|(url, pending)| (url, pending, saved))
@@ -2249,7 +2707,17 @@ impl CollabCore {
                             s.toast("Shared with team", cx);
                         }
                     }
-                    Err(e) => s.toast(e, cx),
+                    Err(e) => {
+                        if e.to_ascii_lowercase().contains("storage limit") {
+                            s.limit_notice = Some(LimitNotice {
+                                code: "storage_limit_reached".into(),
+                                message: e.clone(),
+                                used: None,
+                                limit: None,
+                            });
+                        }
+                        s.toast(e, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -2712,7 +3180,11 @@ impl CollabCore {
             .iter()
             .map(|m| {
                 json!({
-                    "name": m.name, "presence": self.presence(&m.id).short(),
+                    "id": m.id,
+                    "name": m.name,
+                    "handle": m.handle,
+                    "verified": m.verified.unwrap_or(false),
+                    "presence": self.presence(&m.id).short(),
                     "threads": self.threads_of(&m.id).iter().map(|c| json!({ "title": c.title, "status": crate::ui::status_word(status_of(c), c.owner_id == self.my_id()) })).collect::<Vec<_>>(),
                 })
             })
@@ -2805,6 +3277,32 @@ impl CollabCore {
             obj.insert("boardSharingPicker".into(), json!(self.board_sharing_picker.map(|m| m.as_str())));
             obj.insert("roomError".into(), json!(self.room_error));
             obj.insert("updateRequired".into(), json!(self.update_required));
+            obj.insert("boardExpired".into(), json!(self.board_expired));
+            obj.insert("boardExpiry".into(), json!(self.board_expiry));
+            obj.insert("roomUrl".into(), json!(self.active_room_url()));
+            obj.insert("customRoomUrl".into(), json!(self.settings.custom_room_url));
+            obj.insert("serviceConfig".into(), json!(self.service_config));
+            obj.insert("signedIn".into(), json!(self.current_session().is_some()));
+            obj.insert("account".into(), json!(self.current_session().map(|s| &s.account)));
+            obj.insert("accountUsage".into(), json!(self.account_usage));
+            obj.insert(
+                "roomSignIn".into(),
+                json!(self.room_sign_in.as_ref().map(|rs| match rs.stage {
+                    SourceConnectStage::Discovering => "discovering",
+                    SourceConnectStage::SigningIn => "signing-in",
+                })),
+            );
+            obj.insert("roomSettingsOpen".into(), json!(self.room_settings_open));
+            obj.insert("roomSettingsError".into(), json!(self.room_settings_error));
+            obj.insert(
+                "limitNotice".into(),
+                json!(self.limit_notice.as_ref().map(|n| json!({
+                    "code": n.code,
+                    "message": n.message,
+                    "used": n.used,
+                    "limit": n.limit,
+                }))),
+            );
             obj.insert("pendingOps".into(), json!(self.pending_ops.len()));
             obj.insert(
                 "savedRooms".into(),

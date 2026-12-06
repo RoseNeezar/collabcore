@@ -30,9 +30,11 @@ const CONTEXT_SHOTS = process.env.CONTEXT_SHOTS_DIR;
 const ADAPTER_SHOTS = process.env.ADAPTER_SHOTS_DIR;
 const SHARING_SHOTS = process.env.SHARING_SHOTS_DIR;
 const PROD_SHOTS = process.env.PROD_SHOTS_DIR;
+const OSS_SHOTS = process.env.OSS_SHOTS_DIR;
 const SLEEP_PAUSE_MS = Number(process.env.SLEEP_PAUSE_MS || 28000);
 const OWNER_FIXED_SHOT = process.env.OWNER_FIXED_SHOT;
 const LIVE_ROOM_URL = (process.env.LIVE_ROOM_URL || "").trim().replace(/\/+$/, "");
+const LIVE_ROOM_TOKEN = (process.env.LIVE_ROOM_TOKEN || "").trim();
 const T3_CLI = path.join(os.homedir(), ".t3/bin/t3");
 const LINK_EXPIRED = "That link has expired or was already used. Create a new one in T3 Code.";
 const NO_AUTO_LINK = "Could not create a link automatically. Paste one from T3 Code.";
@@ -118,7 +120,7 @@ class App {
           id.startsWith("ctx-scope-") ||
           id.startsWith("source-connect-")
         ? []
-        : ["pane-summary", "panel-body"];
+        : ["pick-screen", "pane-summary", "panel-body"];
     for (const cid of containers) {
       const box = await this.cmd(`bounds ${cid}`);
       if (!box.ok) continue;
@@ -195,6 +197,9 @@ class App {
   }
   async prodSnap(file) {
     await this.snapTo(PROD_SHOTS, file, true);
+  }
+  async ossSnap(file) {
+    await this.snapTo(OSS_SHOTS, file, true);
   }
   async snap(file) {
     await this.snapTo(CONNECT_SHOTS, file);
@@ -382,6 +387,21 @@ try {
     const deadT3 = await freePort();
     const health = await fetch(`${LIVE_ROOM_URL}/health`);
     check(health.ok, `live room /health returned ${health.status}`);
+    const cfgRes = await fetch(`${LIVE_ROOM_URL}/config`);
+    const liveCfg = cfgRes.ok ? await cfgRes.json() : { authRequired: false, legacy: true };
+    if (liveCfg.authRequired) {
+      const anonRes = await fetch(`${LIVE_ROOM_URL}/rooms`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "anon-check" }),
+      });
+      check(anonRes.status === 401, `live room refuses anonymous POST /rooms (${anonRes.status})`);
+      if (!LIVE_ROOM_TOKEN) {
+        console.log("live-smoke: hosted room requires sign-in; anonymous create refused (401). Set LIVE_ROOM_TOKEN to run authenticated board smoke.");
+        console.log(`\nPASS: ${checks} live-smoke checks`);
+        process.exit(0);
+      }
+    }
 
     const rand = randomBytes(4).toString("hex");
     const storedBoardName = `zz live smoke stored ${rand}`;
@@ -394,6 +414,16 @@ try {
     mkdirSync(dataSA);
     mkdirSync(dataSB);
     extraDirs.push(dataSA, dataSB);
+    if (LIVE_ROOM_TOKEN) {
+      const acctRes = await fetch(`${LIVE_ROOM_URL}/account`, { headers: { Authorization: `Bearer ${LIVE_ROOM_TOKEN}` } });
+      check(acctRes.ok, `live room /account returned ${acctRes.status}`);
+      const acct = (await acctRes.json()).account;
+      writeFileSync(
+        path.join(dataSA, "account.json"),
+        JSON.stringify({ sessions: { [LIVE_ROOM_URL]: { token: LIVE_ROOM_TOKEN, expiresAt: 0, account: acct } } }),
+      );
+      writeFileSync(path.join(dataSA, "identity.json"), JSON.stringify({ id: acct.id, name: acct.name, color: "#4FD3A6" }));
+    }
 
     let SA = new App("LiveSA", dataSA, { COLLABCORE_ROOM_URL: LIVE_ROOM_URL, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
     const SB = new App("LiveSB", dataSB, { COLLABCORE_ROOM_URL: LIVE_ROOM_URL, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
@@ -401,10 +431,12 @@ try {
     SA.start();
     SB.start();
 
-    await SA.until((s) => s.screen === "name", 20000, "LiveSA first run");
-    await SA.type("in-name", "Ava");
-    await SA.click("continue");
-    await SA.until((s) => s.screen === "pick", 5000, "LiveSA pick board");
+    if (!LIVE_ROOM_TOKEN) {
+      await SA.until((s) => s.screen === "name", 20000, "LiveSA first run");
+      await SA.type("in-name", "Ava");
+      await SA.click("continue");
+    }
+    await SA.until((s) => s.screen === "pick", 10000, "LiveSA pick board");
     await SA.type("in-board", storedBoardName);
     await SA.click("sharing-opt-stored");
     await SA.until((s) => s.createSharingMode === "stored", 5000, "LiveSA selected stored sharing");
@@ -413,6 +445,9 @@ try {
     check(sa.sharingMode === "stored" && sa.hasSharingKey, `LiveSA: created Stored board "${storedBoardName}" over HTTPS/WSS`);
 
     await SB.until((s) => s.screen === "name", 20000, "LiveSB first run");
+    if (await SB.exists("skip-to-join")) {
+      await SB.click("skip-to-join");
+    }
     await SB.type("in-name", "Ben");
     await SB.click("continue");
     await SB.until((s) => s.screen === "pick", 5000, "LiveSB pick board");
@@ -572,7 +607,7 @@ try {
   const roomPort = await freePort();
   const deadT3 = await freePort();
   const roomUrl = `http://127.0.0.1:${roomPort}`;
-  wrangler = spawn("npx", ["wrangler", "dev", "--config", "service/wrangler.jsonc", "--ip", "127.0.0.1", "--port", String(roomPort), "--persist-to", path.join(tmp, "room"), "--show-interactive-dev-session=false"], {
+  wrangler = spawn("npx", ["wrangler", "dev", "--config", "service/wrangler.selfhost.jsonc", "--ip", "127.0.0.1", "--port", String(roomPort), "--persist-to", path.join(tmp, "room"), "--show-interactive-dev-session=false"], {
     cwd: ROOT,
     env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" },
     stdio: ["ignore", openSync(path.join(tmp, "wrangler.log"), "a"), openSync(path.join(tmp, "wrangler.err.log"), "a")],
@@ -2067,7 +2102,7 @@ try {
       [
         "dev",
         "--config",
-        path.join(ROOT, "service/wrangler.jsonc"),
+        path.join(ROOT, "service/wrangler.selfhost.jsonc"),
         "--ip",
         "127.0.0.1",
         "--port",
@@ -2145,7 +2180,7 @@ try {
       [
         "dev",
         "--config",
-        path.join(ROOT, "service/wrangler.jsonc"),
+        path.join(ROOT, "service/wrangler.selfhost.jsonc"),
         "--ip",
         "127.0.0.1",
         "--port",
@@ -2310,6 +2345,291 @@ try {
       "A6: token refresh succeeded via Worker /oauth/token and Worker logs never leaked client secret",
     );
     await GH.stop();
+
+    // A7: Open-source hosted model: GitHub sign-in, verified identity, invite join without sign-in,
+    // free allowance limit notice, real idle expiry warning + keep-active, and "Use our own room" self-host switch.
+    console.log("scenario A7: hosted sign-in, free allowance, idle warning, and self-host switch");
+    const ossGhCodes = new Map();
+    const ossGhUser = { id: 20042, login: "ava-oss", name: "Ava Chen" };
+    const ossFakeGh = http.createServer(async (req, res) => {
+      const u = new URL(req.url, "http://127.0.0.1");
+      if (u.pathname === "/login/oauth/authorize" && req.method === "GET") {
+        const redirectUri = u.searchParams.get("redirect_uri") ?? "";
+        const state = u.searchParams.get("state") ?? "";
+        const approveUrl = `/login/oauth/approve?redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}`;
+        const html = `<!doctype html><html><body style="background:#15171c;color:#eceae4;font-family:-apple-system,sans-serif;padding:40px">
+          <h2>Authorize CollabCore</h2>
+          <p>Sign in as <strong>${ossGhUser.name}</strong> (@${ossGhUser.login})</p>
+          <p>Scope: read:user</p>
+          <button type="button" onclick="window.location.href='${approveUrl}'" style="padding:10px 18px;font-size:14px;cursor:pointer">Authorize CollabCore</button>
+        </body></html>`;
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(html);
+        return;
+      }
+      if (u.pathname === "/login/oauth/approve" && req.method === "GET") {
+        const cb = new URL(u.searchParams.get("redirect_uri"));
+        const code = `oss_gh_code_${randomBytes(8).toString("hex")}`;
+        ossGhCodes.set(code, ossGhUser);
+        cb.searchParams.set("code", code);
+        cb.searchParams.set("state", u.searchParams.get("state") ?? "");
+        res.writeHead(302, { Location: cb.toString() });
+        res.end();
+        return;
+      }
+      if (u.pathname === "/login/oauth/access_token" && req.method === "POST") {
+        const chunks = [];
+        for await (const ch of req) chunks.push(ch);
+        const params = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+        const code = params.get("code") ?? "";
+        const user = ossGhCodes.get(code);
+        if (!user) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "bad_code" }));
+          return;
+        }
+        ossGhCodes.delete(code);
+        const tok = `gho_oss_${code}`;
+        ossGhCodes.set(tok, user);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ access_token: tok, token_type: "bearer", scope: "read:user" }));
+        return;
+      }
+      if (u.pathname === "/user" && req.method === "GET") {
+        const tok = (req.headers.authorization ?? "").replace(/^Bearer\s+/, "");
+        const user = ossGhCodes.get(tok);
+        if (!user) {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "Bad credentials" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(user));
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+    await new Promise((r) => ossFakeGh.listen(0, "127.0.0.1", r));
+    prodCleanups.push(() => new Promise((r) => ossFakeGh.close(r)));
+    const ossGhOrigin = `http://127.0.0.1:${ossFakeGh.address().port}`;
+
+    const hostedPort = await freePort();
+    const hostedUrl = `http://127.0.0.1:${hostedPort}`;
+    const hostedPersist = path.join(tmp, "room-hosted");
+    const hostedWrangler = spawn(
+      path.join(ROOT, "node_modules/.bin/wrangler"),
+      [
+        "dev",
+        "--config",
+        path.join(ROOT, "service/wrangler.jsonc"),
+        "--ip",
+        "127.0.0.1",
+        "--port",
+        String(hostedPort),
+        "--persist-to",
+        hostedPersist,
+        "--var",
+        "AUTH_GITHUB_CLIENT_ID:oss_gh_cid",
+        "--var",
+        "AUTH_GITHUB_CLIENT_SECRET:oss_gh_secret_e2e",
+        "--var",
+        "AUTH_SESSION_SECRET:oss_session_secret_0123456789abcdef",
+        "--var",
+        `AUTH_GITHUB_AUTHORIZE_URL:${ossGhOrigin}/login/oauth/authorize`,
+        "--var",
+        `AUTH_GITHUB_TOKEN_URL:${ossGhOrigin}/login/oauth/access_token`,
+        "--var",
+        `AUTH_GITHUB_USER_URL:${ossGhOrigin}/user`,
+        "--var",
+        "LIMIT_FREE_STORED_BOARDS:1",
+        "--var",
+        "LIMIT_FREE_DIRECT_BOARDS:5",
+        "--var",
+        "LIMIT_FREE_STORAGE_BYTES:262144000",
+        "--var",
+        "IDLE_WARN_SECONDS:3",
+        "--var",
+        "IDLE_EXPIRE_SECONDS:45",
+        "--show-interactive-dev-session=false",
+      ],
+      { cwd: ROOT, detached: true, stdio: "ignore", env: { ...process.env, CI: "1", WRANGLER_SEND_METRICS: "false" } },
+    );
+    prodCleanups.push(() => {
+      try { process.kill(-hostedWrangler.pid, "SIGTERM"); } catch {}
+    });
+
+    const selfHostPort = await freePort();
+    const selfHostUrl = `http://127.0.0.1:${selfHostPort}`;
+    const selfHostPersist = path.join(tmp, "room-selfhost");
+    const selfHostWrangler = spawn(
+      path.join(ROOT, "node_modules/.bin/wrangler"),
+      [
+        "dev",
+        "--config",
+        path.join(ROOT, "service/wrangler.selfhost.jsonc"),
+        "--ip",
+        "127.0.0.1",
+        "--port",
+        String(selfHostPort),
+        "--persist-to",
+        selfHostPersist,
+        "--show-interactive-dev-session=false",
+      ],
+      { cwd: ROOT, detached: true, stdio: "ignore", env: { ...process.env, CI: "1", WRANGLER_SEND_METRICS: "false" } },
+    );
+    prodCleanups.push(() => {
+      try { process.kill(-selfHostWrangler.pid, "SIGTERM"); } catch {}
+    });
+
+    await waitFor(() => fetch(`${hostedUrl}/health`).then((r) => r.ok, () => false), 30000, "hosted wrangler health");
+    await waitFor(() => fetch(`${selfHostUrl}/health`).then((r) => r.ok, () => false), 30000, "self-host wrangler health");
+
+    // 1. Anonymous create is refused by the hosted room.
+    const anonCreateRes = await fetch(`${hostedUrl}/rooms`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Anon attempt" }),
+    });
+    check(anonCreateRes.status === 401, `A7: hosted room refuses anonymous POST /rooms (${anonCreateRes.status})`);
+
+    // 2. First-launch sign-in -> board creation (timed!)
+    const dataOssA = path.join(tmp, "oss-a");
+    const dataOssB = path.join(tmp, "oss-b");
+    extraDirs.push(dataOssA, dataOssB);
+    mkdirSync(dataOssA, { recursive: true });
+    mkdirSync(dataOssB, { recursive: true });
+
+    const launchT0 = Date.now();
+    const OSS_A = new App("OSS_A", dataOssA, { COLLABCORE_ROOM_URL: hostedUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
+    apps.push(OSS_A);
+    OSS_A.start();
+
+    await OSS_A.until(
+      (s) => s.screen === "name" && s.serviceConfig?.authRequired === true && s.signedIn === false,
+      20000,
+      "OSS_A hosted sign-in welcome screen",
+    );
+    check(
+      (await OSS_A.exists("welcome-signin-screen")) && (await OSS_A.exists("sign-in-btn")),
+      "A7: hosted room shows GitHub sign-in step on first launch",
+    );
+    let shotOverheadMs = 0;
+    const shotT0 = Date.now();
+    await OSS_A.ossSnap("01-sign-in.png");
+    shotOverheadMs += Date.now() - shotT0;
+
+    await OSS_A.click("sign-in-btn");
+    await OSS_A.until(
+      (s) => s.roomSignIn === "signing-in" && s.webview?.shown && s.webview.current?.includes("/login/oauth/authorize"),
+      20000,
+      "OSS_A GitHub authorize page in WKWebView",
+    );
+    await OSS_A.webClick("Authorize CollabCore", false, "room-signin-view");
+    let ossA = await OSS_A.until(
+      (s) => s.signedIn === true && s.screen === "pick" && s.me?.name === "Ava Chen",
+      20000,
+      "OSS_A signed in and landed on pick screen with verified name",
+    );
+    const acctMode = statSync(path.join(dataOssA, "account.json")).mode & 0o777;
+    check(
+      acctMode === 0o600 && ossA.account?.login === "ava-oss" && ossA.me?.name === "Ava Chen",
+      `A7: signed-in session persisted 0o600 (${acctMode.toString(8)}) and verified name populated`,
+    );
+
+    await OSS_A.type("in-board", "OSS Hosted Board");
+    await OSS_A.click("sharing-opt-stored");
+    await OSS_A.until((s) => s.createSharingMode === "stored", 5000, "OSS_A selected stored mode");
+    await OSS_A.click("create-board");
+    ossA = await OSS_A.until((s) => s.screen === "board" && s.live, 20000, "OSS_A created stored board");
+    const rawFirstBoardMs = Date.now() - launchT0;
+    const netFirstBoardMs = Math.max(0, rawFirstBoardMs - shotOverheadMs);
+    console.log(`  metric: first-launch-to-created-board (signed-in new user) = ${netFirstBoardMs} ms (raw with shot: ${rawFirstBoardMs} ms)`);
+    const avaPerson = ossA.people.find((p) => p.name === "Ava Chen");
+    check(
+      ossA.board === "OSS Hosted Board" && avaPerson?.verified === true && avaPerson?.handle === "ava-oss",
+      "A7: signed-in create works and board member identity comes from verified GitHub sign-in",
+    );
+
+    // 3. Unsigned teammate joins by invite link without signing in.
+    const OSS_B = new App("OSS_B", dataOssB, { COLLABCORE_ROOM_URL: hostedUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
+    apps.push(OSS_B);
+    OSS_B.start();
+    await OSS_B.until((s) => s.screen === "name" && s.serviceConfig?.authRequired === true, 20000, "OSS_B welcome");
+    await OSS_B.click("skip-to-join");
+    await OSS_B.type("in-name", "Guest Ben");
+    await OSS_B.click("continue");
+    await OSS_B.until((s) => s.screen === "pick", 5000, "OSS_B pick");
+    await OSS_B.type("in-link", ossA.shareLink);
+    await OSS_B.click("join-board");
+    const ossB = await OSS_B.until((s) => s.screen === "board" && s.live, 20000, "OSS_B joined hosted board by invite link");
+    check(
+      !ossB.signedIn &&
+        ossB.people.some((p) => p.name === "Ava Chen" && p.verified === true) &&
+        ossB.people.some((p) => p.name === "Guest Ben" && p.verified === false),
+      "A7: invite joiner opens hosted board without signing in while creator identity is verified",
+    );
+    await OSS_B.stop();
+
+    // 4. Real idle expiry warning banner appears on hosted board, and Keep active resets timer.
+    ossA = await OSS_A.until((s) => s.boardExpiry?.warning === true, 12000, "OSS_A idle expiry warning banner");
+    check(await OSS_A.exists("expiry-banner"), "A7: idle expiry warning banner shown in-app before expiry");
+    await OSS_A.ossSnap("03-expiry-warning.png");
+    await OSS_A.click("expiry-keep-active");
+    ossA = await OSS_A.until((s) => s.boardExpiry?.warning === false, 10000, "OSS_A keep-active cleared warning");
+    check(ossA.boardExpiry?.warning === false, "A7: Keep active resets idle timer and clears warning banner");
+
+    // 5. Hitting free stored-board cap (1) shows plain limit message in the app.
+    await OSS_A.click("switch-boards");
+    await OSS_A.until((s) => s.screen === "pick", 5000, "OSS_A returned to pick screen");
+    await OSS_A.type("in-board", "Second Stored Board");
+    await OSS_A.click("sharing-opt-stored");
+    await OSS_A.until((s) => s.createSharingMode === "stored", 5000, "OSS_A selected stored for 2nd board");
+    await OSS_A.click("create-board");
+    ossA = await OSS_A.until((s) => s.limitNotice?.code === "stored_board_limit_reached", 15000, "OSS_A limit notice");
+    check(
+      (await OSS_A.exists("limit-notice")) &&
+        ossA.limitNotice.message.includes("free limit") &&
+        !ossA.limitNotice.message.includes("—") &&
+        !ossA.limitNotice.message.includes("–"),
+      `A7: limit hit shows plain message without em/en dashes (${ossA.limitNotice?.message})`,
+    );
+    await OSS_A.ossSnap("02-limit-message.png");
+
+    // 6. Switch to self-hosted room inside the app ("Use our own room"), sign-in off, persists across restart.
+    await OSS_A.click("limit-use-own-room");
+    await OSS_A.until((s) => s.roomSettingsOpen === true, 5000, "OSS_A room settings modal open");
+    await OSS_A.click("room-opt-custom");
+    await OSS_A.type("in-room-url", selfHostUrl);
+    await OSS_A.ossSnap("04-use-own-room.png");
+    await OSS_A.click("save-room-settings");
+    ossA = await OSS_A.until(
+      (s) => !s.roomSettingsOpen && s.customRoomUrl === selfHostUrl && s.serviceConfig?.authRequired === false,
+      15000,
+      "OSS_A switched to self-hosted room",
+    );
+    const settingsMode = statSync(path.join(dataOssA, "settings.json")).mode & 0o777;
+    check(
+      settingsMode === 0o600 && ossA.roomUrl === selfHostUrl && ossA.serviceConfig.limitsEnabled === false,
+      `A7: in-app room setting saved 0o600 (${settingsMode.toString(8)}) and self-host reports auth/limits off`,
+    );
+    await OSS_A.type("in-board", "Team Self-Host Board");
+    await OSS_A.click("sharing-opt-stored");
+    await OSS_A.click("create-board");
+    ossA = await OSS_A.until((s) => s.screen === "board" && s.live && s.board === "Team Self-Host Board", 20000, "OSS_A created board on self-host room");
+    check(ossA.shareLink?.startsWith(selfHostUrl), "A7: self-hosted board created without sign-in on custom room");
+    await OSS_A.stop();
+
+    // Verify settings.json custom room URL persists across app restart (even when COLLABCORE_ROOM_URL points at hostedUrl).
+    const OSS_A2 = new App("OSS_A2", dataOssA, { COLLABCORE_ROOM_URL: hostedUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
+    apps.push(OSS_A2);
+    OSS_A2.start();
+    const ossA2 = await OSS_A2.until((s) => s.screen === "board" && s.live && s.customRoomUrl === selfHostUrl, 20000, "OSS_A2 persisted custom room across restart");
+    check(
+      ossA2.roomUrl === selfHostUrl && ossA2.board === "Team Self-Host Board",
+      "A7: custom room setting and saved self-host board persist across restart",
+    );
+    await OSS_A2.stop();
   } finally {
     for (const fn of prodCleanups.reverse()) await Promise.resolve(fn()).catch(() => {});
   }

@@ -330,7 +330,14 @@ fn allowed_oauth(url: &str) -> bool {
     if url.starts_with("https://") {
         return true;
     }
-    OAUTH_ORIGIN.lock().unwrap().as_deref().is_some_and(|o| url == o || url.strip_prefix(o).is_some_and(|rest| rest.starts_with(['/', '?', '#'])))
+    OAUTH_ORIGIN.lock().unwrap().as_deref().is_some_and(|o| {
+        if url == o || url.strip_prefix(o).is_some_and(|rest| rest.starts_with(['/', '?', '#'])) {
+            return true;
+        }
+        // When testing against a local loopback room service, also keep local OAuth hops in-app.
+        let origin_local = o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost");
+        origin_local && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:"))
+    })
 }
 
 fn ns_string(text: &CStr) -> Retained<AnyObject> {

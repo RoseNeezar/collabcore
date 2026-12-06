@@ -4,7 +4,24 @@
 export type MemberId = string;
 export type CardId = string;
 
-export type Member = { id: MemberId; name: string; color: string };
+export type Member = {
+  id: MemberId;
+  name: string;
+  color: string;
+  /** Verified account identifier (e.g. "github:12345"), set only by the room service. */
+  accountId?: string;
+  /** Verified account handle (e.g. GitHub login), set only by the room service. */
+  handle?: string;
+  /** True when the member's identity came from a verified sign-in. */
+  verified?: boolean;
+};
+
+export type BoardExpiry = {
+  lastActivityAt: number;
+  warnAt: number;
+  expiresAt: number;
+  warning: boolean;
+};
 
 export type PullRequest = {
   number: number;
@@ -206,14 +223,17 @@ export type PeerSignal =
 export type ClientMessage =
   | { t: "hello"; member: Member; protocolVersion?: number }
   | { t: "op"; op: Op }
-  | { t: "signal"; to: MemberId; transferId: string; itemId: string; signal: PeerSignal };
+  | { t: "signal"; to: MemberId; transferId: string; itemId: string; signal: PeerSignal }
+  | { t: "touch" };
 
 export type ServerMessage =
-  | { t: "snapshot"; board: Board; online: MemberId[] }
+  | { t: "snapshot"; board: Board; online: MemberId[]; expiry?: BoardExpiry }
   | { t: "op"; op: Op; by: MemberId }
   | { t: "presence"; online: MemberId[] }
   | { t: "history"; entry: HistoryEntry }
-  | { t: "signal"; from: MemberId; transferId: string; itemId: string; signal: PeerSignal };
+  | { t: "signal"; from: MemberId; transferId: string; itemId: string; signal: PeerSignal }
+  | { t: "expiry"; expiry: BoardExpiry }
+  | { t: "error"; code: string; message: string; limit?: number; used?: number };
 
 const has = (o: Record<string, unknown>, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
 

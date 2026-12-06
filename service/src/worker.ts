@@ -1,4 +1,16 @@
 import type { DirectLookup, SharingMode } from "../../src/shared/board";
+import type { AccountLedger } from "./account";
+import {
+  authRequired,
+  handleGitHubCallback,
+  mintSessionToken,
+  publicServiceConfig,
+  startGitHubAuth,
+  verifyAccountBearer,
+  verifyExchangeCode,
+  type AuthEnv,
+} from "./auth";
+import { limitsEnabled } from "./limits";
 import {
   ENCRYPTION_OVERHEAD_BYTES,
   SERVICE_VERSION,
@@ -9,13 +21,15 @@ import {
 import { hashSecret, randomToken } from "./secret";
 
 export { BoardRoom } from "./room";
+export { AccountLedger } from "./account";
 
 export interface RateLimiter {
   limit(options: { key: string }): Promise<{ success: boolean }>;
 }
 
-export interface Env {
+export interface Env extends AuthEnv {
   ROOMS: DurableObjectNamespace<BoardRoom>;
+  ACCOUNTS?: DurableObjectNamespace<AccountLedger>;
   CONTENT_BUCKET: R2Bucket;
   CREATE_ROOM_LIMITER?: RateLimiter;
   MIN_PROTOCOL_VERSION?: string;
@@ -43,6 +57,7 @@ const LOOPBACK_CALLBACK = /^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}\/callback$
 const PKCE_VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 
 const ORIGIN = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
+const ROOM_ROUTE = /^\/rooms\/([A-Za-z0-9_-]{1,64})$/;
 const WS_ROUTE = /^\/rooms\/([A-Za-z0-9_-]{1,64})\/ws$/;
 const CONTENT_ROUTE = /^\/rooms\/([A-Za-z0-9_-]{1,64})\/content\/([A-Za-z0-9_-]{1,128})$/;
 const SECRET = /^[A-Za-z0-9_-]{43}$/;
@@ -59,7 +74,7 @@ function corsHeaders(request: Request): Record<string, string> | null {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Member-Id",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Member-Id, X-Account-Token",
     "Access-Control-Max-Age": "600",
     Vary: "Origin",
   };
@@ -70,6 +85,10 @@ function reply(request: Request, body: BodyInit | null, status = 200, headers: R
     status,
     headers: { "X-CollabCore-Service": SERVICE_VERSION, ...headers, ...corsHeaders(request) },
   });
+}
+
+function replyJson(request: Request, body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return reply(request, JSON.stringify(body), status, { "Content-Type": "application/json", ...headers });
 }
 
 function isSharingMode(v: unknown): v is SharingMode {
@@ -127,6 +146,16 @@ async function createRoom(request: Request, env: Env): Promise<Response> {
       return reply(request, "too many boards created, try again in a minute", 429, { "Retry-After": "60" });
     }
   }
+  const account = await verifyAccountBearer(request, env);
+  if (authRequired(env) && !account) {
+    logEvent("warn", "create_room_auth_required", { status: 401 });
+    return replyJson(
+      request,
+      { error: "auth_required", message: "Sign in to create a board on this room." },
+      401,
+      { "Cache-Control": "no-store" },
+    );
+  }
   const rawBytes = await readBodyBounded(request, MAX_BODY_BYTES);
   if (rawBytes === "empty") return reply(request, "body must be JSON", 400);
   if (rawBytes === "too_large") return reply(request, "body too large", 413);
@@ -159,13 +188,109 @@ async function createRoom(request: Request, env: Env): Promise<Response> {
   }
   const id = randomToken(12);
   const secret = randomToken(32);
-  await env.ROOMS.getByName(id).create(id, name, await hashSecret(secret), sharingMode, directLookup);
-  return reply(
+  let reserved = false;
+  if (account && env.ACCOUNTS) {
+    const res = await env.ACCOUNTS.getByName(account.id).reserveBoard(account, id, name, sharingMode, limitsEnabled(env));
+    if (!res.ok) {
+      logEvent("warn", "create_room_limit_reached", { code: res.code, status: 403 });
+      return replyJson(
+        request,
+        { error: res.code, message: res.message, used: res.used, limit: res.limit, tier: res.tier },
+        403,
+        { "Cache-Control": "no-store" },
+      );
+    }
+    reserved = true;
+  }
+  try {
+    await env.ROOMS.getByName(id).create(id, name, await hashSecret(secret), sharingMode, directLookup, account?.id);
+  } catch (err) {
+    if (reserved && account && env.ACCOUNTS) {
+      try {
+        await env.ACCOUNTS.getByName(account.id).releaseBoard(id);
+      } catch {}
+    }
+    throw err;
+  }
+  return replyJson(request, { id, secret, name, sharingMode, ...(directLookup ? { directLookup } : {}) }, 200);
+}
+
+async function handleAuthExchange(request: Request, env: Env): Promise<Response> {
+  if (env.CREATE_ROOM_LIMITER) {
+    const { success } = await env.CREATE_ROOM_LIMITER.limit({ key: `auth:${clientAddress(request)}` });
+    if (!success) {
+      return replyJson(request, { error: "rate_limited", message: "Too many sign in attempts. Try again in a minute." }, 429, {
+        "Retry-After": "60",
+        "Cache-Control": "no-store",
+      });
+    }
+  }
+  const rawBytes = await readBodyBounded(request, MAX_BODY_BYTES);
+  if (rawBytes === "empty") return replyJson(request, { error: "invalid_request" }, 400, { "Cache-Control": "no-store" });
+  if (rawBytes === "too_large") return replyJson(request, { error: "body_too_large" }, 413, { "Cache-Control": "no-store" });
+  let parsed: { code?: unknown; state?: unknown } | null;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(rawBytes)) as { code?: unknown; state?: unknown } | null;
+  } catch {
+    return replyJson(request, { error: "invalid_json" }, 400, { "Cache-Control": "no-store" });
+  }
+  const code = typeof parsed?.code === "string" ? parsed.code : "";
+  const state = typeof parsed?.state === "string" ? parsed.state : "";
+  const account = await verifyExchangeCode(code, state, env);
+  if (!account) {
+    return replyJson(request, { error: "invalid_code", message: "Sign in code expired or invalid. Try signing in again." }, 401, {
+      "Cache-Control": "no-store",
+    });
+  }
+  const session = await mintSessionToken(account, env);
+  if (env.ACCOUNTS) {
+    const summary = await env.ACCOUNTS.getByName(account.id).getSummary(account);
+    return replyJson(request, { ...session, ...summary }, 200, { "Cache-Control": "no-store" });
+  }
+  return replyJson(
     request,
-    JSON.stringify({ id, secret, name, sharingMode, ...(directLookup ? { directLookup } : {}) }),
+    {
+      ...session,
+      account: { ...account, tier: "free" },
+      usage: { storedBoards: 0, directBoards: 0, storageBytes: 0 },
+      boards: [],
+    },
     200,
-    { "Content-Type": "application/json" },
+    { "Cache-Control": "no-store" },
   );
+}
+
+async function handleGetAccount(request: Request, env: Env): Promise<Response> {
+  const account = await verifyAccountBearer(request, env);
+  if (!account) {
+    return replyJson(request, { error: "auth_required", message: "Sign in required." }, 401, { "Cache-Control": "no-store" });
+  }
+  if (!env.ACCOUNTS) {
+    return replyJson(
+      request,
+      {
+        account: { ...account, tier: "free" },
+        usage: { storedBoards: 0, directBoards: 0, storageBytes: 0 },
+        boards: [],
+      },
+      200,
+      { "Cache-Control": "no-store" },
+    );
+  }
+  const summary = await env.ACCOUNTS.getByName(account.id).getSummary(account);
+  return replyJson(request, summary, 200, { "Cache-Control": "no-store" });
+}
+
+async function handleDeleteRoom(request: Request, env: Env, roomId: string): Promise<Response> {
+  const account = await verifyAccountBearer(request, env);
+  if (!account) {
+    return replyJson(request, { error: "auth_required", message: "Sign in required to remove a board." }, 401, { "Cache-Control": "no-store" });
+  }
+  const res = await env.ROOMS.getByName(roomId).deleteByOwner(account.id);
+  if (!res.ok) {
+    return replyJson(request, { error: res.reason }, res.status, { "Cache-Control": "no-store" });
+  }
+  return reply(request, null, 204, { "Cache-Control": "no-store" });
 }
 
 function bearerSecret(request: Request): string | null {
@@ -191,12 +316,17 @@ async function handleContent(request: Request, env: Env, roomId: string, itemId:
   const auth = await stub.authorizeContent(action, secret, memberId, itemId);
   if (!auth.ok) {
     logEvent("warn", "content_auth_rejected", { roomId, reason: auth.reason, status: auth.status });
-    const msg =
-      auth.status === 404
-        ? "not found"
-        : auth.status === 413
-          ? "room storage limit reached"
-          : "forbidden";
+    if (auth.status === 410) {
+      return replyJson(request, { error: auth.reason, message: "This board is no longer available." }, 410);
+    }
+    if (auth.status === 413) {
+      return replyJson(
+        request,
+        { error: auth.reason, message: "This board reached its storage limit. Unshare older files to make room." },
+        413,
+      );
+    }
+    const msg = auth.status === 404 ? "not found" : "forbidden";
     return reply(request, msg, auth.status);
   }
 
@@ -214,7 +344,11 @@ async function handleContent(request: Request, env: Env, roomId: string, itemId:
       }
       if (declared > auth.remainingBytes) {
         logEvent("warn", "content_size_rejected", { roomId, reason: "declared_over_room_quota", status: 413 });
-        return reply(request, "room storage limit reached", 413);
+        return replyJson(
+          request,
+          { error: "room_storage_limit", message: "This board reached its storage limit. Unshare older files to make room." },
+          413,
+        );
       }
     }
     const body = await readBodyBounded(request, effectiveLimit);
@@ -222,12 +356,26 @@ async function handleContent(request: Request, env: Env, roomId: string, itemId:
     if (body === "too_large") {
       const reason = effectiveLimit < itemLimit ? "stream_over_room_quota" : "stream_over_item_limit";
       logEvent("warn", "content_size_rejected", { roomId, reason, status: 413 });
-      return reply(request, effectiveLimit < itemLimit ? "room storage limit reached" : "payload too large", 413);
+      if (effectiveLimit < itemLimit) {
+        return replyJson(
+          request,
+          { error: "room_storage_limit", message: "This board reached its storage limit. Unshare older files to make room." },
+          413,
+        );
+      }
+      return reply(request, "payload too large", 413);
     }
     const recorded = await stub.recordUpload(itemId, body.byteLength);
     if (!recorded.ok) {
       logEvent("warn", "content_quota_rejected", { roomId, reason: recorded.reason, status: recorded.status });
-      return reply(request, recorded.status === 404 ? "not found" : "room storage limit reached", recorded.status);
+      if (recorded.status === 413 || recorded.status === 410) {
+        return replyJson(
+          request,
+          { error: recorded.reason, message: recorded.message ?? "Storage limit reached." },
+          recorded.status,
+        );
+      }
+      return reply(request, recorded.status === 404 ? "not found" : "storage limit reached", recorded.status);
     }
     try {
       await env.CONTENT_BUCKET.put(key, body);
@@ -452,7 +600,30 @@ export default {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return reply(request, null, corsHeaders(request) ? 204 : 403);
     if (url.pathname === "/health") return reply(request, "ok");
+    if (url.pathname === "/config" && request.method === "GET") {
+      return replyJson(request, publicServiceConfig(env, SERVICE_VERSION), 200, { "Cache-Control": "no-store" });
+    }
+    if (url.pathname === "/auth/start" && request.method === "GET") {
+      const res = await startGitHubAuth(request, env);
+      if (res.redirect) return reply(request, null, 302, { Location: res.redirect, "Cache-Control": "no-store" });
+      return replyJson(request, { error: res.error!.code, message: res.error!.message }, res.error!.status, { "Cache-Control": "no-store" });
+    }
+    if (url.pathname === "/auth/callback" && request.method === "GET") {
+      const res = await handleGitHubCallback(request, env);
+      if (res.redirect) return reply(request, null, 302, { Location: res.redirect, "Cache-Control": "no-store" });
+      return replyJson(request, { error: res.error!.code, message: res.error!.message }, res.error!.status, { "Cache-Control": "no-store" });
+    }
+    if (url.pathname === "/auth/exchange" && request.method === "POST") {
+      return handleAuthExchange(request, env);
+    }
+    if (url.pathname === "/account" && request.method === "GET") {
+      return handleGetAccount(request, env);
+    }
     if (url.pathname === "/rooms" && request.method === "POST") return createRoom(request, env);
+    const roomMatch = ROOM_ROUTE.exec(url.pathname);
+    if (roomMatch && request.method === "DELETE") {
+      return handleDeleteRoom(request, env, roomMatch[1]);
+    }
     if (url.pathname === "/oauth/token" && request.method === "POST") return exchangeOAuthToken(request, env);
     const ws = WS_ROUTE.exec(url.pathname);
     if (ws && request.method === "GET") {

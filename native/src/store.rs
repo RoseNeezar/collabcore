@@ -216,6 +216,43 @@ impl Rooms {
     }
 }
 
+/// User preferences saved in settings.json (0o600).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    /// None = default hosted room (or COLLABCORE_ROOM_URL env var); Some(url) = user's own room service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_room_url: Option<String>,
+}
+
+/// Verified account info returned by the room service on sign-in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountInfo {
+    pub id: String,
+    pub login: String,
+    pub name: String,
+    #[serde(default)]
+    pub tier: String,
+}
+
+/// Signed-in session for one room service origin, stored in account.json (0o600).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomSession {
+    pub token: String,
+    #[serde(default)]
+    pub expires_at: u64,
+    pub account: AccountInfo,
+}
+
+/// Per-service room sign-in sessions keyed by normalized service origin (e.g. "https://...").
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RoomAccountStore {
+    #[serde(default)]
+    pub sessions: std::collections::BTreeMap<String, RoomSession>,
+}
+
 /// T3 Code sign-in state, same shape as the TS client's auth.json.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AuthState {

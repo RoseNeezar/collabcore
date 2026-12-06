@@ -243,7 +243,7 @@ impl ContentTransport for StoredTransport {
             return Err("Ask for a new invite link to share items on this board.".into());
         };
         let blob = encrypt_payload(key, plaintext)?;
-        let res = self
+        let mut res = self
             .http()
             .put(&self.content_url(item_id))
             .header("Authorization", &self.auth_header())
@@ -251,8 +251,21 @@ impl ContentTransport for StoredTransport {
             .header("Content-Type", "application/octet-stream")
             .send(&blob[..])
             .map_err(|e| format!("Couldn't upload shared item ({e})"))?;
+        let status = res.status().as_u16();
         if !res.status().is_success() {
-            return Err(format!("Couldn't save the shared item (error {})", res.status().as_u16()));
+            if let Ok(text) = res.body_mut().read_to_string() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(msg) = v.get("message").and_then(|x| x.as_str()) {
+                        if !msg.trim().is_empty() {
+                            return Err(msg.to_string());
+                        }
+                    }
+                }
+            }
+            if status == 413 {
+                return Err("Storage limit reached. Unshare older files to make room.".into());
+            }
+            return Err(format!("Couldn't save the shared item (error {status})"));
         }
         Ok(())
     }

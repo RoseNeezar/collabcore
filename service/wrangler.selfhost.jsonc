@@ -1,0 +1,46 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  // Self-hosting template for deploying CollabCore's room service to your own Cloudflare account.
+  // See docs/self-hosting.md for the step-by-step setup guide.
+  "name": "collabcore-room",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-02",
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "vars": {
+    // Sign-in, free-tier limits, and idle expiry are off by default for self-hosters.
+    // Set AUTH_MODE to "github" (and add the three GitHub OAuth secrets) if you want sign-in on your own room.
+    "AUTH_MODE": "off",
+    "LIMITS_ENABLED": "false",
+    "IDLE_CLEANUP_ENABLED": "false"
+  },
+  "ratelimits": [
+    {
+      "name": "CREATE_ROOM_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 20,
+        "period": 60
+      }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "ROOMS", "class_name": "BoardRoom" },
+      { "name": "ACCOUNTS", "class_name": "AccountLedger" }
+    ]
+  },
+  "r2_buckets": [
+    { "binding": "CONTENT_BUCKET", "bucket_name": "collabcore-content" }
+  ],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["BoardRoom"] },
+    { "tag": "v2", "new_sqlite_classes": ["AccountLedger"] }
+  ]
+}

@@ -6,6 +6,7 @@ import {
   sourceOfUrl,
   validParent,
   type Board,
+  type BoardExpiry,
   type Card,
   type CardId,
   type ClientMessage,
@@ -20,6 +21,9 @@ import {
   type ServerMessage,
   type SharingMode,
 } from "../../src/shared/board";
+import type { AccountLedger } from "./account";
+import { authRequired, verifySessionToken, type AuthEnv, type VerifiedAccount } from "./auth";
+import { idleCleanupEnabled, limitsEnabled, resolvePlanLimits } from "./limits";
 import { hashSecret, hashesMatch } from "./secret";
 
 export const ENCRYPTION_OVERHEAD_BYTES = 41;
@@ -84,9 +88,13 @@ const CONTEXT_FILE_KEYS = new Set(["id", "kind", "name", "size", "addedBy", "at"
 const SCOPE_BOARD_KEYS = new Set(["kind"]);
 const SCOPE_THREAD_KEYS = new Set(["kind", "cardId"]);
 
-type Attachment = { memberId: MemberId };
+type Attachment = { memberId: MemberId | null; verified?: VerifiedAccount };
 type Kind = "member" | "card" | "wire" | "ask" | "context" | "history";
-type Env = { CONTENT_BUCKET?: R2Bucket; MIN_PROTOCOL_VERSION?: string };
+type Env = AuthEnv & {
+  CONTENT_BUCKET?: R2Bucket;
+  ACCOUNTS?: DurableObjectNamespace<AccountLedger>;
+  MIN_PROTOCOL_VERSION?: string;
+};
 type RateBucket = { count: number; resetAt: number };
 
 /** Structured safe log: records roomId, event, and reason; never logs content, secrets, or keys. */
@@ -646,12 +654,20 @@ function parseClientMessage(text: string): ClientMessage | string {
     if (!signal) return "invalid peer signal";
     return { t: "signal", to: raw.to, transferId: raw.transferId, itemId: raw.itemId, signal };
   }
+  if (raw.t === "touch") {
+    return Object.keys(raw).length === 1 ? { t: "touch" } : "invalid touch";
+  }
   return "unknown message type";
 }
 
 export class BoardRoom extends DurableObject<Env> {
-  /** Null until POST /rooms has created this room. Rebuilt from storage whenever the object wakes. */
+  /** Null until POST /rooms has created this room, or after expiry/deletion. Rebuilt from storage on wake. */
   private board: Board | null;
+  private ownerAccountId: string | null = null;
+  private lastActivityAt = 0;
+  private warnedAt: number | null = null;
+  private expiredAt: number | null = null;
+  private deletedAt: number | null = null;
   /** Per-socket short-window rate limit counter (in-memory only; hibernation resets cleanly after 10s > 5s window). */
   private rates = new WeakMap<WebSocket, RateBucket>();
 
@@ -669,6 +685,25 @@ export class BoardRoom extends DurableObject<Env> {
       if (Number.isInteger(n) && n >= 1) return n;
     }
     return PROTOCOL_VERSION;
+  }
+
+  private roomStorageCapBytes(): number {
+    if (!limitsEnabled(this.env)) return MAX_ROOM_STORAGE_BYTES;
+    return resolvePlanLimits(this.env, this.ownerAccountId ?? undefined).maxRoomStorageBytes;
+  }
+
+  private computeExpiry(now = Date.now()): BoardExpiry | undefined {
+    if (!idleCleanupEnabled(this.env) || !this.board) return undefined;
+    const limits = resolvePlanLimits(this.env, this.ownerAccountId ?? undefined);
+    const base = this.lastActivityAt > 0 ? this.lastActivityAt : now;
+    const warnAt = base + limits.idleWarnSeconds * 1000;
+    const expiresAt = base + limits.idleExpireSeconds * 1000;
+    return {
+      lastActivityAt: base,
+      warnAt,
+      expiresAt,
+      warning: now >= warnAt,
+    };
   }
 
   private ensureStorageTable(board: Board): void {
@@ -712,17 +747,84 @@ export class BoardRoom extends DurableObject<Env> {
     };
   }
 
+  private totalStorageBytes(): number {
+    const agg = this.ctx.storage.sql
+      .exec<{ total: number | null }>("SELECT COALESCE(SUM(bytes), 0) AS total FROM storage_objects")
+      .one();
+    return Number(agg.total ?? 0);
+  }
+
   private trackedObjectIds(): Set<string> {
     return new Set(this.ctx.storage.sql.exec<{ item_id: string }>("SELECT item_id FROM storage_objects").toArray().map((r) => r.item_id));
   }
 
-  private async scheduleSweepIfNeeded(delayMs = ORPHAN_UPLOAD_TTL_MS): Promise<void> {
+  private async scheduleNextAlarm(minOverrideMs?: number): Promise<void> {
+    if (!this.board) return;
     try {
-      const existing = await this.ctx.storage.getAlarm();
-      const target = Date.now() + delayMs;
-      if (existing === null || existing > target) {
+      const now = Date.now();
+      let target: number | null = minOverrideMs !== undefined ? now + minOverrideMs : null;
+
+      // 1. Check earliest orphan upload sweep deadline.
+      const rows = this.ctx.storage.sql
+        .exec<{ item_id: string; created_at: number }>("SELECT item_id, created_at FROM storage_objects")
+        .toArray();
+      for (const row of rows) {
+        const item = has(this.board.contexts, row.item_id) ? this.board.contexts[row.item_id] : undefined;
+        if (!item) {
+          const at = now + 1_000;
+          target = target === null ? at : Math.min(target, at);
+        } else if (!item.shared) {
+          const at = Math.max(now + 1_000, row.created_at + ORPHAN_UPLOAD_TTL_MS);
+          target = target === null ? at : Math.min(target, at);
+        }
+      }
+
+      // 2. Check idle warning / expiry deadline when idle cleanup is enabled.
+      const expiry = this.computeExpiry(now);
+      if (expiry) {
+        let idleTarget: number;
+        if (now >= expiry.expiresAt) {
+          idleTarget = now + 500;
+        } else if (now >= expiry.warnAt) {
+          idleTarget = this.warnedAt === null ? now + 500 : expiry.expiresAt;
+        } else {
+          idleTarget = expiry.warnAt;
+        }
+        target = target === null ? idleTarget : Math.min(target, idleTarget);
+      }
+
+      if (target !== null) {
         await this.ctx.storage.setAlarm(target);
       }
+    } catch {}
+  }
+
+  private async recordActivity(now = Date.now(), broadcastIfCleared = true): Promise<void> {
+    if (!this.board) return;
+    const prevExpiry = this.computeExpiry(now);
+    const wasWarned = Boolean(this.warnedAt !== null || prevExpiry?.warning);
+    this.lastActivityAt = now;
+    this.warnedAt = null;
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('lastActivityAt', ?)", String(now));
+      this.ctx.storage.sql.exec("DELETE FROM meta WHERE key = 'warnedAt'");
+    });
+    if (broadcastIfCleared && wasWarned) {
+      const nextExpiry = this.computeExpiry(now);
+      if (nextExpiry) this.broadcast({ t: "expiry", expiry: nextExpiry });
+    }
+    if (this.ownerAccountId && this.env.ACCOUNTS) {
+      try {
+        await this.env.ACCOUNTS.getByName(this.ownerAccountId).touchBoard(this.board.id, now);
+      } catch {}
+    }
+    await this.scheduleNextAlarm();
+  }
+
+  private async syncAccountStorage(): Promise<void> {
+    if (!this.board || !this.ownerAccountId || !this.env.ACCOUNTS) return;
+    try {
+      await this.env.ACCOUNTS.getByName(this.ownerAccountId).setBoardStorage(this.board.id, this.totalStorageBytes());
     } catch {}
   }
 
@@ -743,9 +845,33 @@ export class BoardRoom extends DurableObject<Env> {
     if (sql.databaseSize === 0) return null;
     if (sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'").toArray().length === 0) return null;
     const meta = new Map(sql.exec<{ key: string; value: string }>("SELECT key, value FROM meta").toArray().map((r) => [r.key, r.value]));
+    const rawExpired = meta.get("expiredAt");
+    if (rawExpired) {
+      const n = Number(rawExpired);
+      this.expiredAt = Number.isFinite(n) ? n : Date.now();
+      return null;
+    }
+    const rawDeleted = meta.get("deletedAt");
+    if (rawDeleted) {
+      const n = Number(rawDeleted);
+      this.deletedAt = Number.isFinite(n) ? n : Date.now();
+      return null;
+    }
     const id = meta.get("id");
     const name = meta.get("name");
     if (id === undefined || name === undefined || !meta.has("secretHash")) return null;
+    this.ownerAccountId = meta.get("ownerAccountId") ?? null;
+    const rawActivity = meta.get("lastActivityAt");
+    if (rawActivity && Number.isFinite(Number(rawActivity)) && Number(rawActivity) > 0) {
+      this.lastActivityAt = Number(rawActivity);
+    } else {
+      // Safe migration for pre-idle-cleanup boards: grant a fresh full idle window without dropping data.
+      this.lastActivityAt = Date.now();
+      sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('lastActivityAt', ?)", String(this.lastActivityAt));
+    }
+    const rawWarned = meta.get("warnedAt");
+    this.warnedAt = rawWarned && Number.isFinite(Number(rawWarned)) ? Number(rawWarned) : null;
+
     const rawMode = meta.get("sharingMode");
     const sharingMode: SharingMode = rawMode === "direct" || rawMode === "stored" ? rawMode : "none";
     let directLookup: DirectLookup | undefined;
@@ -784,10 +910,18 @@ export class BoardRoom extends DurableObject<Env> {
   }
 
   /** Called by the Worker when a room is created. */
-  create(id: string, name: string, secretHash: string, sharingMode: SharingMode = "none", directLookup?: DirectLookup): void {
-    if (this.board) throw new Error("room already exists");
+  async create(
+    id: string,
+    name: string,
+    secretHash: string,
+    sharingMode: SharingMode = "none",
+    directLookup?: DirectLookup,
+    ownerAccountId?: string,
+  ): Promise<void> {
+    if (this.board || this.expiredAt !== null || this.deletedAt !== null) throw new Error("room already exists");
     const mode: SharingMode = sharingMode === "direct" || sharingMode === "stored" ? sharingMode : "none";
     const lookup = mode === "direct" && directLookup ? parseDirectLookup(directLookup) ?? undefined : undefined;
+    const now = Date.now();
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
       sql.exec(`
@@ -796,16 +930,23 @@ export class BoardRoom extends DurableObject<Env> {
         CREATE TABLE IF NOT EXISTS storage_objects (item_id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, created_at INTEGER NOT NULL);
       `);
       sql.exec(
-        "INSERT INTO meta (key, value) VALUES ('id', ?), ('name', ?), ('secretHash', ?), ('sharingMode', ?)",
+        "INSERT INTO meta (key, value) VALUES ('id', ?), ('name', ?), ('secretHash', ?), ('sharingMode', ?), ('lastActivityAt', ?)",
         id,
         name,
         secretHash,
         mode,
+        String(now),
       );
       if (lookup) {
         sql.exec("INSERT INTO meta (key, value) VALUES ('directLookup', ?)", JSON.stringify(lookup));
       }
+      if (ownerAccountId) {
+        sql.exec("INSERT INTO meta (key, value) VALUES ('ownerAccountId', ?)", ownerAccountId);
+      }
     });
+    this.ownerAccountId = ownerAccountId ?? null;
+    this.lastActivityAt = now;
+    this.warnedAt = null;
     this.board = {
       id,
       name,
@@ -818,6 +959,66 @@ export class BoardRoom extends DurableObject<Env> {
       contexts: {},
       history: [],
     };
+    await this.scheduleNextAlarm();
+  }
+
+  /** Deletes all R2 blobs belonging to this room (tracked + prefix sweep). */
+  private async purgeAllR2(roomId: string): Promise<boolean> {
+    if (!this.env.CONTENT_BUCKET) return true;
+    const keys = new Set<string>();
+    for (const id of this.trackedObjectIds()) {
+      keys.add(`rooms/${roomId}/items/${id}`);
+    }
+    try {
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page++) {
+        const listed = await this.env.CONTENT_BUCKET.list({ prefix: `rooms/${roomId}/`, cursor });
+        for (const obj of listed.objects) keys.add(obj.key);
+        if (!listed.truncated) break;
+        cursor = listed.cursor;
+      }
+      if (keys.size > 0) {
+        await this.env.CONTENT_BUCKET.delete([...keys]);
+      }
+      return true;
+    } catch {
+      logEvent("error", "r2_room_purge_failed", { roomId, count: keys.size });
+      return false;
+    }
+  }
+
+  /** Allows the authenticated board owner to remove a board and free its quota slot. */
+  async deleteByOwner(accountId: string): Promise<{ ok: true } | { ok: false; status: number; reason: string }> {
+    if (this.expiredAt !== null || this.deletedAt !== null) return { ok: false, status: 410, reason: "already_removed" };
+    if (!this.board) return { ok: false, status: 404, reason: "room_not_found" };
+    if (!this.ownerAccountId || this.ownerAccountId !== accountId) {
+      return { ok: false, status: 403, reason: "not_room_owner" };
+    }
+    const roomId = this.board.id;
+    const purged = await this.purgeAllR2(roomId);
+    if (!purged) return { ok: false, status: 502, reason: "storage_purge_failed" };
+    const now = Date.now();
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        ws.close(4410, "board removed");
+      } catch {}
+    }
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DELETE FROM entities");
+      this.ctx.storage.sql.exec("DELETE FROM storage_objects");
+      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('deletedAt', ?)", String(now));
+    });
+    this.deletedAt = now;
+    this.board = null;
+    try {
+      await this.ctx.storage.deleteAlarm();
+    } catch {}
+    if (this.env.ACCOUNTS) {
+      try {
+        await this.env.ACCOUNTS.getByName(accountId).markBoardDeleted(roomId);
+      } catch {}
+    }
+    return { ok: true };
   }
 
   /** Called by the Worker before any R2 read/write/delete for Stored-mode content. */
@@ -827,6 +1028,8 @@ export class BoardRoom extends DurableObject<Env> {
     memberId: string,
     itemId: string,
   ): Promise<{ ok: true; maxBytes: number; remainingBytes: number } | { ok: false; status: number; reason: string }> {
+    if (this.expiredAt !== null) return { ok: false, status: 410, reason: "board_expired" };
+    if (this.deletedAt !== null) return { ok: false, status: 410, reason: "board_deleted" };
     if (!this.board) return { ok: false, status: 404, reason: "room_not_found" };
     const stored = this.ctx.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = 'secretHash'").one().value;
     if (!hashesMatch(await hashSecret(secret), stored)) return { ok: false, status: 403, reason: "invalid_secret" };
@@ -842,7 +1045,8 @@ export class BoardRoom extends DurableObject<Env> {
       if (isNew && stats.objectCount >= MAX_ROOM_STORAGE_OBJECTS) {
         return { ok: false, status: 413, reason: "room_object_limit" };
       }
-      const remainingBytes = Math.max(0, MAX_ROOM_STORAGE_BYTES - (stats.totalBytes - stats.existingBytes));
+      const roomCap = this.roomStorageCapBytes();
+      const remainingBytes = Math.max(0, roomCap - (stats.totalBytes - stats.existingBytes));
       if (remainingBytes < 1) {
         return { ok: false, status: 413, reason: "room_storage_limit" };
       }
@@ -856,22 +1060,45 @@ export class BoardRoom extends DurableObject<Env> {
     return { ok: true, maxBytes: 0, remainingBytes: 0 };
   }
 
-  /** Atomically reserves/records an uploaded R2 object against per-room byte and count quotas. */
-  async recordUpload(itemId: string, bytes: number): Promise<{ ok: true } | { ok: false; status: number; reason: string }> {
+  /** Atomically reserves/records an uploaded R2 object against per-room and per-account byte and count quotas. */
+  async recordUpload(
+    itemId: string,
+    bytes: number,
+  ): Promise<{ ok: true } | { ok: false; status: number; reason: string; message?: string }> {
+    if (this.expiredAt !== null) return { ok: false, status: 410, reason: "board_expired" };
     if (!this.board) return { ok: false, status: 404, reason: "room_not_found" };
     if (!has(this.board.contexts, itemId)) return { ok: false, status: 404, reason: "item_not_found" };
-    let failure: { ok: false; status: number; reason: string } | null = null;
+    const stats = this.storageStats(itemId);
+    const isNew = stats.existingBytes === 0;
+    const roomCap = this.roomStorageCapBytes();
+    if (isNew && stats.objectCount >= MAX_ROOM_STORAGE_OBJECTS) {
+      return {
+        ok: false,
+        status: 413,
+        reason: "room_object_limit",
+        message: "This board reached its shared item limit. Unshare older files to make room.",
+      };
+    }
+    const nextRoomTotal = stats.totalBytes - stats.existingBytes + bytes;
+    if (nextRoomTotal > roomCap) {
+      return {
+        ok: false,
+        status: 413,
+        reason: "room_storage_limit",
+        message: "This board reached its storage limit. Unshare older files to make room.",
+      };
+    }
+    if (this.ownerAccountId && this.env.ACCOUNTS) {
+      const ledgerRes = await this.env.ACCOUNTS.getByName(this.ownerAccountId).reserveStorage(
+        this.board.id,
+        nextRoomTotal,
+        limitsEnabled(this.env),
+      );
+      if (!ledgerRes.ok) {
+        return { ok: false, status: 413, reason: ledgerRes.code, message: ledgerRes.message };
+      }
+    }
     this.ctx.storage.transactionSync(() => {
-      const stats = this.storageStats(itemId);
-      const isNew = stats.existingBytes === 0;
-      if (isNew && stats.objectCount >= MAX_ROOM_STORAGE_OBJECTS) {
-        failure = { ok: false, status: 413, reason: "room_object_limit" };
-        return;
-      }
-      if (stats.totalBytes - stats.existingBytes + bytes > MAX_ROOM_STORAGE_BYTES) {
-        failure = { ok: false, status: 413, reason: "room_storage_limit" };
-        return;
-      }
       this.ctx.storage.sql.exec(
         "INSERT OR REPLACE INTO storage_objects (item_id, bytes, created_at) VALUES (?, ?, ?)",
         itemId,
@@ -879,60 +1106,108 @@ export class BoardRoom extends DurableObject<Env> {
         Date.now(),
       );
     });
-    if (failure) return failure;
-    await this.scheduleSweepIfNeeded(ORPHAN_UPLOAD_TTL_MS);
+    await this.recordActivity(Date.now(), true);
     return { ok: true };
   }
 
-  /** Removes a tracked R2 object from the room's quota ledger after deletion or failed upload. */
-  clearUpload(itemId: string): void {
+  /** Removes a tracked R2 object from the room's and account's quota ledger after deletion or failed upload. */
+  async clearUpload(itemId: string): Promise<void> {
     if (!this.board) return;
     this.ctx.storage.sql.exec("DELETE FROM storage_objects WHERE item_id = ?", itemId);
+    await this.syncAccountStorage();
   }
 
-  /** Sweeps orphaned R2 objects (deleted items, failed deletes, or uploads abandoned before context.share). */
+  /** Sweeps orphaned R2 objects and enforces hosted idle warning / expiry. */
   async alarm(): Promise<void> {
-    if (!this.board || !this.env.CONTENT_BUCKET) return;
-    const rows = this.ctx.storage.sql
-      .exec<{ item_id: string; created_at: number }>("SELECT item_id, created_at FROM storage_objects")
-      .toArray();
+    if (!this.board) return;
     const now = Date.now();
-    const toDelete: string[] = [];
-    let nextWaitMs: number | null = null;
-    for (const row of rows) {
-      const item = has(this.board.contexts, row.item_id) ? this.board.contexts[row.item_id] : undefined;
-      if (!item) {
-        toDelete.push(row.item_id);
-      } else if (!item.shared) {
-        const age = now - row.created_at;
-        if (age >= ORPHAN_UPLOAD_TTL_MS) {
+    let retryMs: number | undefined;
+
+    // 1. Check hosted idle expiry first so abandoned boards and all their R2 files are removed cleanly.
+    const expiry = this.computeExpiry(now);
+    if (expiry) {
+      if (now >= expiry.expiresAt) {
+        const roomId = this.board.id;
+        const purged = await this.purgeAllR2(roomId);
+        if (!purged) {
+          await this.scheduleNextAlarm(60_000);
+          return;
+        }
+        for (const ws of this.ctx.getWebSockets()) {
+          try {
+            ws.close(4410, "board expired");
+          } catch {}
+        }
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec("DELETE FROM entities");
+          this.ctx.storage.sql.exec("DELETE FROM storage_objects");
+          this.ctx.storage.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('expiredAt', ?)", String(now));
+        });
+        const owner = this.ownerAccountId;
+        this.expiredAt = now;
+        this.board = null;
+        if (owner && this.env.ACCOUNTS) {
+          try {
+            await this.env.ACCOUNTS.getByName(owner).markBoardExpired(roomId);
+          } catch {}
+        }
+        logEvent("warn", "board_idle_expired", { roomId });
+        return;
+      }
+      if (now >= expiry.warnAt && this.warnedAt === null) {
+        this.warnedAt = now;
+        this.ctx.storage.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('warnedAt', ?)", String(now));
+        this.broadcast({ t: "expiry", expiry });
+      }
+    }
+
+    // 2. Sweep orphaned R2 objects (deleted items, failed deletes, or uploads abandoned before context.share).
+    if (this.env.CONTENT_BUCKET) {
+      const rows = this.ctx.storage.sql
+        .exec<{ item_id: string; created_at: number }>("SELECT item_id, created_at FROM storage_objects")
+        .toArray();
+      const toDelete: string[] = [];
+      for (const row of rows) {
+        const item = has(this.board.contexts, row.item_id) ? this.board.contexts[row.item_id] : undefined;
+        if (!item) {
           toDelete.push(row.item_id);
-        } else {
-          const left = ORPHAN_UPLOAD_TTL_MS - age;
-          nextWaitMs = nextWaitMs === null ? left : Math.min(nextWaitMs, left);
+        } else if (!item.shared && now - row.created_at >= ORPHAN_UPLOAD_TTL_MS) {
+          toDelete.push(row.item_id);
+        }
+      }
+      if (toDelete.length > 0) {
+        try {
+          await this.env.CONTENT_BUCKET.delete(toDelete.map((id) => `rooms/${this.board!.id}/items/${id}`));
+          this.ctx.storage.transactionSync(() => {
+            for (const id of toDelete) {
+              this.ctx.storage.sql.exec("DELETE FROM storage_objects WHERE item_id = ?", id);
+            }
+          });
+          await this.syncAccountStorage();
+        } catch {
+          logEvent("error", "r2_orphan_sweep_failed", { roomId: this.board.id, count: toDelete.length });
+          retryMs = 60_000;
         }
       }
     }
-    if (toDelete.length > 0) {
-      try {
-        await this.env.CONTENT_BUCKET.delete(toDelete.map((id) => `rooms/${this.board!.id}/items/${id}`));
-        this.ctx.storage.transactionSync(() => {
-          for (const id of toDelete) {
-            this.ctx.storage.sql.exec("DELETE FROM storage_objects WHERE item_id = ?", id);
-          }
-        });
-      } catch {
-        logEvent("error", "r2_orphan_sweep_failed", { roomId: this.board.id, count: toDelete.length });
-        nextWaitMs = nextWaitMs === null ? 60_000 : Math.min(nextWaitMs, 60_000);
-      }
-    }
-    if (nextWaitMs !== null) {
-      await this.scheduleSweepIfNeeded(Math.max(1_000, nextWaitMs));
-    }
+
+    await this.scheduleNextAlarm(retryMs);
   }
 
   async fetch(request: Request): Promise<Response> {
     const hdrs = { "X-CollabCore-Service": SERVICE_VERSION };
+    if (this.expiredAt !== null) {
+      return new Response(
+        JSON.stringify({ error: "board_expired", message: "This board was removed after being inactive on the hosted room." }),
+        { status: 410, headers: { ...hdrs, "Content-Type": "application/json" } },
+      );
+    }
+    if (this.deletedAt !== null) {
+      return new Response(
+        JSON.stringify({ error: "board_deleted", message: "This board was removed by its owner." }),
+        { status: 410, headers: { ...hdrs, "Content-Type": "application/json" } },
+      );
+    }
     if (!this.board) return new Response("room not found", { status: 404, headers: hdrs });
     const url = new URL(request.url);
     if (url.searchParams.has("secret")) {
@@ -957,14 +1232,22 @@ export class BoardRoom extends DurableObject<Env> {
       logEvent("warn", "ws_connection_rejected", { roomId: this.board.id, reason: "room_connection_limit", status: 429 });
       return new Response("too many connections in room", { status: 429, headers: hdrs });
     }
+    const verified = await verifySessionToken(request.headers.get("X-Account-Token"), this.env);
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server);
+    if (verified) {
+      server.serializeAttachment({ memberId: null, verified } satisfies Attachment);
+    }
+    this.ctx.waitUntil(this.scheduleNextAlarm());
     return new Response(null, { status: 101, webSocket: client, headers: hdrs });
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const roomId = this.board?.id ?? "unknown";
     try {
+      if (!this.board) {
+        return void ws.close(4410, "board expired");
+      }
       if (!this.checkRateLimit(ws)) {
         logEvent("warn", "ws_refused", { roomId, reason: "rate_limit_exceeded", code: 4429 });
         return void ws.close(4429, "rate limit exceeded");
@@ -982,9 +1265,10 @@ export class BoardRoom extends DurableObject<Env> {
         logEvent("warn", "ws_refused", { roomId, reason: msg, code: 4400 });
         return void ws.close(4400, msg);
       }
-      const joined = ws.deserializeAttachment() as Attachment | null;
+      const att = ws.deserializeAttachment() as Attachment | null;
+      const joinedId = att?.memberId ?? null;
       if (msg.t === "hello") {
-        if (joined) {
+        if (joinedId) {
           logEvent("warn", "ws_refused", { roomId, reason: "duplicate_hello", code: 4400 });
           return void ws.close(4400, "already said hello");
         }
@@ -994,71 +1278,156 @@ export class BoardRoom extends DurableObject<Env> {
           logEvent("warn", "ws_refused", { roomId, reason: "protocol_too_old", clientVersion: clientVer, minVersion: minVer, code: 4426 });
           return void ws.close(4426, "update required");
         }
-        const memberConns = this.live(ws).filter((s) => (s.deserializeAttachment() as Attachment | null)?.memberId === msg.member.id).length;
+        const verified = att?.verified;
+        let effectiveMember: Member;
+        if (verified) {
+          const legacyMember =
+            has(this.board.members, msg.member.id) && !this.board.members[msg.member.id].accountId
+              ? this.board.members[msg.member.id]
+              : undefined;
+          const existingVerified = has(this.board.members, verified.id) ? this.board.members[verified.id] : undefined;
+          const effectiveId = legacyMember ? legacyMember.id : verified.id;
+          effectiveMember = {
+            id: effectiveId,
+            name: verified.name,
+            color: legacyMember?.color ?? existingVerified?.color ?? msg.member.color,
+            accountId: verified.id,
+            handle: verified.login,
+            verified: true,
+          };
+        } else {
+          if (authRequired(this.env) && msg.member.id.startsWith("github:")) {
+            logEvent("warn", "ws_refused", { roomId, reason: "spoofed_account_id", code: 4400 });
+            return void ws.close(4400, "invalid member id");
+          }
+          if (has(this.board.members, msg.member.id) && this.board.members[msg.member.id].verified) {
+            logEvent("warn", "ws_refused", { roomId, reason: "hijack_verified_member", code: 4400 });
+            return void ws.close(4400, "member requires sign in");
+          }
+          effectiveMember = msg.member;
+        }
+
+        const memberConns = this.live(ws).filter(
+          (s) => (s.deserializeAttachment() as Attachment | null)?.memberId === effectiveMember.id,
+        ).length;
         if (memberConns >= MAX_CONNECTIONS_PER_MEMBER) {
           logEvent("warn", "ws_refused", { roomId, reason: "member_connection_limit", code: 4429 });
           return void ws.close(4429, "too many connections for member");
         }
-        const isNew = !has(this.board!.members, msg.member.id);
-        if (isNew) {
-          if (Object.keys(this.board!.members).length >= MAX_MEMBERS && !this.pruneOneMember()) {
+        const existing = has(this.board.members, effectiveMember.id) ? this.board.members[effectiveMember.id] : undefined;
+        const memberChanged =
+          !existing ||
+          (Boolean(verified) &&
+            (existing.name !== effectiveMember.name ||
+              existing.handle !== effectiveMember.handle ||
+              existing.accountId !== effectiveMember.accountId ||
+              existing.verified !== effectiveMember.verified));
+        if (!existing) {
+          if (Object.keys(this.board.members).length >= MAX_MEMBERS && !this.pruneOneMember()) {
             logEvent("warn", "ws_refused", { roomId, reason: "room_full", code: 4400 });
             return void ws.close(4400, "room full");
           }
-          this.apply({ op: "member.put", member: msg.member }, msg.member.id);
         }
-        ws.serializeAttachment({ memberId: msg.member.id } satisfies Attachment);
-        this.send(ws, { t: "snapshot", board: this.board!, online: this.online() });
-        if (isNew) this.broadcast({ t: "op", op: { op: "member.put", member: msg.member }, by: msg.member.id }, ws);
+        if (memberChanged) {
+          this.apply({ op: "member.put", member: effectiveMember }, effectiveMember.id);
+        }
+        ws.serializeAttachment({ memberId: effectiveMember.id, ...(verified ? { verified } : {}) } satisfies Attachment);
+        const expiry = this.computeExpiry();
+        this.send(ws, { t: "snapshot", board: this.board, online: this.online(), ...(expiry ? { expiry } : {}) });
+        if (memberChanged) this.broadcast({ t: "op", op: { op: "member.put", member: effectiveMember }, by: effectiveMember.id }, ws);
         this.broadcast({ t: "presence", online: this.online() });
+      } else if (msg.t === "touch") {
+        if (!joinedId) {
+          logEvent("warn", "ws_refused", { roomId, reason: "touch_before_hello", code: 4401 });
+          return void ws.close(4401, "send hello first");
+        }
+        await this.recordActivity(Date.now(), false);
+        const expiry = this.computeExpiry();
+        if (expiry) this.broadcast({ t: "expiry", expiry });
       } else if (msg.t === "signal") {
-        if (!joined) {
+        if (!joinedId) {
           logEvent("warn", "ws_refused", { roomId, reason: "signal_before_hello", code: 4401 });
           return void ws.close(4401, "send hello first");
         }
-        const board = this.board!;
+        const board = this.board;
         if (board.sharingMode !== "direct") return;
-        if (msg.to === joined.memberId || !has(board.members, msg.to)) return;
+        if (msg.to === joinedId || !has(board.members, msg.to)) return;
         if (!has(board.contexts, msg.itemId)) return;
         const item = board.contexts[msg.itemId];
         if (!item.shared) return;
-        if (item.addedBy !== joined.memberId && item.addedBy !== msg.to) return;
+        if (item.addedBy !== joinedId && item.addedBy !== msg.to) return;
         // Ephemeral point-to-point signalling only: never stored, never broadcast.
         const out: ServerMessage = {
           t: "signal",
-          from: joined.memberId,
+          from: joinedId,
           transferId: msg.transferId,
           itemId: msg.itemId,
           signal: msg.signal,
         };
         const payload = JSON.stringify(out);
         for (const s of this.live(ws)) {
-          const att = s.deserializeAttachment() as Attachment | null;
-          if (att?.memberId === msg.to) {
+          const peerAtt = s.deserializeAttachment() as Attachment | null;
+          if (peerAtt?.memberId === msg.to) {
             try {
               s.send(payload);
             } catch {}
           }
         }
       } else {
-        if (!joined) {
+        if (!joinedId) {
           logEvent("warn", "ws_refused", { roomId, reason: "op_before_hello", code: 4401 });
           return void ws.close(4401, "send hello first");
         }
-        if (!allowed(this.board!, msg.op, joined.memberId)) return;
-        const prevContexts = this.board!.contexts;
-        const entries = this.apply(msg.op, joined.memberId);
+        let opToApply: Op = msg.op;
+        if (opToApply.op === "member.put" && att?.verified) {
+          if (opToApply.member.name !== att.verified.name) return;
+          opToApply = {
+            op: "member.put",
+            member: {
+              id: opToApply.member.id,
+              name: att.verified.name,
+              color: opToApply.member.color,
+              accountId: att.verified.id,
+              handle: att.verified.login,
+              verified: true,
+            },
+          };
+        }
+        if (!allowed(this.board, opToApply, joinedId)) return;
+        if (opToApply.op === "board.sharing" && opToApply.mode === "stored" && this.ownerAccountId && this.env.ACCOUNTS) {
+          const upgrade = await this.env.ACCOUNTS.getByName(this.ownerAccountId).upgradeBoardToStored(
+            this.board.id,
+            limitsEnabled(this.env),
+          );
+          if (!upgrade.ok) {
+            this.send(ws, {
+              t: "error",
+              code: upgrade.code,
+              message: upgrade.message,
+              used: upgrade.used,
+              limit: upgrade.limit,
+            });
+            return;
+          }
+        }
+        const prevContexts = this.board.contexts;
+        const entries = this.apply(opToApply, joinedId);
         if (entries === null) return;
-        if (this.board!.sharingMode === "stored" && this.env.CONTENT_BUCKET) {
+        if (opToApply.op === "board.rename" && this.ownerAccountId && this.env.ACCOUNTS) {
+          try {
+            await this.env.ACCOUNTS.getByName(this.ownerAccountId).renameBoard(this.board.id, opToApply.name);
+          } catch {}
+        }
+        if (this.board.sharingMode === "stored" && this.env.CONTENT_BUCKET) {
           const tracked = this.trackedObjectIds();
           const toDelete: string[] = [];
-          if (msg.op.op === "context.share" && !msg.op.shared && (prevContexts[msg.op.id]?.shared || tracked.has(msg.op.id))) {
-            toDelete.push(msg.op.id);
-          } else if (msg.op.op === "context.del" && (prevContexts[msg.op.id]?.shared || tracked.has(msg.op.id))) {
-            toDelete.push(msg.op.id);
-          } else if (msg.op.op === "card.del") {
+          if (opToApply.op === "context.share" && !opToApply.shared && (prevContexts[opToApply.id]?.shared || tracked.has(opToApply.id))) {
+            toDelete.push(opToApply.id);
+          } else if (opToApply.op === "context.del" && (prevContexts[opToApply.id]?.shared || tracked.has(opToApply.id))) {
+            toDelete.push(opToApply.id);
+          } else if (opToApply.op === "card.del") {
             for (const [id, item] of Object.entries(prevContexts)) {
-              if ((item.shared || tracked.has(id)) && !has(this.board!.contexts, id)) toDelete.push(id);
+              if ((item.shared || tracked.has(id)) && !has(this.board.contexts, id)) toDelete.push(id);
             }
           }
           if (toDelete.length > 0) {
@@ -1069,13 +1438,15 @@ export class BoardRoom extends DurableObject<Env> {
                   this.ctx.storage.sql.exec("DELETE FROM storage_objects WHERE item_id = ?", id);
                 }
               });
+              await this.syncAccountStorage();
             } catch {
               logEvent("error", "r2_delete_failed", { roomId, count: toDelete.length });
-              await this.scheduleSweepIfNeeded(60_000);
+              await this.scheduleNextAlarm(60_000);
             }
           }
         }
-        this.broadcast({ t: "op", op: msg.op, by: joined.memberId });
+        await this.recordActivity(Date.now(), true);
+        this.broadcast({ t: "op", op: opToApply, by: joinedId });
         for (const entry of entries) this.broadcast({ t: "history", entry });
       }
     } catch {
@@ -1100,7 +1471,8 @@ export class BoardRoom extends DurableObject<Env> {
   }
 
   private left(ws: WebSocket): void {
-    if (ws.deserializeAttachment()) this.broadcast({ t: "presence", online: this.online(ws) }, ws);
+    const att = ws.deserializeAttachment() as Attachment | null;
+    if (att?.memberId) this.broadcast({ t: "presence", online: this.online(ws) }, ws);
   }
 
   /** Drops one offline member who owns no cards and has no open asks so the member map stays bounded. */
@@ -1167,11 +1539,15 @@ export class BoardRoom extends DurableObject<Env> {
 
   /** Sockets that have said hello and are still open, optionally leaving one out. */
   private live(except?: WebSocket): WebSocket[] {
-    return this.ctx.getWebSockets().filter((s) => s !== except && s.readyState === WebSocket.OPEN && s.deserializeAttachment());
+    return this.ctx.getWebSockets().filter((s) => {
+      if (s === except || s.readyState !== WebSocket.OPEN) return false;
+      const att = s.deserializeAttachment() as Attachment | null;
+      return att !== null && att.memberId !== null;
+    });
   }
 
   private online(except?: WebSocket): MemberId[] {
-    return [...new Set(this.live(except).map((s) => (s.deserializeAttachment() as Attachment).memberId))];
+    return [...new Set(this.live(except).map((s) => (s.deserializeAttachment() as Attachment).memberId!))];
   }
 
   private send(ws: WebSocket, msg: ServerMessage): void {

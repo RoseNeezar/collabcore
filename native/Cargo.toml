@@ -2,6 +2,9 @@
 name = "collabcore"
 version = "0.2.0"
 edition = "2024"
+license = "MIT"
+authors = ["neezar"]
+repository = "https://github.com/RoseNeezar/collabcore"
 
 [dependencies]
 anyhow = "1"
