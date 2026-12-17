@@ -4937,7 +4937,7 @@ try {
     const cmap = w.contextMaps.maps[0];
     check(
       cmap.items.filter((i) => i.kind === "page").length === 3 && JSON.stringify(w.contextMaps.cut[cmap.id]) === "[3,6]",
-      `cap: with the cap at 3 (test build), the crawl kept 3 pages and counted 6 seen (${JSON.stringify(w.contextMaps.cut)})`,
+      `cap: with the cap at 3 (test build), the crawl kept 3 pages and counted 6 seen (${JSON.stringify(w.contextMaps.cut)}; items ${JSON.stringify(cmap.items.map((i) => i.kind))})`,
     );
     check(await W.exists(`map-cut-${cmap.id}`), "cap: the map card shows the line \"Map stopped at 3 of 6+ pages\"");
     await W.reveal(`map-cut-${cmap.id}`);
