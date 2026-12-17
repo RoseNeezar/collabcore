@@ -2719,6 +2719,9 @@ impl CollabCore {
         if let Some((other, _)) = self.collisions_for(&card.id).into_iter().next() {
             out.push(div().flex().child(chip(format!("Same files as {other}"), z).text_color(c(WARN))).into_any_element());
         }
+        if let Some(spec) = self.spec_behind(card) {
+            out.push(div().id(SharedString::from(format!("badge-spec-{}", card.id))).flex().child(chip(format!("Spec changed to v{}", spec.version), z).text_color(c(WARN))).test_support().into_any_element());
+        }
         if self.must_review(&card.id) {
             out.push(div().id(SharedString::from(format!("badge-must-{}", card.id))).flex().child(chip("Must review", z).border_color(c(WARN)).text_color(c(WARN))).test_support().into_any_element());
         }
@@ -2855,22 +2858,54 @@ impl CollabCore {
         col.test_support().into_any_element()
     }
 
-    /// A card's inbox. Pull sends a notice into the card's own thread; Skip sets it aside. Must review stands out.
+    /// A card's inbox. Pull sends a notice into the card's own thread; Skip sets it aside. Must review stands out and
+    /// is pulled, never skipped. A newer shared spec (with Resend) and shared-file warnings show on top while they last.
     fn render_inbox(&self, card: &ThreadCard, cx: &mut Context<Self>) -> Option<AnyElement> {
         let notices = self.inbox_of(&card.id);
-        if notices.is_empty() {
+        let collisions = self.collisions_for(&card.id);
+        let behind = self.spec_behind(card);
+        if notices.is_empty() && collisions.is_empty() && behind.is_none() {
             return None;
         }
         let can_pull = self.drives(card);
         let can_skip = can_pull || card.owner_id == self.my_id();
-        let rows: Vec<AnyElement> = notices
+        let live = |id: String, title: String, body: String| {
+            div()
+                .id(SharedString::from(id))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c(WARN))
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(WARN)).child(title))
+                .child(div().child(body))
+        };
+        let mut rows: Vec<AnyElement> = vec![];
+        if let Some(spec) = behind {
+            let had = card.t3.as_ref().and_then(|t| t.spec_version).unwrap_or(0);
+            let busy = self.pulling.contains(&format!("spec:{}", card.id));
+            let cid = card.id.clone();
+            let body = if had == 0 { "This thread launched before the board had a shared spec.".to_string() } else { format!("This thread has v{had}.") };
+            rows.push(
+                live(format!("notice-spec-{}", card.id), format!("Spec changed to v{}", spec.version), format!("{body} Resend gives it the new spec."))
+                    .when(can_pull, |d| {
+                        d.child(div().flex().child(button(format!("spec-resend-{}", card.id), if busy { "Sending…" } else { "Resend" }, Kind::Primary, busy, cx.listener(move |s, _, _, cx| s.resend_spec(cid.clone(), cx)))))
+                    })
+                    .test_support()
+                    .into_any_element(),
+            );
+        }
+        for (i, (other, files)) in collisions.into_iter().enumerate() {
+            rows.push(live(format!("notice-collision-{i}"), format!("Same files as {other}"), format!("{other} changes the same files: {}. Agree who changes what before both merge.", files.join(", "))).test_support().into_any_element());
+        }
+        rows.extend(notices
             .into_iter()
             .map(|n| {
                 let strong = n.kind == NoticeKind::MustReview;
                 let fresh = n.state == NoticeState::New;
                 let source = self.board.as_ref().map(|b| crate::proposals::notice_source(b, &n)).unwrap_or_default();
-                let confirming = self.props.skip_confirm.as_deref() == Some(n.id.as_str());
-                let sure = n.id.clone();
                 let busy = self.pulling.contains(&n.id);
                 let (pull, skip) = (n.id.clone(), n.id.clone());
                 let when = match n.state {
@@ -2900,23 +2935,14 @@ impl CollabCore {
                     )
                     .child(div().child(self.board.as_ref().map_or(n.text.clone(), |b| crate::proposals::plain_ids(b, &n.text))))
                     .when(!source.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(c(MUTED)).child(format!("From {source}"))))
-                    .when(fresh && strong, |d| d.child(div().text_size(px(11.5)).text_color(c(WARN)).child("A contract your branch builds against changed. Read it before you go on.")))
-                    .when(fresh && can_skip && confirming, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(div().text_color(c(WARN)).child("Skip a must-review change?"))
-                                .child(button(format!("notice-skip-confirm-{}", n.id), "Skip anyway", Kind::Secondary, false, cx.listener(move |s, _, _, cx| s.ask_skip(sure.clone(), cx))))
-                                .child(button(format!("notice-skip-cancel-{}", n.id), "Keep it", Kind::Ghost, false, cx.listener(|s, _, _, cx| {
-                                    s.props.skip_confirm = None;
-                                    cx.notify()
-                                }))),
-                        )
+                    .when(fresh && strong, |d| {
+                        d.child(div().text_size(px(11.5)).text_color(c(WARN)).child(if can_pull {
+                            "A contract your branch builds against changed. Pull it into the thread; the card can't be marked done until you do."
+                        } else {
+                            "A contract this branch builds against changed. Its builder pulls it into the thread before the card can be marked done."
+                        }))
                     })
-                    .when(fresh && can_skip && !confirming, |d| {
+                    .when(fresh && can_skip, |d| {
                         d.child(
                             div()
                                 .flex()
@@ -2924,13 +2950,12 @@ impl CollabCore {
                                 .when(can_pull, |d| {
                                     d.child(button(format!("notice-pull-{}", n.id), if busy { "Pulling…" } else { "Pull into thread" }, Kind::Primary, busy, cx.listener(move |s, _, _, cx| s.pull_notice(pull.clone(), cx))))
                                 })
-                                .child(button(format!("notice-skip-{}", n.id), "Skip", Kind::Ghost, busy, cx.listener(move |s, _, _, cx| s.ask_skip(skip.clone(), cx)))),
+                                .when(!strong, |d| d.child(button(format!("notice-skip-{}", n.id), "Skip", Kind::Ghost, busy, cx.listener(move |s, _, _, cx| s.skip_notice(skip.clone(), cx))))),
                         )
                     })
                     .test_support()
                     .into_any_element()
-            })
-            .collect();
+            }));
         Some(div().id("inbox").flex().flex_col().gap(px(6.)).child(h_label("Inbox")).children(rows).test_support().into_any_element())
     }
 
@@ -3077,7 +3102,9 @@ impl CollabCore {
                     cx.notify()
                 })))
         } else {
-            row.child(button("mark-done", "Mark done", Kind::Primary, false, cx.listener(move |s, _, window, cx| s.start_finish(id.clone(), window, cx))))
+            let blocked = self.must_review(&card.id);
+            row.when(blocked, |r| r.child(div().id("done-blocked").w_full().text_size(px(11.5)).text_color(c(WARN)).child(crate::app::MUST_REVIEW_FIRST).test_support()))
+                .child(button("mark-done", "Mark done", Kind::Primary, blocked, cx.listener(move |s, _, window, cx| s.start_finish(id.clone(), window, cx))))
                 .child(new_child)
                 .child(button("ask-review", "Ask for a review", Kind::Secondary, false, cx.listener(|s, _, window, cx| s.open_ask(None, window, cx))))
                 .child(div().flex_1())

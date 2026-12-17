@@ -1,4 +1,5 @@
-// Files a branch changed, read with plain local git. Read-only commands only, each with a short timeout.
+// Files a branch changed, read with plain local git, and files an open pull request changes, read from its repo.
+// Every command has a timeout. The only write is `pr_files`' fetch, which adds objects and no ref.
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -6,11 +7,17 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// ls-remote and fetch talk to the PR's host.
+const NET_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FILES: usize = 300;
 const MAX_PATH: usize = 300;
 
 /// Runs one read-only git command in `dir`. None on error, non-zero exit or timeout.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    git_for(dir, args, TIMEOUT)
+}
+
+fn git_for(dir: &Path, args: &[&str], timeout: Duration) -> Option<String> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -28,7 +35,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         let _ = out.read_to_string(&mut s);
         s
     });
-    let end = Instant::now() + TIMEOUT;
+    let end = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -86,4 +93,35 @@ pub fn changed_files(dir: &Path) -> Option<Vec<String>> {
         }
     }
     Some(files.into_iter().take(MAX_FILES).collect())
+}
+
+/// Files an open pull request changes, diffed base...head. `url` is its web address (https://host/owner/repo/pull/N).
+/// Reads both tips with ls-remote from the remote of `dir` that points at that repo (else its https address), fetches
+/// them only when they are missing here (objects only: no ref, no FETCH_HEAD), then diffs. None on any failure.
+pub fn pr_files(dir: &Path, url: &str, base_branch: Option<&str>) -> Option<Vec<String>> {
+    let rest = url.strip_prefix("https://")?;
+    let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+    let [host, owner, repo, "pull", number] = parts.as_slice() else { return None };
+    number.parse::<u64>().ok()?;
+    let want = format!("{host}/{owner}/{repo}");
+    let remotes = git(dir, &["remote", "-v"])?;
+    let source = remotes
+        .lines()
+        .find_map(|l| {
+            let mut w = l.split_whitespace();
+            let (name, remote) = (w.next()?, w.next()?);
+            remote.trim_end_matches('/').trim_end_matches(".git").replace(':', "/").ends_with(&want).then(|| name.to_string())
+        })
+        .unwrap_or_else(|| format!("https://{want}.git"));
+    let head_ref = format!("refs/pull/{number}/head");
+    let base_ref = base_branch.map_or("HEAD".to_string(), |b| format!("refs/heads/{b}"));
+    let listed = git_for(dir, &["ls-remote", &source, &head_ref, &base_ref], NET_TIMEOUT)?;
+    let oid = |r: &str| listed.lines().find_map(|l| l.split_once('\t').filter(|(_, name)| *name == r).map(|(o, _)| o.to_string()));
+    let (head, base) = (oid(&head_ref)?, oid(&base_ref)?);
+    let have = |o: &str| git(dir, &["cat-file", "-e", &format!("{o}^{{commit}}")]).is_some();
+    if !have(&head) || !have(&base) {
+        git_for(dir, &["fetch", "--quiet", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", &source, &head_ref, &base_ref], NET_TIMEOUT)?;
+    }
+    let diff = git(dir, &["diff", "--name-only", &format!("{base}...{head}")])?;
+    Some(diff.lines().map(str::trim).filter(|f| !f.is_empty() && f.chars().count() <= MAX_PATH).take(MAX_FILES).map(String::from).collect())
 }

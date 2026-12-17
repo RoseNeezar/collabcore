@@ -52,8 +52,8 @@ export type ThreadCard = Placed & {
   parentId: CardId | null;
   title: string;
   goal: string;
-  /** Null until the owner launches or attaches a T3 Code thread. */
-  t3: { environmentId: string; threadId: string } | null;
+  /** Null until the owner launches or attaches a T3 Code thread. specVersion: the shared spec version the thread has (absent: not tracked). */
+  t3: { environmentId: string; threadId: string; specVersion?: number } | null;
   facts: ThreadFacts | null;
   closed: { as: "done" | "dropped"; reason: string | null; summary?: string | null; by: MemberId; at: string } | null;
   /** Who builds it. Absent on old data: read as null. */
@@ -441,6 +441,7 @@ export function applyOp(board: Board, op: Op): Board {
       if (!has(board.cards, op.id)) return board;
       const card = board.cards[op.id];
       if (card.kind === "thread" && has(op.patch, "parentId") && !validParent(board, op.id, op.patch.parentId as CardId | null)) return board;
+      if (card.kind === "thread" && (op.patch.closed as { as?: string } | null | undefined)?.as === "done" && mustReviewWaits(board, op.id)) return board;
       return { ...board, cards: { ...board.cards, [op.id]: { ...card, ...op.patch, id: card.id, kind: card.kind } as Card } };
     }
     case "card.del": {
@@ -573,7 +574,7 @@ export function applyOp(board: Board, op: Op): Board {
     case "notice.state": {
       if (!has(board.notices, op.id)) return board;
       const prev = board.notices[op.id];
-      if (prev.state === op.state) return board;
+      if (prev.state === op.state || (op.state === "skipped" && prev.kind === "must-review")) return board;
       return { ...board, notices: { ...board.notices, [op.id]: { ...prev, state: op.state } } };
     }
     case "proposal.add": {
@@ -625,6 +626,11 @@ export function applyOp(board: Board, op: Op): Board {
 
 /** A card's scope, with the default for old data. */
 export const scopeOf = (card: ThreadCard): CardScope => card.scope ?? { regions: [], sources: [], endpoints: [] };
+
+/** A must-review notice nobody pulled yet: the card may not be marked done, and the notice may not be skipped. */
+export function mustReviewWaits(board: Board, cardId: CardId): boolean {
+  return Object.values(board.notices).some((n) => n.to === cardId && n.kind === "must-review" && n.state === "new");
+}
 
 /** Done and total over the direct children of a card that are not dropped. */
 export function rollupOf(board: Board, cardId: CardId): { done: number; total: number } {

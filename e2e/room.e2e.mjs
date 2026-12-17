@@ -990,11 +990,31 @@ async function main() {
   // Notice state: only the target card's driver or creator.
   const feNotice = mustReview.find((n) => n.to === "v3-fe");
   const beNotice = mustReview.find((n) => n.to === "v3-be");
+  // Must-review gate: while the notice is new, its card may not be marked done and the notice may not be skipped.
+  const doneBy = (by) => ({ as: "done", reason: null, summary: "finished", by, at: "2026-12-15T00:00:03Z" });
+  op(VA, { op: "card.patch", id: "v3-fe", patch: { closed: doneBy(asg.id) } });
+  const gateDone = await VA.waitFor((m) => m.t === "refused" && m.op === "card.patch" && m.id === "v3-fe" && /must-review/.test(m.reason), "done refused by the gate");
+  op(VA, { op: "notice.state", id: feNotice.id, state: "skipped" });
+  const gateSkip = await refusedOn(VA, "notice.state", feNotice.id);
+  op(VC, { op: "notice.state", id: beNotice.id, state: "skipped" });
+  const gateSkipCreator = await refusedOn(VC, "notice.state", beNotice.id);
+  check(
+    "9v-g2 a new must-review notice blocks done and cannot be skipped, even by the driver or creator",
+    /must-review/.test(gateDone.reason ?? "") && /not skipped/.test(gateSkip.reason ?? "") && /not skipped/.test(gateSkipCreator.reason ?? "") &&
+      boardOf(VO).cards["v3-fe"].closed === null && boardOf(VO).notices[feNotice.id].state === "new" && boardOf(VO).notices[beNotice.id].state === "new",
+    JSON.stringify([gateDone, gateSkip, gateSkipCreator]),
+  );
   op(VX, { op: "notice.state", id: beNotice.id, state: "pulled" });
   const xNs = await refusedOn(VX, "notice.state", beNotice.id);
   op(VA, { op: "notice.state", id: feNotice.id, state: "pulled" });
   await echo(VA, (o) => o.op === "notice.state" && o.id === feNotice.id, "assignee pulls");
   check("9v-h notice state changes only by the card's driver or creator", !!xNs.reason && boardOf(VA).notices[feNotice.id].state === "pulled", JSON.stringify(xNs));
+  // Once pulled, the card may be marked done (then reopened so the later checks see an open card).
+  op(VA, { op: "card.patch", id: "v3-fe", patch: { closed: doneBy(asg.id) } });
+  await echo(VO, (o) => o.op === "card.patch" && o.id === "v3-fe" && o.patch.closed?.as === "done", "fe done after pull");
+  op(VA, { op: "card.patch", id: "v3-fe", patch: { closed: null } });
+  await echo(VO, (o) => o.op === "card.patch" && o.id === "v3-fe" && o.patch.closed === null, "fe reopened");
+  check("9v-h2 after the must-review notice is pulled the card can be marked done", boardOf(VO).cards["v3-fe"].closed === null);
 
   // Maps: heads-up on a plain edit, room proposal on a contract change, malformed item refused.
   const mi = (id, extra = {}) => ({

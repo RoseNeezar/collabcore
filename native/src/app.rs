@@ -37,6 +37,7 @@ pub const CARD_H: f32 = 160.;
 const LINK_EXPIRED: &str = "That link has expired or was already used. Create a new one in T3 Code.";
 const NO_AUTO_LINK: &str = "Could not create a link automatically. Paste one from T3 Code.";
 const NOT_RUNNING: &str = "T3 Code isn't running. Open it, then try again.";
+pub const MUST_REVIEW_FIRST: &str = "A must-review notice waits in the inbox. Pull it into the thread before you mark this done.";
 
 /// Where CollabCore stands with the user's T3 Code. NeedsLink, Pairing and AwaitingApproval show the connect screen.
 #[derive(Clone, Debug, PartialEq)]
@@ -3367,6 +3368,9 @@ impl CollabCore {
 
     /// Mark done asks for a short summary, prefilled from the agent's latest line.
     pub fn start_finish(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.must_review(&id) {
+            return self.toast(MUST_REVIEW_FIRST, cx);
+        }
         let latest = self.card(&id).and_then(|c| c.facts).and_then(|f| f.latest).map(|l| l.text).unwrap_or_default();
         self.finishing = Some(id);
         self.props.results.clear();
@@ -3386,6 +3390,9 @@ impl CollabCore {
             return self.toast(format!("Keep the summary under {MAX_TEXT} characters"), cx);
         }
         let Some(card) = self.card(&id) else { return };
+        if self.must_review(&id) {
+            return self.toast(MUST_REVIEW_FIRST, cx);
+        }
         let closed = Closed { as_: CloseAs::Done, reason: None, summary: Some(summary.clone()).filter(|s| !s.is_empty()), by: self.my_id().into(), at: t3::now_iso() };
         self.finishing = None;
         self.patch(&id, json!({ "closed": closed, "updatedAt": closed.at }), cx);
@@ -3455,8 +3462,59 @@ impl CollabCore {
         .detach();
     }
 
+    /// Skip sets a notice aside. A must-review notice is pulled, never skipped.
     pub fn skip_notice(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.board.as_ref().and_then(|b| b.notices.get(&id)).is_some_and(|n| n.kind == NoticeKind::MustReview) {
+            return self.toast("A must-review notice is pulled into the thread, not skipped", cx);
+        }
         self.send(Op::NoticeState { id, state: NoticeState::Skipped }, cx);
+    }
+
+    /// The root's shared spec when this card's thread launched with an older version (and the card is open).
+    pub fn spec_behind(&self, card: &ThreadCard) -> Option<Spec> {
+        let sent = card.t3.as_ref()?.spec_version?;
+        if card.closed.is_some() {
+            return None;
+        }
+        self.board.as_ref().and_then(|b| root_spec(b, card)).filter(|s| s.version > sent)
+    }
+
+    /// Resend sends the new shared spec into the card's thread, then records that the thread has that version.
+    pub fn resend_spec(&mut self, card_id: String, cx: &mut Context<Self>) {
+        let Some(card) = self.card(&card_id) else { return };
+        let (Some(spec), Some(mut t3_ref)) = (self.spec_behind(&card), card.t3.clone()) else { return };
+        if !self.drives(&card) {
+            return self.toast("Only the person building this thread can resend the spec", cx);
+        }
+        if !self.can_send_to_agent() {
+            return self.toast("Connect T3 Code first", cx);
+        }
+        let key = format!("spec:{card_id}");
+        if !self.pulling.insert(key.clone()) {
+            return;
+        }
+        let message = format!("Shared spec changed to v{} (every branch follows it):\n{}", spec.version, spec.text.trim());
+        self.last_pull_message = Some(message.clone());
+        cx.notify();
+        let t3 = self.t3.clone();
+        let (thread_id, req_id) = (t3_ref.thread_id.clone(), format!("collabcore:spec:{card_id}:{}", spec.version));
+        let task = cx.background_executor().spawn(async move { t3::send_message(&t3, &thread_id, &message, &req_id) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.pulling.remove(&key);
+                match res {
+                    Ok(()) => {
+                        t3_ref.spec_version = Some(spec.version);
+                        s.patch(&card_id, json!({ "t3": t3_ref, "updatedAt": t3::now_iso() }), cx);
+                        s.toast(format!("Sent spec v{} to your agent", spec.version), cx);
+                    }
+                    Err(e) => s.toast(e.to_string(), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn delete_card(&mut self, id: String, cx: &mut Context<Self>) {
@@ -3564,7 +3622,7 @@ impl CollabCore {
         if !self.drives(&card) || card.t3.is_some() {
             return;
         }
-        let t3 = T3Ref { environment_id: thread.environment_id, thread_id: thread.thread_id };
+        let t3 = T3Ref { environment_id: thread.environment_id, thread_id: thread.thread_id, spec_version: None };
         self.patch(&card.id, json!({ "t3": t3, "updatedAt": t3::now_iso() }), cx);
         let _ = self.poll_wake.unbounded_send(());
     }
@@ -3580,6 +3638,7 @@ impl CollabCore {
             .as_ref()
             .map(|b| launch_message(b, &card, &self.cfg.data_dir, &self.local_files, &self.t3_mcp_servers))
             .unwrap_or_default();
+        let spec_version = self.board.as_ref().and_then(|b| root_spec(b, &card)).map_or(0, |s| s.version);
         self.last_launch_message = Some(message.clone());
         self.busy = true;
         cx.notify();
@@ -3592,7 +3651,8 @@ impl CollabCore {
             this.update(cx, |s, cx| {
                 s.busy = false;
                 match result {
-                    Ok((id, (t3, facts))) => {
+                    Ok((id, (mut t3, facts))) => {
+                        t3.spec_version = Some(spec_version);
                         let at = facts.seen_at.clone();
                         s.patch(&id, json!({ "t3": t3, "facts": facts, "updatedAt": at }), cx);
                     }
@@ -3731,6 +3791,9 @@ impl CollabCore {
                     "notices": self.inbox_of(&c.id).iter().map(|n| json!({ "id": n.id, "kind": n.kind, "text": n.text, "state": n.state, "source": self.board.as_ref().map(|b| crate::proposals::notice_source(b, n)) })).collect::<Vec<_>>(),
                     "newNotices": self.new_notices(&c.id),
                     "mustReview": self.must_review(&c.id),
+                    "specSent": c.t3.as_ref().and_then(|t| t.spec_version),
+                    "specBehind": self.spec_behind(c).map(|s| s.version),
+                    "prFiles": c.facts.as_ref().map(|f| f.pull_requests.iter().map(|p| json!({ "number": p.number, "state": p.state, "files": p.files })).collect::<Vec<_>>()).unwrap_or_default(),
                     "files": c.facts.as_ref().map(|f| f.files.clone()).unwrap_or_default(),
                     "endpoints": c.scope.endpoints,
                     "sources": c.scope.sources,
@@ -4072,8 +4135,7 @@ pub fn launch_message(
         lines.push(format!("This is part of: {}{}", p.title, if goal.is_empty() { String::new() } else { format!(": {goal}") }));
         parent = p.parent_id.clone();
     }
-    let root = seen.last().and_then(|id| board.cards.get(id)).and_then(ThreadCard::from_json);
-    if let Some(spec) = root.and_then(|r| r.spec).filter(|s| !s.text.trim().is_empty()) {
+    if let Some(spec) = root_spec(board, card).filter(|s| !s.text.trim().is_empty()) {
         lines.push(format!("Shared spec v{} (every branch follows it):\n{}", spec.version, spec.text.trim()));
     }
     let contexts = board.contexts_for_thread(&card.id);
@@ -4086,6 +4148,20 @@ pub fn launch_message(
     lines.extend(crate::maps::launch_lines(board, &card.id));
     lines.extend(crate::screens::launch_lines(board, &card.id));
     lines.join("\n")
+}
+
+/// The shared spec of the card's top ancestor (the card itself when it has no parent).
+pub fn root_spec(board: &Board, card: &ThreadCard) -> Option<Spec> {
+    let mut root = card.clone();
+    let mut seen = vec![card.id.clone()];
+    while let Some(p) = root.parent_id.as_ref().and_then(|id| board.cards.get(id)).and_then(ThreadCard::from_json) {
+        if seen.contains(&p.id) {
+            break;
+        }
+        seen.push(p.id.clone());
+        root = p;
+    }
+    root.spec
 }
 
 pub fn notice_label(kind: NoticeKind) -> &'static str {

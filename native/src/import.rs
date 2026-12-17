@@ -476,7 +476,7 @@ impl CollabCore {
                 parent_id: None,
                 title: t.title.chars().take(MAX_TITLE).collect(),
                 goal: String::new(),
-                t3: Some(T3Ref { environment_id: t.environment_id.clone(), thread_id: t.thread_id.clone() }),
+                t3: Some(T3Ref { environment_id: t.environment_id.clone(), thread_id: t.thread_id.clone(), spec_version: None }),
                 facts: None,
                 closed: None,
                 assignee_id: None,
