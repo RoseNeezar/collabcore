@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { startFakeMcpServer, startFakeT3Server } from "./fake-mcp.mjs";
-import { makePng, makeTextPng, makeEmlFixtures, makeLedgerEmails, makePdf, LEDGER_EML } from "./fixtures.mjs";
+import { makePng, makeTextPng, makeEmlFixtures, makeLedgerEmails, makePdf, LEDGER_EML, makeAttachmentEmails } from "./fixtures.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const NATIVE = path.join(ROOT, "native");
@@ -427,6 +427,8 @@ let treeMcp16;
 let treeMcp19;
 let driveMcp19;
 let fakeT319;
+let figmaMcp20;
+let linearMcp20;
 let launchedThreadId = null;
 const extraThreadsToArchive = [];
 const apps = [];
@@ -4383,6 +4385,7 @@ try {
     let l = await L.until((x) => x.screen === "board" && x.live, 20000, "Lea joined");
     const leaId = l.me.id;
     l = await connectT3(L);
+    check(l.questions.model === MODEL, `ledger setup: helper jobs will run on ${MODEL} (${l.questions.model})`);
     await L.until((x) => x.online.includes("Max") && x.boardOwner === "Max", 10000, "Max online and the board owner");
     for (const [menu, mcpSrv, source] of [["ctx-menu-figma", figmaMcp16, "figma"], ["ctx-menu-notion", treeMcp16, "notion"]]) {
       await L.click("view-context");
@@ -4592,6 +4595,8 @@ try {
     // Row 8: the lead picks the main copy.
     await snap(M, `q-${dup.id}`, "duplicate-spec.png");
     check(await M.exists(`q-last-${dup.id}`), "row 8: the view says which page was edited last");
+    m = await M.until((x) => x.asks.some((a) => a.to === "Max" && a.note.includes(`[question ${dup.id}]`)), 15000, "duplicate raised to the lead");
+    check(/edited last/.test(m.asks.find((a) => a.note.includes(`[question ${dup.id}]`)).note), "row 8: the lead is asked to pick the main copy, told which page was edited last");
     const aIdx = dup.candidates.indexOf(`${notionMapId}/${dupA}`);
     await M.click(`q-canon-${dup.id}-${aIdx}`);
     m = await M.until((x) => item(x, dup.id)?.state === "superseded" && x.decisions.some((d) => d.ledgerId === dup.id && d.target?.kind === "page" && d.target.id === `${notionMapId}/${dupA}`), 10000, "main copy picked");
@@ -5240,6 +5245,232 @@ try {
     check(await P.exists(`notice-spec-${checkout}`), "spec: the card not yet resent still shows the notice");
   }
 
+  // ---- Scenario 20 (CollabCore phase 4, ledger scenarios of section 11): every attachment is read, a partial answer
+  // stays open for what is left, a Linear ticket that disagrees with the design, and a member who leaves. Max is the lead
+  // (no T3 Code); Lea connects T3 Code, Figma and Linear; Ola drives the Underwriting branch and then leaves. ----
+  if (runs(20)) {
+    figmaMcp20 = await startFakeMcpServer({ mode: "figma" });
+    linearMcp20 = await startFakeMcpServer({ mode: "linear" });
+    const fig = figmaMcp20.control.figma;
+    const lin = linearMcp20.control.linear;
+    const shots = SHOTS ? path.join(SHOTS, "ledger20") : null;
+    const [dataL, dataM, dataO] = ["p20-lea", "p20-max", "p20-ola"].map((d) => path.join(tmp, d));
+    extraDirs.push(dataL, dataM, dataO);
+    const L = new App("L20", dataL, { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_MCP_FIGMA_URL: figmaMcp20.url, COLLABCORE_MCP_LINEAR_URL: linearMcp20.url });
+    const M = new App("M20", dataM, { COLLABCORE_ROOM_URL: roomUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
+    const O = new App("O20", dataO, { COLLABCORE_ROOM_URL: roomUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
+    apps.push(L, M, O);
+    for (const a of [L, M, O]) a.start();
+    const pngDims = (b) => (b.length > 24 && b.readUInt32BE(12) === 0x49484452 ? [b.readUInt32BE(16), b.readUInt32BE(20)] : null);
+    const figMap = (s) => s.contextMaps.maps.find((m) => m.source === "Figma");
+    const regionOf = (s, id) => s.screens.regions.find((r) => r.id === id);
+    const items = (s) => s.questions?.items ?? [];
+    const item = (s, id) => items(s).find((i) => i.id === id);
+    const tickets = (s) => items(s).filter((i) => i.id.startsWith("ql"));
+    const lToken = () => JSON.parse(readFileSync(path.join(dataL, "auth.json"), "utf8")).tokens.access_token;
+    const snap = async (app, id, file) => {
+      if (id) await app.reveal(id);
+      await app.snapTo(shots, file);
+    };
+    const select = async (app, id) => {
+      await app.click(`rail-${id}`);
+      await app.until((s) => s.selected === id, 5000, `${id} selected`);
+    };
+    const checkSources = async (app, n) => {
+      await app.click("view-questions");
+      await app.click("q-check");
+      let x = await app.until((y) => y.questions.checks === n && !y.questions.busy, 20 * 60000, `check ${n} of the sources`);
+      // The items come back from the room after the check ends: wait until the list holds still for 2 s.
+      for (let same = 0, prev = JSON.stringify(x.questions.items), t = Date.now(); same < 4 && Date.now() - t < 30000; ) {
+        await new Promise((res) => setTimeout(res, 500));
+        x = await app.state();
+        const cur = JSON.stringify(x.questions.items);
+        same = cur === prev && x.questions.items.length > 0 ? same + 1 : 0;
+        prev = cur;
+      }
+      return x;
+    };
+
+    console.log("scenario 20 setup: Max owns a stored board; Lea and Ola join; Lea connects T3 Code, Figma and Linear");
+    await M.until((s) => s.screen === "name", 20000, "first run");
+    await M.type("in-name", "Max");
+    await M.click("continue");
+    await M.until((s) => s.screen === "pick", 5000, "pick a board");
+    await M.type("in-board", `Ledger board ${TAG}`);
+    await M.click("sharing-opt-stored");
+    await M.until((s) => s.createSharingMode === "stored", 5000, "stored sharing picked");
+    await M.click("create-board");
+    await M.until((x) => x.screen === "board" && x.live && x.sharingMode === "stored", 20000, "stored board open");
+    await M.click("share-link");
+    const boardLink = (await M.state()).clipboard;
+    const ids = {};
+    for (const [app, name] of [[L, "Lea"], [O, "Ola"]]) {
+      await app.until((x) => x.screen === "name", 20000, "first run");
+      await app.type("in-name", name);
+      await app.click("continue");
+      await app.until((x) => x.screen === "pick", 5000, "pick a board");
+      await app.type("in-link", boardLink);
+      await app.click("join-board");
+      ids[name] = (await app.until((x) => x.screen === "board" && x.live, 20000, `${name} joined`)).me.id;
+    }
+    let l = await connectT3(L);
+    // Before any helper thread starts: the helpers run on the plain Claude instance's Haiku, never a "work" instance.
+    check(l.questions.model === MODEL, `scenario 20 setup: helper jobs will run on ${MODEL} (${l.questions.model})`);
+    await L.until((x) => x.online.includes("Max") && x.online.includes("Ola") && x.boardOwner === "Max", 10000, "everyone online, Max the lead");
+    for (const [menu, srv, source] of [["ctx-menu-figma", figmaMcp20, "figma"], ["ctx-menu-linear", linearMcp20, "linear"]]) {
+      await L.click("view-context");
+      await L.click("board-ctx-add");
+      await L.until((x) => x.contextMenu, 5000, "context menu");
+      await L.click(menu);
+      await L.until((x) => x.sourceConnect?.stage === "signing-in" && x.webview?.current?.startsWith(`${srv.origin}/authorize`), 20000, `${source} sign-in page`);
+      await L.webClick("Approve access", false, "source-connect-view");
+      l = await L.until((x) => x.connectedSources?.includes(source) && !x.sourceConnect, 20000, `${source} connected`);
+      if (l.contextPicker) await L.click("ctx-picker-cancel");
+      if ((await L.state()).contextForm) await L.click("ctx-form-cancel");
+    }
+    check(l.questions.linearConnected === true, "row 5 setup: Lea connects Linear in Context through its MCP server's sign-in (fake server with Linear's tool names)");
+
+    console.log("scenario 20: a Figma map, branches and regions");
+    await L.click("map-add");
+    await L.until((x) => x.contextMaps.formOpen, 5000, "map form");
+    await L.type("in-map-url", fig.fileUrl);
+    await L.click("map-build");
+    l = await L.until((x) => (figMap(x)?.items.length === 4 && Object.keys(x.contextMaps.busy).length === 0) || Object.keys(x.contextMaps.errors).length > 0, 6 * 60000, "Figma map");
+    check(Object.keys(l.contextMaps.errors).length === 0, `scenario 20 setup: map built (${JSON.stringify(l.contextMaps.errors)})`);
+    const figMapId = figMap(l).id;
+    const root = await newCard(L, "Quote app", "Ship the quote app");
+    const quote = await newCard(L, "Quotation", "Build the quotation box", { parent: root });
+    const under = await newCard(L, "Underwriting", "Build the underwriting panel", { parent: root, assignee: ids.Ola });
+    await L.click("view-screens");
+    const regionFor = async (frame, rect, label, card) => {
+      await L.click(`screen-frame-${figMapId}-${frame}`);
+      let s = await L.until((x) => x.screens.frame === `${figMapId}/${frame}` && x.screens.imageRect, 10000, `frame ${frame} on the canvas`);
+      const [ix, iy, iw, ih] = s.screens.imageRect;
+      const n = s.screens.regions.length;
+      await L.cmd(`drag ${ix + rect[0] * iw} ${iy + rect[1] * ih} ${ix + rect[2] * iw} ${iy + rect[3] * ih}`);
+      s = await L.until((x) => x.screens.regions.length === n + 1 && x.screens.editor, 10000, "region drawn");
+      const id = s.screens.editor.id;
+      await L.type("in-region-label", label);
+      await L.click("region-card-pick");
+      await L.click(`region-card-${card}`);
+      await L.click("region-save");
+      await L.until((x) => regionOf(x, id)?.cardId === card, 10000, `${label} region saved`);
+      return id;
+    };
+    const quoteRegion = await regionFor("1:10", [0.05, 0.05, 0.95, 0.6], "Quotation", quote);
+    const underRegion = await regionFor("1:11", [0.05, 0.05, 0.95, 0.9], "Underwriting", under);
+
+    console.log("scenario 20: the sources: a Figma comment, two email threads, two Linear tickets");
+    const frameUrl = (node) => `${fig.fileUrl}?node-id=${node.replace(":", "-")}`;
+    const eng1 = lin.addIssue({ title: "Round the corners of the Get quote button", figmaUrl: frameUrl("1:10") });
+    lin.close(eng1);
+    const eng2 = lin.addIssue({ title: "Add the employer field to driver details", figmaUrl: frameUrl("1:11") });
+    const fcx = fig.addComment({ nodeId: "1:12", author: "Dana Reyes", message: "Should the quote summary show the excess amount?", at: "2026-12-14T10:00:00Z" });
+    const { files: eml, pngs } = makeAttachmentEmails(path.join(tmp, "p20-eml"));
+    for (const f of [eml.shots, eml.partial]) check((await L.cmd(`add-email ${f}`)).ok, `email file added: ${path.basename(f)}`);
+
+    console.log("scenario 20: check sources");
+    const t0 = Date.now();
+    l = await checkSources(L, 1);
+    console.log(`  checked in ${Math.round((Date.now() - t0) / 1000)} s; error: ${l.questions.error}`);
+    check(!l.questions.error, `scenario 20: the check ran without an error (${l.questions.error})`);
+
+    // Row 1: every attachment read; the answer is in the second one, which is the proof.
+    const atts = l.questions.attachments.filter((a) => a.id.startsWith("email:shots-1@example.com@"));
+    check(
+      atts.length === 2 && atts.every((a) => a.file && a.text.length > 0) && /logo colou?r stays blue/i.test(atts.find((a) => a.id.endsWith("@1")).text.replace(/\s+/g, " ")) && /excess amount/i.test(atts.find((a) => a.id.endsWith("@2")).text),
+      `row 1 [model vision]: both screenshots of one email are read into searchable text and a summary, each linked to its file (${JSON.stringify(atts.map((a) => [a.id, a.text.slice(0, 60), a.summary.slice(0, 60)]))})`,
+    );
+    const ex = items(l).find((i) => i.ask.url === `${frameUrl("1:12")}#${fcx}`);
+    check(
+      ex && ex.state === "answered" && ex.answer.ref === "shots-1@example.com in summary-notes.eml" && /excess amount/i.test(ex.answer.attachment?.text ?? "") && !/logo/i.test(ex.answer.attachment?.text ?? "") &&
+        JSON.stringify(ex.answer.cropSize) === JSON.stringify(pngDims(pngs.second)) && JSON.stringify(pngDims(pngs.first)) !== JSON.stringify(pngDims(pngs.second)),
+      `row 1 [model vision + link]: an answer found only in the SECOND screenshot of an email closes the Figma comment, with that screenshot and its text as proof (${JSON.stringify(ex && { state: ex.state, a: ex.answer })})`,
+    );
+    // Partial answer (section 10): the older question stays open for the part that is left.
+    const cover = items(l).find((i) => i.ask.source === "Email" && i.ask.author === "Sam Ortiz" && /maximum cover amounts/.test(i.ask.quote));
+    check(
+      cover && cover.state === "open" && cover.flags.includes("partial") && /minimum cover amount is 5,000/i.test(cover.answer?.quote ?? "") && /maxim/i.test(cover.answer?.left ?? ""),
+      `section 10 [model: partial]: a reply that answers part of a question leaves it open, shows the partial answer, and names the part still open (${JSON.stringify(cover && { state: cover.state, flags: cover.flags, a: cover.answer?.quote, left: cover.answer?.left })})`,
+    );
+    await L.click("view-questions");
+    check(await L.exists(`q-left-${cover.id}`), "section 10: the item shows the part that is still open");
+    await snap(L, `q-${cover.id}`, "partial-answer.png");
+    await snap(L, `q-${ex.id}`, "answer-in-second-screenshot.png");
+
+    // Row 5: a ticket closed while the design has not changed; both links; on the region and the branch.
+    const issue1 = lin.get(eng1);
+    let t1 = tickets(l).filter((i) => i.ask.url === issue1.url);
+    check(
+      t1.length === 1 && t1[0].state === "open" && t1[0].flags.includes("mismatch") && t1[0].regionId === quoteRegion && t1[0].ask.source === "Linear" && t1[0].frameUrl === frameUrl("1:10") && t1[0].ask.quote.includes(eng1) && t1[0].scope.includes(quote) &&
+        !tickets(l).some((i) => i.ask.url === lin.get(eng2).url),
+      `row 5 (plain code): a Linear ticket closed while its Figma frame has not changed is flagged on the region and the branch, with both links; an open ticket whose design has not changed is not (${JSON.stringify(tickets(l).map((i) => ({ q: i.ask.quote, r: i.regionId, f: i.frameUrl })))})`,
+    );
+    const tk1 = t1[0].id;
+    check((await L.exists(`q-ticket-link-${tk1}`)) && (await L.exists(`q-frame-link-${tk1}`)), "row 5: the item has the ticket's link and the frame's link");
+    await snap(L, `q-${tk1}`, "ticket-done-design-old.png");
+    await L.click("view-screens");
+    await L.click(`screen-frame-${figMapId}-1:10`);
+    await L.until((x) => x.screens.frame === `${figMapId}/1:10`, 10000, "frame 1:10");
+    check((await L.exists(`region-ticket-${quoteRegion}`)) && (await L.exists(`pin-${tk1}`)), "row 5: the region shows the mismatch and its pin");
+    await snap(L, null, "ticket-on-region.png");
+    await select(L, quote);
+    check((await L.exists(`panel-ticket-${tk1}`)) && (await L.exists(`panel-ticket-link-${tk1}`)) && (await L.exists(`panel-frame-link-${tk1}`)), "row 5: the branch panel shows the mismatch with both links");
+
+    // Row 7: who raised and who owns each open item.
+    const ola = items(l).filter((i) => (i.state === "open" || i.state === "possibly") && i.regionId === underRegion);
+    check(ola.length > 0 && ola.every((i) => i.owner === "Ola" && i.raisedBy === i.ask.author), `row 7: open items on Ola's branch show who raised them and that Ola owns them (${JSON.stringify(ola.map((i) => [i.raisedBy, i.owner]))})`);
+    await M.click("view-questions");
+    check((await M.exists(`q-raised-${ola[0].id}`)) && (await M.exists(`q-owner-name-${ola[0].id}`)), "row 7: the lead sees who raised it and who owns it");
+
+    console.log("scenario 20: Ola leaves the board");
+    await O.click("leave-board");
+    await O.until((x) => x.screen === "pick", 15000, "Ola is back at the board list");
+    let m = await M.until((x) => x.questions.leftMembers?.includes("Ola") && ola.every((o) => item(x, o.id)?.ownerLeft === "Ola"), 15000, "Ola's items went to the lead");
+    check(
+      ola.every((o) => item(m, o.id).owner === "Max" && item(m, o.id).ownerLeft === "Ola") && !m.people.some((p) => p.name === "Ola"),
+      `row 7: when a member leaves, their open items go to the lead, marked with who left, and they leave the People list (${JSON.stringify(ola.map((o) => [item(m, o.id).owner, item(m, o.id).ownerLeft]))})`,
+    );
+    check((await M.exists(`q-owner-left-${ola[0].id}`)) && (await M.exists("q-lead")), "row 7: the lead sees which items need a new owner");
+    await snap(M, `q-${ola[0].id}`, "owner-left.png");
+    await M.click(`q-owner-${ola[0].id}`);
+    check(!(await M.exists(`q-owner-${ola[0].id}-${ids.Ola}`)), "row 7: a member who left is not offered as an owner");
+    await M.click(`q-owner-${ola[0].id}-${ids.Lea}`);
+    l = await L.until((x) => item(x, ola[0].id)?.owner === "Lea" && item(x, ola[0].id)?.ownerLeft === null, 10000, "reassigned");
+    check(true, "row 7: the lead reassigns it; the item shows its new owner");
+
+    console.log("scenario 20: the design changes; the ticket check runs again");
+    const jobs1 = l.questions.jobsStarted;
+    fig.bumpVisualOnly("1:10");
+    fig.bumpVisualOnly("1:11");
+    await L.click("view-context");
+    const r0 = figMap(await L.state()).refreshedAt;
+    await L.click(`map-refresh-${figMapId}`);
+    l = await L.until((x) => figMap(x).refreshedAt !== r0 && !x.contextMaps.busy[figMapId], 6 * 60000, "map refreshed");
+    l = await checkSources(L, 2);
+    check(!l.questions.error && l.questions.jobsStarted === jobs1, `row 5: checking Linear again needs no helper thread (${l.questions.error})`);
+    const settled = item(l, tk1);
+    const t2 = tickets(l).filter((i) => i.ask.url === lin.get(eng2).url);
+    check(
+      settled.state === "superseded" && t2.length === 1 && t2[0].state === "open" && t2[0].flags.includes("mismatch") && t2[0].regionId === underRegion && t2[0].frameUrl === frameUrl("1:11"),
+      `row 5 (the reverse): once the design changes, the closed ticket's flag is settled, and a ticket still open while its design changed is flagged (${JSON.stringify(tickets(l).map((i) => [i.ask.quote, i.state]))})`,
+    );
+    await L.click("view-questions");
+    await snap(L, `q-${t2[0].id}`, "design-changed-ticket-open.png");
+
+    console.log("scenario 20: every helper thread is archived");
+    const all = [...l.questions.jobThreads, ...l.contextMaps.jobThreads];
+    const provedArchived = async () => {
+      for (const id of all) {
+        const t = (await mcp(lToken(), "t3_thread_read", { threadId: id, limit: 1 }))?.result?.structuredContent?.thread;
+        if (!t || t.archived !== true) return `${id}: ${JSON.stringify(t && { archived: t.archived })}`;
+      }
+      return null;
+    };
+    const archivedErr = await waitFor(async () => ((await provedArchived()) === null ? "ok" : null), 30000, "helper threads archived").catch(async () => provedArchived());
+    check(archivedErr === "ok", `scenario 20: all ${all.length} helper threads are archived (${archivedErr})`);
+  }
+
   console.log(`\nPASS: ${checks} checks`);
   }
 } catch (e) {
@@ -5270,6 +5501,8 @@ try {
   if (treeMcp19) await treeMcp19.close().catch(() => {});
   if (driveMcp19) await driveMcp19.close().catch(() => {});
   if (fakeT319) await fakeT319.close().catch(() => {});
+  if (figmaMcp20) await figmaMcp20.close().catch(() => {});
+  if (linearMcp20) await linearMcp20.close().catch(() => {});
   for (const dir of [dataA, dataB, dataC, ...extraDirs]) try { rmSync(webStore(dir), { recursive: true, force: true }); } catch {}
   if (pairingLinks.length) console.log(`pairing links made by the test (label "CollabCore test"): ${pairingLinks.join(", ")}; plus one made by the app in scenario 1 (label "CollabCore")`);
   if (!process.exitCode && !process.env.KEEP_DATA) rmSync(tmp, { recursive: true, force: true });

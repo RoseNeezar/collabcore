@@ -39,6 +39,7 @@ impl CollabCore {
             ProofSource::Figma => "Open the frame in Figma",
             ProofSource::Notion if p.url.contains("?d=") => "Open the comment in Notion",
             ProofSource::Notion => "Open the page in Notion",
+            ProofSource::Linear => "Open the ticket in Linear",
             _ => "Open the link",
         }
     }
@@ -80,6 +81,10 @@ impl CollabCore {
             if !att.summary.is_empty() {
                 col = col.child(div().text_size(px(12.)).text_color(c(MUTED)).child(att.summary.clone()));
             }
+        }
+        // A partial answer: the part of the ask that is still open.
+        if !a.left.is_empty() {
+            col = col.child(div().id(SharedString::from(format!("q-left-{id}"))).text_size(px(12.5)).text_color(c(WARN)).child(format!("Still open: {}", a.left)).test_support());
         }
         col.child(div().id(SharedString::from(format!("q-why-{id}"))).text_size(px(12.)).text_color(c(MUTED)).child(format!("Why linked: {}", a.why)).test_support())
     }
@@ -135,12 +140,16 @@ impl CollabCore {
             card = card.child(div().text_size(px(12.5)).child(format!("Text in the attachment: \u{201c}{}\u{201d}", att.text)));
         }
         // Who raised it, who owns it.
-        let owner = item.owner_id.as_ref().filter(|o| board.members.contains_key(*o)).map(|o| self.name_of(o));
-        let mut people = div().flex().flex_wrap().items_center().gap(px(8.)).text_size(px(12.)).child(div().text_color(c(MUTED)).child(format!("Raised by {}", item.raised_by)));
+        let owner = item.owner_id.as_ref().filter(|o| board.members.contains_key(*o) && !board.left.contains(*o)).map(|o| self.name_of(o));
+        let mut people = div().flex().flex_wrap().items_center().gap(px(8.)).text_size(px(12.)).child(div().id(SharedString::from(format!("q-raised-{id}"))).text_color(c(MUTED)).child(format!("Raised by {}", item.raised_by)).test_support());
         people = people.child(div().id(SharedString::from(format!("q-owner-name-{id}"))).text_color(c(if owner.is_some() { MUTED } else { WARN })).child(match &owner {
             Some(o) => format!("Owner: {o}"),
             None => "No owner".into(),
         }).test_support());
+        // Its owner left the board: the lead holds it until someone else owns it.
+        if let Some(gone) = item.owner_left.as_ref().filter(|_| is_open(item)) {
+            people = people.child(div().id(SharedString::from(format!("q-owner-left-{id}"))).text_color(c(WARN)).child(format!("{} left the board, so this went to the lead to give a new owner.", self.name_of(gone))).test_support());
+        }
         if self.is_board_owner() && is_open(item) {
             let oid = id.clone();
             people = people.child(act(format!("q-owner-{id}"), "Change owner", cx.listener(move |s, _, _, cx| {
@@ -151,7 +160,7 @@ impl CollabCore {
         card = card.child(people);
         if form == Some(QForm::Owner) {
             let mut row = div().flex().flex_wrap().gap(px(6.));
-            for m in board.members.values() {
+            for m in board.members.values().filter(|m| !board.left.contains(&m.id)) {
                 let (iid, mid) = (id.clone(), m.id.clone());
                 row = row.child(button(format!("q-owner-{id}-{}", m.id), m.name.clone(), Kind::Secondary, false, cx.listener(move |s, _, _, cx| s.set_item_owner(iid.clone(), Some(mid.clone()), cx))));
             }
@@ -243,7 +252,22 @@ impl CollabCore {
             }
         }
         // Work marked done while the design still has it open.
-        if flags.contains(&LedgerFlag::Mismatch) {
+        if flags.contains(&LedgerFlag::Mismatch) && ledger::is_ticket(item) {
+            // A Linear ticket and the design disagree: both links, and the branch.
+            let mut row = div().id(SharedString::from(format!("q-mismatch-{id}"))).flex().flex_wrap().items_center().gap(px(8.)).text_size(px(12.5)).text_color(c(WARN)).child("The ticket and the design disagree.");
+            if !item.ask.url.is_empty() {
+                let url = item.ask.url.clone();
+                row = row.child(act(format!("q-ticket-link-{id}"), "Open the ticket in Linear", cx.listener(move |s, _, _, cx| s.open_external(&url, cx))));
+            }
+            if let Some(url) = ledger::frame_link(board, item) {
+                row = row.child(act(format!("q-frame-link-{id}"), "Open the frame in Figma", cx.listener(move |s, _, _, cx| s.open_external(&url, cx))));
+            }
+            if let Some(b) = item.scope.first().and_then(|c| board.cards.get(c)).and_then(ThreadCard::from_json) {
+                let cid = b.id.clone();
+                row = row.child(act(format!("q-branch-{id}"), format!("Open the branch \"{}\"", b.title), cx.listener(move |s, _, window, cx| s.select(Some(cid.clone()), Some(window), cx))));
+            }
+            card = card.child(row.test_support());
+        } else if flags.contains(&LedgerFlag::Mismatch) {
             let branch = ledger::done_card(board, item).or_else(|| item.scope.first().and_then(|c| board.cards.get(c)).and_then(ThreadCard::from_json));
             let mut row = div().id(SharedString::from(format!("q-mismatch-{id}"))).flex().flex_wrap().items_center().gap(px(8.)).text_size(px(12.5)).text_color(c(WARN));
             if let Some(b) = branch {
@@ -421,9 +445,9 @@ impl CollabCore {
         }
         col = col.child(filters);
         if self.is_board_owner() {
-            let lead = all.iter().filter(|i| is_open(i) && flags_of(board, i).iter().any(|f| matches!(f, LedgerFlag::NoOwner | LedgerFlag::Conflict | LedgerFlag::Duplicate))).count();
+            let lead = all.iter().filter(|i| is_open(i) && (i.owner_left.is_some() || flags_of(board, i).iter().any(|f| matches!(f, LedgerFlag::NoOwner | LedgerFlag::Conflict | LedgerFlag::Duplicate)))).count();
             if lead > 0 {
-                col = col.child(div().id("q-lead").text_size(px(12.5)).text_color(c(WARN)).child(format!("{lead} open question{} need you as the lead: no owner, sources that disagree, or two copies of a page.", if lead == 1 { "" } else { "s" })).test_support());
+                col = col.child(div().id("q-lead").text_size(px(12.5)).text_color(c(WARN)).child(format!("{lead} open question{} need you as the lead: no owner, an owner who left, sources that disagree, or two copies of a page.", if lead == 1 { "" } else { "s" })).test_support());
             }
         }
         let focus = self.questions.focus.clone().and_then(|f| board.ledger.get(&f).cloned());
@@ -511,6 +535,31 @@ impl CollabCore {
                     .into_any_element()
             })
             .collect();
+        // A Linear ticket that disagrees with this region's design.
+        if let Some(t) = board.ledger.values().find(|i| ledger::is_ticket(i) && is_open(i) && i.region_id.as_deref() == Some(r.id.as_str())) {
+            let id = t.id.clone();
+            out.push(
+                div()
+                    .id(SharedString::from(format!("region-ticket-{}", r.id)))
+                    .absolute()
+                    .left(px(x + 4.))
+                    .top(px(y + 32. + (items.len().saturating_sub(1) / per_row) as f32 * 24.))
+                    .max_w(px(rw.max(140.)))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .bg(c(WARN))
+                    .text_color(c(GROUND))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .child("The ticket and the design disagree")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |s, _, _, cx| s.focus_question(id.clone(), cx)))
+                    .test_support()
+                    .into_any_element(),
+            );
+        }
         let done = r.card_id.as_ref().and_then(|c| board.cards.get(c)).and_then(ThreadCard::from_json).filter(|c| c.closed.as_ref().is_some_and(|c| c.as_ == CloseAs::Done));
         let mismatch = board.ledger.values().any(|i| i.region_id.as_deref() == Some(r.id.as_str()) && is_open(i) && flags_of(board, i).contains(&LedgerFlag::Mismatch));
         if let (Some(card), true) = (done, mismatch) {
@@ -552,6 +601,18 @@ impl CollabCore {
             let mut row = div().id(SharedString::from(format!("panel-mismatch-{}", card.id))).flex().flex_wrap().items_center().gap(px(8.)).text_size(px(12.5)).text_color(c(WARN)).child(format!("Marked done, but {} question{} still open in the design.", items.len(), if items.len() == 1 { " is" } else { "s are" }));
             if let Some(url) = frames.first().cloned() {
                 row = row.child(act(format!("panel-mismatch-link-{}", card.id), "Open the screen", cx.listener(move |s, _, _, cx| s.open_external(&url, cx))));
+            }
+            col = col.child(row.test_support());
+        }
+        // Linear tickets that disagree with this branch's design, with both links.
+        for t in items.iter().filter(|i| ledger::is_ticket(i)) {
+            let mut row = div().id(SharedString::from(format!("panel-ticket-{}", t.id))).flex().flex_wrap().items_center().gap(px(8.)).text_size(px(12.5)).text_color(c(WARN)).child(t.ask.quote.clone());
+            if !t.ask.url.is_empty() {
+                let url = t.ask.url.clone();
+                row = row.child(act(format!("panel-ticket-link-{}", t.id), "Open the ticket", cx.listener(move |s, _, _, cx| s.open_external(&url, cx))));
+            }
+            if let Some(url) = ledger::frame_link(board, t) {
+                row = row.child(act(format!("panel-frame-link-{}", t.id), "Open the frame", cx.listener(move |s, _, _, cx| s.open_external(&url, cx))));
             }
             col = col.child(row.test_support());
         }

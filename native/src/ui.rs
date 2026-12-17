@@ -437,7 +437,7 @@ impl CollabCore {
 
     /// Me first, then whoever is here, then by name.
     pub fn people(&self) -> Vec<Member> {
-        let mut people: Vec<Member> = self.board.iter().flat_map(|b| b.members.values().cloned()).collect();
+        let mut people: Vec<Member> = self.board.iter().flat_map(|b| b.members.values().filter(|m| !b.left.contains(&m.id)).cloned()).collect();
         people.sort_by_key(|m| (self.presence(&m.id) != Presence::You, self.presence(&m.id) != Presence::Here, m.name.to_lowercase()));
         people
     }
@@ -1765,7 +1765,11 @@ impl CollabCore {
                     .flex_col()
                     .gap(px(10.))
                     .child(h_label("People").px(px(10.)))
-                    .child(div().id("people").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(10.)).children(people)),
+                    .child(div().id("people").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(10.)).children(people))
+                    // Anyone but the lead may leave; their open questions go to the lead.
+                    .children((self.live && self.board.is_some() && !self.is_board_owner()).then(|| {
+                        button("leave-board", "Leave this board", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.leave_board(cx))).into_any_element()
+                    })),
             )
             .child(self.render_t3_status(cx))
     }

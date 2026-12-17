@@ -11,7 +11,7 @@ You are collecting the open questions and requests of one source for the CollabC
 Today: {{TODAY}}
 Source: {{SOURCE}}
 URL: {{URL}}
-Messages already read by the app (JSON array; "[]" when you must read the source yourself). Each message has `id`, `source`, `from` (same as `author`), `at`, `url`, `frameId`, `replyToId`, `subject`, `text` and `attachments` (each with `name`, a local `path` and `type`). Each image attachment is also attached to this conversation under the same `name`:
+Messages already read by the app (JSON array; "[]" when you must read the source yourself). Each message has `id`, `source`, `from` (same as `author`), `at`, `url`, `frameId`, `replyToId`, `subject`, `text` and `attachments` (each with `id`, `name`, a local `path` and `type`). Each image attachment is also attached to this conversation under the same `name`. A message with many images can come back in a later job with its other attachments; read the attachments listed here:
 
 {{MESSAGES_JSON}}
 
@@ -28,7 +28,7 @@ Rules:
    - `source`: the source name above.
    - `frameId`: for Figma, the node id of the frame that the comment is pinned to, as in `1:10`. For others, null.
    - `replyToId`: the `id` of the message this one answers in the thread, or null.
-   - `attachment`: when the message has an image, screenshot or PDF, read it and return `url` (https link or ""), `text` (all text you can read, at most 4000 characters, exact; write "[unreadable]" for words you cannot read) and `summary` (one line, at most 400 characters). With several attachments, use the one that carries the most about the topic and name the others in `summary`. Otherwise null.
+   - `attachments`: one entry for every attachment listed on the message, in the same order. Read each image, screenshot or PDF and return `id` (the attachment's `id`, copied exactly), `url` (https link or ""), `text` (all text you can read, at most 4000 characters, exact; write "[unreadable]" for words you cannot read) and `summary` (one line, at most 400 characters). An empty list when the message has no attachment. For a message from a source you read yourself, use the attachment's file name as `id`.
 5. `asks`: one entry for each question or request that a person still needs to answer or do. Use these tests:
    - A question mark, or "can you", "could you", "should we", "do we", "please confirm", "please add", "need to know" or a plain request counts.
    - Thanks, status news, agreement and statements do not count.
@@ -38,7 +38,7 @@ Rules:
    - Each ask has these fields. `id`, `author`, `at`, `url`, `source` and `frameId` follow the rules of messages above, and are the values of the message the ask came from.
    - `quote`: the exact words of the question or request. Only the sentence or sentences of the ask, at most 1200 characters.
    - `pin`: for a Figma comment pinned to a place on a frame, the position as fractions of the frame size: `x` is the pin's horizontal offset divided by the frame width, `y` is the vertical offset divided by the frame height, each from 0 to 1. Use null when the comment has no pin or you cannot get the frame size.
-   - `attachment`: as for messages.
+   - `attachment`: when the ask is inside an attachment, the reading of that attachment (`url`, `text`, `summary` as for messages). Otherwise null.
    - `closedInSource`: true when the source marks the comment thread as resolved. Figma and Notion have this. For email use false. When you cannot tell, use false.
    - `threadId`: the `id` of the first message of the thread that the ask is in. Use the ask's own message id when it starts the thread.
 6. Return exactly one JSON object that matches the output schema. Add no text around it.
@@ -97,7 +97,7 @@ Rules:
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "quote", "author", "at", "url", "source", "frameId", "replyToId", "attachment"],
+        "required": ["id", "quote", "author", "at", "url", "source", "frameId", "replyToId", "attachments"],
         "properties": {
           "id": { "type": "string" },
           "quote": { "type": "string" },
@@ -107,14 +107,18 @@ Rules:
           "source": { "type": "string", "enum": ["figma", "notion", "email"] },
           "frameId": { "type": ["string", "null"] },
           "replyToId": { "type": ["string", "null"] },
-          "attachment": {
-            "type": ["object", "null"],
-            "additionalProperties": false,
-            "required": ["url", "text", "summary"],
-            "properties": {
-              "url": { "type": "string" },
-              "text": { "type": "string" },
-              "summary": { "type": "string" }
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "url", "text", "summary"],
+              "properties": {
+                "id": { "type": "string" },
+                "url": { "type": "string" },
+                "text": { "type": "string" },
+                "summary": { "type": "string" }
+              }
             }
           }
         }

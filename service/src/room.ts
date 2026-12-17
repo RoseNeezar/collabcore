@@ -487,6 +487,8 @@ function parseOp(v: unknown): Op | null {
       const member = parseMember(v.member);
       return member ? { op: "member.put", member } : null;
     }
+    case "member.leave":
+      return isId(v.id) ? { op: "member.leave", id: v.id } : null;
     case "card.add": {
       const c = v.card;
       const ok = isObject(c) && isId(c.id) && (c.kind === "thread" || c.kind === "context" || c.kind === "note") && isNum(c.x) && isNum(c.y);
@@ -703,6 +705,10 @@ function refusal(board: Board, op: Op, by: MemberId): string | null {
       return no(has(board.members, by) && (board.sharingMode ?? "none") === "none" && (op.mode === "direct" || op.mode === "stored"), "sharing mode is already set");
     case "member.put":
       return no(op.member.id === by, "you may only update yourself");
+    case "member.leave":
+      if (op.id !== by) return "you may only leave yourself";
+      if (!has(board.members, by) || board.left?.includes(by)) return "not a member";
+      return no(by !== board.ownerId, "the board owner cannot leave the board");
     case "card.add": {
       if (has(board.cards, op.card.id)) return "card exists";
       if (Object.keys(board.cards).length >= MAX_CARDS) return `a board holds at most ${MAX_CARDS} cards`;
@@ -909,6 +915,7 @@ function refusal(board: Board, op: Op, by: MemberId): string | null {
         const prev = has(board.ledger, item.id) ? board.ledger[item.id] : undefined;
         if (item.state === "confirmed" && prev?.state !== "confirmed") return `items[${i}]: only ledger.confirm may confirm`;
         if (prev && item.ownerId !== prev.ownerId) return `items[${i}]: only ledger.owner may change ownerId`;
+        if ((prev?.ownerLeft ?? null) !== item.ownerLeft) return `items[${i}]: only member.leave may set ownerLeft`;
         if (item.ownerId !== null && !prev && !has(board.members, item.ownerId)) return `items[${i}]: bad ownerId`;
       }
       const ids = new Set(Object.keys(board.ledger));
@@ -926,7 +933,7 @@ function refusal(board: Board, op: Op, by: MemberId): string | null {
     case "ledger.owner":
       if (by !== board.ownerId) return "only the board owner may set a ledger owner";
       if (!has(board.ledger, op.id)) return "no such ledger item";
-      return no(op.ownerId === null || has(board.members, op.ownerId), "owner is not a member");
+      return no(op.ownerId === null || (has(board.members, op.ownerId) && !board.left?.includes(op.ownerId)), "owner is not a member");
   }
 }
 
@@ -1330,6 +1337,11 @@ export class BoardRoom extends DurableObject<Env> {
       const raw = meta.get("project");
       if (raw) project = JSON.parse(raw);
     } catch {}
+    let left: MemberId[] = [];
+    try {
+      const raw = meta.get("left");
+      if (raw) left = JSON.parse(raw);
+    } catch {}
     const board: Board = {
       id,
       name,
@@ -1337,6 +1349,7 @@ export class BoardRoom extends DurableObject<Env> {
       ...(directLookup ? { directLookup } : {}),
       ownerId: meta.get("ownerId") ?? null,
       project,
+      ...(left.length ? { left } : {}),
       members: {},
       cards: {},
       wires: {},
@@ -1815,8 +1828,10 @@ export class BoardRoom extends DurableObject<Env> {
           return void ws.close(4429, "too many connections for member");
         }
         const existing = has(this.board.members, effectiveMember.id) ? this.board.members[effectiveMember.id] : undefined;
+        // A member who left and joins again is a member again.
         const memberChanged =
           !existing ||
+          Boolean(this.board.left?.includes(effectiveMember.id)) ||
           (Boolean(verified) &&
             (existing.name !== effectiveMember.name ||
               existing.handle !== effectiveMember.handle ||
@@ -2024,6 +2039,10 @@ export class BoardRoom extends DurableObject<Env> {
       if (a.to !== null) referenced.add(a.to);
     }
     for (const c of Object.values(board.contexts)) referenced.add(c.addedBy);
+    for (const l of Object.values(board.ledger)) {
+      if (l.ownerId) referenced.add(l.ownerId);
+      if (l.ownerLeft) referenced.add(l.ownerLeft);
+    }
     const victim = Object.keys(board.members).find((id) => !online.has(id) && !referenced.has(id));
     if (!victim) return false;
     this.ctx.storage.transactionSync(() => {
@@ -2072,6 +2091,10 @@ export class BoardRoom extends DurableObject<Env> {
       if (next.ownerId !== prev.ownerId) {
         if (next.ownerId) sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('ownerId', ?)", next.ownerId);
         else sql.exec("DELETE FROM meta WHERE key = 'ownerId'");
+      }
+      if (next.left !== prev.left) {
+        if (next.left?.length) sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('left', ?)", JSON.stringify(next.left));
+        else sql.exec("DELETE FROM meta WHERE key = 'left'");
       }
       if (next.project !== prev.project) {
         if (next.project) sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('project', ?)", JSON.stringify(next.project));

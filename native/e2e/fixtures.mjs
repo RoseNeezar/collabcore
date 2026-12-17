@@ -746,3 +746,111 @@ export function makeLedgerEmails(dir, { updateAt = new Date().toISOString() } = 
   fs.writeFileSync(files.update, update);
   return files;
 }
+
+/** Scenario 20: an answer in the second of two screenshots, and a reply that answers only part of a question. */
+export const ATT_EML = {
+  shots: {
+    file: "summary-notes.eml",
+    from: "Priya Shah <priya@example.com>",
+    date: "2026-12-15T09:00:00Z",
+    subject: "Quote summary: excess amount",
+    bodyText: "Notes from the review are attached.",
+    // The first screenshot is about something else; the answer is only in the second.
+    first: { name: "logo-notes.png", lines: ["REVIEW NOTES", "THE LOGO COLOUR STAYS BLUE."] },
+    second: { name: "summary-decision.png", lines: ["DECISION 15 DEC:", "THE QUOTE SUMMARY SHOWS", "THE EXCESS AMOUNT."] },
+  },
+  partial: {
+    file: "cover-amounts.eml",
+    from: "Priya Shah <priya@example.com>",
+    date: "2026-12-16T09:00:00Z",
+    asker: "Sam Ortiz",
+    question: "What are the minimum and the maximum cover amounts for a quote?",
+    reply: "The minimum cover amount is 5,000 GBP. We have not decided the maximum yet.",
+  },
+};
+
+export function makeAttachmentEmails(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const rfcDate = (iso) => new Date(iso).toUTCString().replace("GMT", "+0000");
+  const s = ATT_EML.shots;
+  const boundary = "----=_collabcore_two_shots";
+  const b64 = (png) => png.toString("base64").replace(/(.{76})/g, "$1\r\n");
+  const pngs = { first: makeTextPng(s.first.lines), second: makeTextPng(s.second.lines) };
+  const part = (a, png) => [`--${boundary}`, `Content-Type: image/png; name="${a.name}"`, "Content-Transfer-Encoding: base64", `Content-Disposition: attachment; filename="${a.name}"`, "", b64(png)];
+  const shots = crlf([
+    `From: ${s.from}`,
+    "To: Quote flow team <team@example.com>",
+    `Subject: ${s.subject}`,
+    `Date: ${rfcDate(s.date)}`,
+    "Message-ID: <shots-1@example.com>",
+    "MIME-Version: 1.0",
+    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    "",
+    `--${boundary}`,
+    "Content-Type: text/plain; charset=utf-8",
+    "",
+    s.bodyText,
+    "",
+    ...part(s.first, pngs.first),
+    ...part(s.second, pngs.second),
+    `--${boundary}--`,
+  ]);
+  const p = ATT_EML.partial;
+  const partial = crlf([
+    `From: ${p.from}`,
+    "To: Sam Ortiz <sam@example.com>",
+    "Subject: Re: Cover amounts",
+    `Date: ${rfcDate(p.date)}`,
+    "Message-ID: <cover-2@example.com>",
+    "MIME-Version: 1.0",
+    "Content-Type: text/plain; charset=utf-8",
+    "",
+    p.reply,
+    "",
+    "On Mon, 14 Dec 2026 at 09:00, Sam Ortiz <sam@example.com> wrote:",
+    ...quoted([p.question]),
+  ]);
+  const files = { shots: path.join(dir, s.file), partial: path.join(dir, p.file) };
+  fs.writeFileSync(files.shots, shots);
+  fs.writeFileSync(files.partial, partial);
+  return { files, pngs };
+}
+
+/** A fake Linear workspace for the Linear MCP fake. Issues follow Linear's API shape: `identifier`, `state` {name, type},
+ * `createdAt`, `completedAt`, and `attachments` that link to the Figma frame. */
+export function createLinearWorkspace() {
+  const issues = [];
+  const find = (key) => {
+    const i = issues.find((x) => x.identifier === key || x.id === key);
+    if (!i) throw new Error(`no issue ${key}`);
+    return i;
+  };
+  return {
+    issues: () => structuredClone(issues),
+    get: (key) => structuredClone(issues.find((x) => x.identifier === key || x.id === key) ?? null),
+    addIssue({ title, figmaUrl, at = new Date().toISOString() }) {
+      const identifier = `ENG-${101 + issues.length}`;
+      const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+      issues.push({
+        id: createHash("sha256").update(identifier).digest("hex").slice(0, 32),
+        identifier,
+        title,
+        description: `Design: ${figmaUrl}`,
+        url: `https://linear.app/e2e/issue/${identifier}/${slug}`,
+        state: { name: "In Progress", type: "started" },
+        priority: 2,
+        createdAt: at,
+        updatedAt: at,
+        completedAt: null,
+        attachments: [{ title: "Design", url: figmaUrl, sourceType: "figma" }],
+      });
+      return identifier;
+    },
+    close(key, at = new Date().toISOString()) {
+      const i = find(key);
+      i.state = { name: "Done", type: "completed" };
+      i.completedAt = at;
+      i.updatedAt = at;
+    },
+  };
+}

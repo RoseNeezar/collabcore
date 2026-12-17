@@ -12,12 +12,13 @@ pub const MAX_STORED_TEXT_CHARS: usize = 16_000;
 pub const MAX_AGENT_TEXT_CHARS: usize = 6_000;
 
 /// Ordered sources shown in the Add context menu.
-pub const MENU_SOURCES: [ContextSource; 6] = [
+pub const MENU_SOURCES: [ContextSource; 7] = [
     ContextSource::Notion,
     ContextSource::GoogleDrive,
     ContextSource::Figma,
     ContextSource::Slack,
     ContextSource::Github,
+    ContextSource::Linear,
     ContextSource::Link,
 ];
 
@@ -179,6 +180,7 @@ pub fn adapter_for(source: ContextSource) -> Box<dyn ContextAdapter> {
         ContextSource::Figma => Box::new(FigmaAdapter),
         ContextSource::Slack => Box::new(SlackAdapter),
         ContextSource::Github => Box::new(GitHubAdapter),
+        ContextSource::Linear => Box::new(LinearAdapter),
         ContextSource::Link => Box::new(LinkAdapter),
     }
 }
@@ -694,6 +696,64 @@ impl ContextAdapter for FigmaAdapter {
     fn matches_t3_server(&self, server_name: &str, server_url: Option<&str>) -> bool {
         let n = server_name.to_lowercase();
         n.contains("figma") || server_url.is_some_and(|u| u.to_lowercase().contains("figma"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linear — Official remote MCP (https://mcp.linear.app/mcp), OAuth with dynamic client registration.
+//    The decision ledger reads its issues (`list_issues`) to find tickets that disagree with the design.
+// ---------------------------------------------------------------------------
+pub struct LinearAdapter;
+
+impl ContextAdapter for LinearAdapter {
+    fn source(&self) -> ContextSource {
+        ContextSource::Linear
+    }
+    fn key(&self) -> &'static str {
+        "linear"
+    }
+    fn menu_id(&self) -> &'static str {
+        "ctx-menu-linear"
+    }
+    fn display_name(&self) -> &'static str {
+        "Linear"
+    }
+    fn badge(&self) -> &'static str {
+        "Li"
+    }
+    fn url_placeholder(&self) -> &'static str {
+        "https://linear.app/team/issue/ENG-123/..."
+    }
+    fn mcp_support(&self) -> McpSupport {
+        McpSupport::Supported {
+            endpoint: env_url("COLLABCORE_MCP_LINEAR_URL").unwrap_or_else(|| "https://mcp.linear.app/mcp".into()),
+            can_search: false,
+            scopes: vec![],
+            oauth: crate::mcp::OAuthOptions::default(),
+        }
+    }
+
+    fn fetch(&self, mcp: &mut McpSession, id_or_url: &str, fallback_title: Option<&str>) -> Result<NormalizedContext, AdapterError> {
+        // "https://linear.app/<workspace>/issue/ENG-123/<slug>" -> "ENG-123".
+        let segs: Vec<&str> = url_path(id_or_url).split('/').filter(|s| !s.is_empty()).collect();
+        let id = segs.iter().position(|s| *s == "issue").and_then(|i| segs.get(i + 1)).map(|s| s.to_string()).unwrap_or_else(|| id_or_url.to_string());
+        let val = mcp.call_tool("get_issue", json!({ "id": id }))?;
+        let url = if id_or_url.starts_with("https://") { id_or_url.to_string() } else { format!("https://linear.app/issue/{id}") };
+        let title = str_field(&val, &["title", "name"]).or(fallback_title.filter(|t| !t.trim().is_empty())).map(cap_title).unwrap_or_else(|| default_title_for_url(&url));
+        Ok(NormalizedContext {
+            source: ContextSource::Linear,
+            url,
+            title,
+            doc_kind: "issue".into(),
+            text: Some(cap_text(&value_to_markdown(&val), MAX_STORED_TEXT_CHARS)),
+            fetched_at: Some(now_iso()),
+            via: ContextVia::Mcp,
+        })
+    }
+
+    fn matches_t3_server(&self, server_name: &str, server_url: Option<&str>) -> bool {
+        let n = server_name.to_lowercase();
+        n.contains("linear") || server_url.is_some_and(|u| u.to_lowercase().contains("linear.app"))
     }
 }
 

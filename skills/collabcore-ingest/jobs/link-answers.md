@@ -14,7 +14,7 @@ Open asks, newest first. Each has `id`, `quote`, `author`, `at`, `source`, `sour
 
 {{ASKS_JSON}}
 
-Candidate messages, newest first. Each has `id`, `quote`, `author`, `at`, `source`, `sourceOwner`, `replyToId`, `attachmentText` (text read from an attachment, or null):
+Candidate messages, newest first. Each has `id`, `quote`, `author`, `at`, `source`, `sourceOwner`, `replyToId`, and `attachments` (each with its own `id`, `name`, and the `text` and `summary` read from it; an empty list when there are none):
 
 {{CANDIDATES_JSON}}
 
@@ -26,11 +26,11 @@ Rules:
 1. Never invent a message, an id or a quote. Use only the ids above. This job is read only.
 2. Return exactly one entry in `links` for each ask, in the same order as the asks.
 3. Compare an ask only with candidate messages that are newer than the ask. Work from the newest candidate back to the oldest. A message in the same thread (follow `replyToId`) is a stronger match than one outside it.
-4. If a candidate answers the ask, set `state` to "answered" and `answerMessageId` to that candidate's `id`. If none answers it, set `state` to "open", `answerMessageId` to null and `sure` to false.
-   `answerQuote`: the sentences of that candidate's `quote` that give the answer, copied word for word (no greeting, no signature). Use null when `answerMessageId` is null or when the answer is only in `attachmentText`.
-5. `sure`: true only when the candidate names the same subject as the ask (same field, screen or term, or a direct reply in the same thread) and gives a clear answer. Use false for anything weaker. A bare "yes", "ok" or "sounds good" is never sure. Text inside `attachmentText` counts as the message text.
+4. If a candidate answers the ask, set `state` to "answered" and `answerMessageId` to that candidate's `id`. When the answer is inside one of the candidate's attachments, set `answerMessageId` to that attachment's `id` instead, so the attachment is the proof. Check every attachment, not only the first. If none answers it, set `state` to "open", `answerMessageId` to null and `sure` to false.
+   `answerQuote`: the sentences that give the answer, copied word for word (no greeting, no signature), from the candidate's `quote` or from the attachment's `text`. Use null when `answerMessageId` is null.
+5. `sure`: true only when the candidate names the same subject as the ask (same field, screen or term, or a direct reply in the same thread) and gives a clear answer. Use false for anything weaker. A bare "yes", "ok" or "sounds good" is never sure. Text inside an attachment counts as the message text.
 6. `why`: one line, at most 300 characters, that says why you linked it. For example "Same field name, later date, same author." For an open ask with no link, say what you checked.
-7. Partial answer. When the newest candidate answers only part of the ask, keep `state` "open", set `answerMessageId` to that candidate, set `sure` to false, and add the flag "partial". Say in `why` what is still open.
+7. Partial answer. When the newest candidate answers only part of the ask, keep `state` "open", set `answerMessageId` to that candidate, set `sure` to false, and add the flag "partial". Put the part of the ask that is still open in `left`, as a short phrase (for example "the maximum quote amount"). For every other entry `left` is "".
 8. Ambiguous answer. When a candidate such as a bare "yes" could answer more than one ask of its own thread (follow `replyToId` from the candidate through the older messages; an ask's `messageId` tells which message it is), set `state` "answered" with that candidate for each of those asks, `sure` false, the flag "ambiguous", and put the ids of all the asks it could mean in `candidates` (include the ask itself). For every other entry `candidates` is an empty list.
 9. Conflict. When two or more candidates answer the same ask in different ways and their `sourceOwner` values differ, do not let the newest win. Set `answerMessageId` to the newest one, put the ids of the other conflicting candidates in `conflictWith`, set `sure` false and add the flag "conflict". When the conflicting candidates have the same `sourceOwner`, the newest wins and there is no conflict flag.
 10. Reversed decision. A candidate that states a new or changed rule ("can now", "no longer", "this replaces the earlier rule") answers each open ask about that subject, even when it does not repeat the ask's words; link it as in rule 4. When it also contradicts a logged decision, set `decisionId` to that decision's `id` on the ask that the candidate answers, and add the flag "reversed". Use only ids from the decision list. Otherwise `decisionId` is null.
@@ -56,7 +56,7 @@ Rules:
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["askId", "state", "answerMessageId", "answerQuote", "why", "sure", "flags", "candidates", "conflictWith", "decisionId"],
+        "required": ["askId", "state", "answerMessageId", "answerQuote", "why", "sure", "left", "flags", "candidates", "conflictWith", "decisionId"],
         "properties": {
           "askId": { "type": "string" },
           "state": { "type": "string", "enum": ["open", "answered"] },
@@ -64,6 +64,7 @@ Rules:
           "answerQuote": { "type": ["string", "null"] },
           "why": { "type": "string" },
           "sure": { "type": "boolean" },
+          "left": { "type": "string" },
           "flags": {
             "type": "array",
             "items": { "type": "string", "enum": ["orphaned", "conflict", "mismatch", "ambiguous", "duplicate", "reversed", "partial"] }

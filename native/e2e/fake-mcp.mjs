@@ -2,7 +2,7 @@
 // OAuth 2.1 PKCE (S256) + Streamable HTTP JSON-RPC 2.0 protocol used by Notion's official remote MCP.
 import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
-import { createDriveTree, createFigmaFile, createNotionTree } from "./fixtures.mjs";
+import { createDriveTree, createFigmaFile, createLinearWorkspace, createNotionTree } from "./fixtures.mjs";
 
 function base64url(buf) {
   return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -73,6 +73,8 @@ export async function startFakeMcpServer(opts = {}) {
     // mode "gdrive": the folder tree of fixtures.mjs (createDriveTree). Null in other modes.
     drive: mode === "gdrive" ? createDriveTree() : null,
     fileRequests: 0, // notion-tree: HTTP GETs of /files/...
+    // mode "linear": the workspace object of fixtures.mjs (createLinearWorkspace). Null in other modes.
+    linear: mode === "linear" ? createLinearWorkspace() : null,
   };
 
   function docs() {
@@ -215,7 +217,7 @@ export async function startFakeMcpServer(opts = {}) {
       codes.set(code, { client_id, redirect_uri, code_challenge });
       control.stats.authorizations++;
       const approveUrl = `${redirect_uri}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
-      const providerLabel = mode === "github" ? "GitHub" : mode === "figma" ? "Figma" : mode === "gdrive" ? "Google Drive" : "Notion";
+      const providerLabel = mode === "github" ? "GitHub" : mode === "figma" ? "Figma" : mode === "gdrive" ? "Google Drive" : mode === "linear" ? "Linear" : "Notion";
       const html = `<!doctype html><html><body style="margin:0;padding:36px;background:#15171c;color:#eceae4;font-family:-apple-system,sans-serif">
         <h2>Connect ${providerLabel} (e2e)</h2>
         <p>CollabCore wants read access to your workspace pages.</p>
@@ -335,8 +337,17 @@ export async function startFakeMcpServer(opts = {}) {
           { name: "get_file_metadata", description: "Metadata of one file (fileId): id, title, mimeType, modifiedTime, viewUrl, parents." },
           { name: "list_recent_files", description: "Recently modified files (pageSize)." },
         ];
+        // Tool names of Linear's official MCP server (https://mcp.linear.app/mcp); the read tools only.
+        const linearTools = [
+          { name: "list_issues", description: "List issues (team, project, assignee, state, query, limit, orderBy)" },
+          { name: "get_issue", description: "Get an issue by id or identifier, with its attachments" },
+          { name: "list_comments", description: "List the comments of an issue (issueId)" },
+          { name: "list_teams", description: "List teams" },
+        ];
         const tools =
-          mode === "notion-tree"
+          mode === "linear"
+            ? linearTools
+            : mode === "notion-tree"
             ? treeTools
             : mode === "gdrive"
               ? driveTools
@@ -439,6 +450,15 @@ export async function startFakeMcpServer(opts = {}) {
             return replyJson({ ...meta(f), content: f.content });
           }
           if (name === "list_recent_files") return replyJson({ files: drive.list().map((f) => meta(drive.get(f.id))).slice(0, Number(args.pageSize) || 20) });
+          return unknownTool();
+        }
+
+        if (mode === "linear") {
+          const lin = control.linear;
+          if (name === "list_issues") return replyJson(lin.issues().slice(0, args.limit ?? 50));
+          if (name === "get_issue") return (lin.get(args.id) ? replyJson(lin.get(args.id)) : replyError(`Issue ${args.id} not found`));
+          if (name === "list_comments") return replyJson([]);
+          if (name === "list_teams") return replyJson([{ id: "team-e2e", key: "ENG", name: "Engineering" }]);
           return unknownTool();
         }
 

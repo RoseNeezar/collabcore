@@ -1,6 +1,7 @@
 // The question ledger: every question or request in the board's sources becomes one item with its proof.
 // Plain code gathers Figma comments, Notion comments and email files, orders them newest first, keeps track of what is
-// new, and sets the flags it can see (frame removed, branch done while open, no owner). Model steps run on the adding
+// new, and sets the flags it can see (frame removed, branch done while open, a Linear ticket that disagrees with the
+// design, no owner). Model steps run on the adding
 // person's own agent in T3 Code helper threads: `collect-asks` finds the asks and reads attachments, `link-answers`
 // links newer messages to older asks. Only open and possibly answered items are checked again, and only against what
 // is new. CollabCore never writes to a source.
@@ -32,7 +33,9 @@ const MAX_ATT_TEXT: usize = 4000;
 const MAX_SUMMARY: usize = 400;
 const MAX_WHY: usize = 2000;
 const MAX_LIST: usize = 100;
+/// T3 Code takes at most 8 images per message, each a PNG of at most 10 MiB.
 const MAX_IMAGES: usize = 8;
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 /// The crop around a comment pin, as fractions of the frame image.
 pub const CROP_W: f64 = 0.5;
 pub const CROP_H: f64 = 0.25;
@@ -115,6 +118,7 @@ pub fn source_word(s: ProofSource) -> &'static str {
         ProofSource::Email => "Email",
         ProofSource::File => "File",
         ProofSource::Manual => "Logged by hand",
+        ProofSource::Linear => "Linear",
     }
 }
 
@@ -144,14 +148,32 @@ pub fn done_card(board: &Board, i: &LedgerItem) -> Option<ThreadCard> {
 }
 
 fn no_owner(board: &Board, i: &LedgerItem) -> bool {
-    is_open(i) && !i.owner_id.as_ref().is_some_and(|o| board.members.contains_key(o))
+    is_open(i) && !i.owner_id.as_ref().is_some_and(|o| board.members.contains_key(o) && !board.left.contains(o))
+}
+
+/// Records plain code makes, not asks: a done branch whose screen changed ("qm"), a Linear ticket that disagrees with
+/// the design ("ql"). They keep their mismatch flag and are never sent to the link step.
+pub fn is_plain_record(id: &str) -> bool {
+    id.starts_with("qm") || id.starts_with("ql")
+}
+
+/// A Linear ticket that disagrees with the design.
+pub fn is_ticket(i: &LedgerItem) -> bool {
+    i.id.starts_with("ql")
+}
+
+/// The Figma link of the frame an item is on.
+pub fn frame_link(board: &Board, i: &LedgerItem) -> Option<String> {
+    let frame = i.ask.frame_id.as_deref()?;
+    let region = i.region_id.as_ref().and_then(|r| board.regions.get(r));
+    frame_item(board, region, frame).map(|(m, f)| if f.url.is_empty() { figma::frame_url(&m.url, frame) } else { f.url.clone() })
 }
 
 const PLAIN_FLAGS: [LedgerFlag; 3] = [LedgerFlag::Orphaned, LedgerFlag::Mismatch, LedgerFlag::NoOwner];
 
 /// Flags as shown: the stored model flags, with the plain-code flags worked out from the board now.
 pub fn flags_of(board: &Board, i: &LedgerItem) -> Vec<LedgerFlag> {
-    let mut out: Vec<LedgerFlag> = i.flags.iter().copied().filter(|f| !PLAIN_FLAGS.contains(f) || (*f == LedgerFlag::Mismatch && i.id.starts_with("qm"))).collect();
+    let mut out: Vec<LedgerFlag> = i.flags.iter().copied().filter(|f| !PLAIN_FLAGS.contains(f) || (*f == LedgerFlag::Mismatch && is_plain_record(&i.id))).collect();
     let mut add = |f: LedgerFlag, on: bool| {
         if on && !out.contains(&f) {
             out.push(f);
@@ -256,14 +278,16 @@ pub fn item_json(board: &Board, i: &LedgerItem, data_dir: &Path) -> Value {
             let mut v = proof_json(&a.proof, data_dir);
             v["why"] = json!(a.why);
             v["sure"] = json!(a.sure);
+            v["left"] = json!(a.left);
             v
         }),
         "others": companions(board, &i.id).iter().map(|c| proof_json(&c.ask, data_dir)).collect::<Vec<_>>(),
-        "candidates": i.candidates, "ownerId": i.owner_id, "owner": i.owner_id.as_deref().and_then(name), "raisedBy": i.raised_by,
+        "candidates": i.candidates, "ownerId": i.owner_id, "owner": i.owner_id.as_deref().and_then(name), "ownerLeft": i.owner_left.as_deref().and_then(name), "raisedBy": i.raised_by,
         "regionId": i.region_id, "region": i.region_id.as_ref().and_then(|r| board.regions.get(r)).map(|r| r.label.clone()), "scope": i.scope,
         "closedInSource": i.closed_in_source, "decisionId": i.decision_id,
         "decision": i.decision_id.as_ref().and_then(|d| board.decisions.get(d)).map(|d| json!({ "text": d.text, "by": name(&d.by), "at": d.at, "possiblyReversed": d.possibly_reversed_by.is_some() })),
         "doneBranch": done_card(board, i).map(|c| c.title),
+        "frameUrl": frame_link(board, i),
         "ingested": { "by": name(&i.ingested.by), "model": i.ingested.model, "at": i.ingested.at },
     })
 }
@@ -287,7 +311,7 @@ pub struct Local {
     /// Item id -> message key it came from.
     #[serde(default)]
     pub origin: BTreeMap<String, String>,
-    /// Message key -> local attachment file.
+    /// Attachment id ("<message key>@<n>") -> local attachment file.
     #[serde(default)]
     pub atts: BTreeMap<String, String>,
     /// "author|at" of an email message -> its Message-ID and file.
@@ -296,6 +320,9 @@ pub struct Local {
     /// Conflict items already raised to the board owner.
     #[serde(default)]
     pub raised: BTreeSet<String>,
+    /// Attachment id -> what the agent read in it: every image and PDF of every email added here.
+    #[serde(default)]
+    pub readings: BTreeMap<String, ProofAttachment>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -347,10 +374,31 @@ struct Msg {
     pin: Option<(f64, f64)>,
     closed: bool,
     subject: String,
-    /// Local attachment file and its media type.
-    att: Option<(PathBuf, String)>,
-    reading: Option<ProofAttachment>,
+    /// Every image and PDF of the message, in order.
+    atts: Vec<Att>,
     email_ref: Option<EmailRef>,
+}
+
+/// One attachment: its local copy, and what the agent read in it.
+#[derive(Clone, Debug, Default)]
+struct Att {
+    /// "<message key>@<n>", counted from 1.
+    id: String,
+    path: PathBuf,
+    mime: String,
+    name: String,
+    reading: Option<ProofAttachment>,
+}
+
+impl Att {
+    fn is_image(&self) -> bool {
+        self.mime.starts_with("image/")
+    }
+    /// The name the agent sees: the stored file, as a PNG for images.
+    fn file(&self) -> String {
+        let n = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        if self.is_image() { n.replace(".jpg", ".png") } else { n }
+    }
 }
 
 impl Msg {
@@ -361,11 +409,20 @@ impl Msg {
             at: cut(&self.at, 40),
             url: safe_url(&self.url),
             source: self.source.unwrap_or(ProofSource::Email),
-            attachment: self.reading.clone(),
+            attachment: self.atts.iter().find_map(|a| a.reading.clone()),
             frame_id: self.frame_id.clone(),
             crop: None,
         }
     }
+}
+
+/// An image as T3 Code takes it: a PNG of at most 10 MiB, scaled down when larger.
+fn image_png(path: &Path) -> Option<Vec<u8>> {
+    let png = std::fs::read(path).ok().and_then(figma::as_png)?;
+    if png.len() <= MAX_IMAGE_BYTES {
+        return Some(png);
+    }
+    Some(figma::downscale(&png, 2000)).filter(|p| p.len() <= MAX_IMAGE_BYTES)
 }
 
 fn norm_at(s: &str) -> String {
@@ -487,25 +544,31 @@ fn email_messages(data_dir: &Path, files: &[String], errors: &mut Vec<String>) -
             _ => file,
         };
         for m in msgs {
-            // The first readable attachment is kept beside the message; images go to the vision model.
-            let att = m.attachments.iter().find(|a| a.mime.starts_with("image/") || a.mime == "application/pdf").map(|a| {
-                let ext = if a.mime == "application/pdf" { "pdf" } else if a.mime.contains("jp") { "jpg" } else { "png" };
-                let dir = att_dir(data_dir);
-                let _ = std::fs::create_dir_all(&dir);
-                let p = dir.join(format!("{}.{ext}", hex(&format!("{}/{}", m.id, a.name), 24)));
-                let _ = std::fs::write(&p, &a.bytes);
-                (p, a.mime.clone())
-            });
+            // Every image and PDF is kept beside the message and read by the agent; images go to the vision model.
+            let atts: Vec<Att> = m
+                .attachments
+                .iter()
+                .filter(|a| a.mime.starts_with("image/") || a.mime == "application/pdf")
+                .enumerate()
+                .map(|(n, a)| {
+                    let ext = if a.mime == "application/pdf" { "pdf" } else if a.mime.contains("jp") { "jpg" } else { "png" };
+                    let dir = att_dir(data_dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let p = dir.join(format!("{}.{ext}", hex(&format!("{}/{}/{n}", m.id, a.name), 24)));
+                    let _ = std::fs::write(&p, &a.bytes);
+                    Att { id: format!("email:{}@{}", m.id, n + 1), path: p, mime: a.mime.clone(), name: a.name.clone(), reading: None }
+                })
+                .collect();
             let (author, at) = (if m.from.is_empty() { file.clone() } else { m.from.clone() }, m.at.clone());
             out.push(Msg {
                 key: format!("email:{}", m.id),
-                text: if m.text.is_empty() { format!("[{}]", m.attachments.first().map(|a| a.name.clone()).unwrap_or_default()) } else { m.text.clone() },
+                text: if m.text.is_empty() { format!("[{}]", m.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")) } else { m.text.clone() },
                 author,
                 at,
                 source: Some(ProofSource::Email),
                 reply_to: m.reply_to.as_ref().map(|r| format!("email:{r}")),
                 subject: m.subject.clone(),
-                att,
+                atts,
                 email_ref: Some(EmailRef { message_id: if m.message_id.is_empty() { m.id.clone() } else { m.message_id.clone() }, file: file.clone(), subject: m.subject.clone() }),
                 ..Default::default()
             });
@@ -524,6 +587,7 @@ pub struct CheckJob {
     target: Option<AgentTarget>,
     figma: Option<McpSession>,
     notion: Option<McpSession>,
+    linear: Option<McpSession>,
     local: Local,
     started: Arc<AtomicUsize>,
     threads: Arc<Mutex<Vec<String>>>,
@@ -541,6 +605,7 @@ pub struct CheckResult {
     raise: Vec<(String, String)>,
     figma_auth: Option<SourceAuthState>,
     notion_auth: Option<SourceAuthState>,
+    linear_auth: Option<SourceAuthState>,
 }
 
 fn place(board: &Board, m: &Msg) -> (Option<String>, Vec<String>) {
@@ -566,7 +631,7 @@ fn place(board: &Board, m: &Msg) -> (Option<String>, Vec<String>) {
 }
 
 fn default_owner(board: &Board, scope: &[String]) -> Option<String> {
-    scope.iter().filter_map(|c| board.cards.get(c).and_then(ThreadCard::from_json)).map(|c| c.driver().to_string()).find(|d| board.members.contains_key(d))
+    scope.iter().filter_map(|c| board.cards.get(c).and_then(ThreadCard::from_json)).map(|c| c.driver().to_string()).find(|d| board.members.contains_key(d) && !board.left.contains(d))
 }
 
 fn ingested(me: &str, model: &str) -> Ingested {
@@ -583,6 +648,7 @@ fn new_item(id: String, ask: Proof, board: &Board, region: Option<String>, scope
         flags: vec![],
         candidates: vec![],
         owner_id: owner,
+        owner_left: None,
         answer: None,
         region_id: region,
         scope,
@@ -608,39 +674,47 @@ fn squash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
-/// Runs `collect-asks` on new messages: one helper thread per 8 images. Returns asks as (message key, quote) and fills
-/// in the attachment readings.
+/// Runs `collect-asks` on new messages: one helper thread per 8 images (T3 Code's limit per message), so a message with
+/// more images is read over several threads. Returns asks as (message key, quote, reading) and fills in the reading of
+/// every attachment.
 fn collect(runner: &JobRunner, msgs: &mut [Msg]) -> Result<Vec<(String, String, Option<ProofAttachment>)>, String> {
     let (prompt, schema) = job_parts(COLLECT_MD);
-    let mut batches: Vec<Vec<usize>> = vec![vec![]];
+    // Each batch: (message index, its attachment indexes in this batch, asks are read here).
+    let mut batches: Vec<Vec<(usize, Vec<usize>, bool)>> = vec![vec![]];
     let mut imgs = 0;
     for (i, m) in msgs.iter().enumerate() {
-        let img = m.att.as_ref().is_some_and(|(_, t)| t.starts_with("image/"));
-        if img && imgs == MAX_IMAGES {
-            batches.push(vec![]);
-            imgs = 0;
+        let (mut part, mut first) = (Vec::new(), true);
+        for (k, a) in m.atts.iter().enumerate() {
+            if a.is_image() && imgs == MAX_IMAGES {
+                if !part.is_empty() {
+                    batches.last_mut().unwrap().push((i, std::mem::take(&mut part), first));
+                    first = false;
+                }
+                batches.push(vec![]);
+                imgs = 0;
+            }
+            imgs += usize::from(a.is_image());
+            part.push(k);
         }
-        imgs += usize::from(img);
-        batches.last_mut().unwrap().push(i);
+        batches.last_mut().unwrap().push((i, part, first));
     }
     let mut asks = Vec::new();
     for batch in batches.into_iter().filter(|b| !b.is_empty()) {
         let mut images = Vec::new();
         let input: Vec<Value> = batch
             .iter()
-            .map(|&i| {
-                let m = &msgs[i];
-                let atts: Vec<Value> = m
-                    .att
+            .map(|(i, part, _)| {
+                let m = &msgs[*i];
+                let atts: Vec<Value> = part
                     .iter()
-                    .map(|(p, t)| {
-                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-                        if t.starts_with("image/") {
-                            if let Some(png) = std::fs::read(p).ok().and_then(figma::as_png) {
-                                images.push((name.replace(".jpg", ".png"), png));
+                    .map(|&k| {
+                        let a = &m.atts[k];
+                        if a.is_image() {
+                            if let Some(png) = image_png(&a.path) {
+                                images.push((a.file(), png));
                             }
                         }
-                        json!({ "name": name.replace(".jpg", ".png"), "path": p.display().to_string(), "type": t })
+                        json!({ "id": a.id, "name": a.file(), "path": a.path.display().to_string(), "type": a.mime })
                     })
                     .collect();
                 json!({
@@ -657,15 +731,25 @@ fn collect(runner: &JobRunner, msgs: &mut [Msg]) -> Result<Vec<(String, String, 
         let out = run_job(runner, "Read questions", &p, &schema, &images)?;
         for r in out["messages"].as_array().into_iter().flatten() {
             let Some(m) = msgs.iter_mut().find(|m| Some(m.key.as_str()) == r["id"].as_str()) else { continue };
-            if m.att.is_some() {
-                m.reading = reading_of(&r["attachment"]).or(m.reading.take());
+            for ra in r["attachments"].as_array().into_iter().flatten() {
+                let id = ra["id"].as_str().unwrap_or("");
+                let Some(a) = m.atts.iter_mut().find(|a| a.id == id || (!id.is_empty() && a.file() == id)) else { continue };
+                if let Some(mut rd) = reading_of(ra) {
+                    // The summary names the original file, so the reading leads back to it.
+                    if !rd.summary.contains(&a.name) {
+                        rd.summary = cut(&format!("{}: {}", a.name, rd.summary), MAX_SUMMARY);
+                    }
+                    a.reading = Some(rd);
+                }
             }
         }
+        // Asks come from the batch that holds the start of the message; later batches only read its other images.
+        let asked: HashSet<&str> = batch.iter().filter(|(_, _, first)| *first).map(|(i, _, _)| msgs[*i].key.as_str()).collect();
         for a in out["asks"].as_array().into_iter().flatten() {
             let id = a["id"].as_str().unwrap_or("");
             let base = id.split('#').next().unwrap_or(id);
             let base = if msgs.iter().any(|m| m.key == id) { id } else { base };
-            let Some(m) = msgs.iter().find(|m| m.key == base) else { continue };
+            let Some(m) = msgs.iter().find(|m| m.key == base && asked.contains(m.key.as_str())) else { continue };
             // An ask quote must be words of the message; else the whole message is the quote.
             let q = a["quote"].as_str().unwrap_or("").trim();
             let quote = if !q.is_empty() && squash(&m.text).contains(&squash(q)) { q.to_string() } else { m.text.clone() };
@@ -718,13 +802,33 @@ pub fn run_check(mut job: CheckJob) -> CheckResult {
     if let Some(m) = &job.notion {
         res.notion_auth = m.auth_updated.then(|| m.auth.clone());
     }
+    // Linear tickets, read by plain code: compared with the design below (step 4).
+    let tickets = job.linear.as_mut().map(|mcp| {
+        let got = linear_tickets(mcp);
+        res.linear_auth = mcp.auth_updated.then(|| mcp.auth.clone());
+        got
+    });
+    let tickets = match tickets {
+        Some(Ok(t)) => Some(t),
+        Some(Err(McpError::NeedsAuth)) => {
+            res.errors.push("Sign in to Linear again in Context.".into());
+            None
+        }
+        Some(Err(e)) => {
+            res.errors.push(format!("Linear: {e}"));
+            None
+        }
+        None => None,
+    };
     msgs.extend(email_messages(&job.data_dir, &job.local.emails, &mut res.errors));
     msgs.sort_by(|a, b| b.at.cmp(&a.at).then(a.key.cmp(&b.key)));
     let mut dedup = HashSet::new();
     msgs.retain(|m| dedup.insert(m.key.clone()));
     for m in &msgs {
-        if let (Some(_), Some(path)) = (&m.email_ref, &m.att) {
-            res.local.atts.insert(m.key.clone(), path.0.display().to_string());
+        if m.email_ref.is_some() {
+            for a in &m.atts {
+                res.local.atts.insert(a.id.clone(), a.path.display().to_string());
+            }
         }
         if let Some(r) = &m.email_ref {
             res.local.refs.insert(format!("{}|{}", m.author, m.at), r.clone());
@@ -749,6 +853,12 @@ pub fn run_check(mut job: CheckJob) -> CheckResult {
                 match collect(&runner, &mut fresh) {
                     Err(e) => res.errors.push(format!("Reading new messages failed: {e}")),
                     Ok(asks) => {
+                        // Every attachment's reading is kept, linked to its message and file, whether or not it holds an ask.
+                        for a in fresh.iter().flat_map(|m| &m.atts) {
+                            if let Some(r) = &a.reading {
+                                res.local.readings.insert(a.id.clone(), r.clone());
+                            }
+                        }
                         for (key, quote, reading) in asks {
                             let base = key.rsplit_once('#').map(|(b, _)| b).unwrap_or(&key);
                             let Some(m) = fresh.iter().find(|m| m.key == base) else { continue };
@@ -759,7 +869,8 @@ pub fn run_check(mut job: CheckJob) -> CheckResult {
                             }
                             let mut ask = m.proof();
                             ask.quote = cut(&quote, MAX_QUOTE);
-                            if ask.attachment.is_none() {
+                            // The attachment that holds the ask, else the message's first reading.
+                            if reading.is_some() {
                                 ask.attachment = reading;
                             }
                             let (region, scope) = place(&board, m);
@@ -779,7 +890,7 @@ pub fn run_check(mut job: CheckJob) -> CheckResult {
                             pool.insert(id, item);
                         }
                         // 3. Link newer messages to open asks, newest first.
-                        let mut asks: Vec<&LedgerItem> = pool.values().filter(|i| is_open(i) && !is_companion(i) && !i.id.starts_with("qd") && !i.id.starts_with("qm")).collect();
+                        let mut asks: Vec<&LedgerItem> = pool.values().filter(|i| is_open(i) && !is_companion(i) && !i.id.starts_with("qd") && !is_plain_record(&i.id)).collect();
                         asks.sort_by(|a, b| b.ask.at.cmp(&a.ask.at));
                         res.link_asks = asks.iter().map(|i| i.id.clone()).collect();
                         res.link_candidates = fresh.iter().map(|m| m.key.clone()).collect();
@@ -791,7 +902,7 @@ pub fn run_check(mut job: CheckJob) -> CheckResult {
                                 .collect();
                             let cand_json: Vec<Value> = fresh
                                 .iter()
-                                .map(|m| json!({ "id": m.key, "quote": m.text, "author": m.author, "at": m.at, "source": m.source.map(source_word).unwrap_or("Email").to_lowercase(), "sourceOwner": m.author, "replyToId": m.reply_to, "attachmentText": m.reading.as_ref().map(|r| r.text.clone()) }))
+                                .map(|m| json!({ "id": m.key, "quote": m.text, "author": m.author, "at": m.at, "source": m.source.map(source_word).unwrap_or("Email").to_lowercase(), "sourceOwner": m.author, "replyToId": m.reply_to, "attachments": m.atts.iter().filter_map(|a| a.reading.as_ref().map(|r| json!({ "id": a.id, "name": a.name, "text": r.text, "summary": r.summary }))).collect::<Vec<_>>() }))
                                 .collect();
                             let dec_json: Vec<Value> = board.decisions.values().filter(|d| d.outcome != DecisionOutcome::Rejected).map(|d| json!({ "id": d.id, "text": d.text, "why": d.why, "at": d.at })).collect();
                             let p = prompt
@@ -840,6 +951,10 @@ pub fn run_check(mut job: CheckJob) -> CheckResult {
             it.flags = vec![LedgerFlag::Duplicate];
             it.candidates = refs.to_vec();
             it.raised_by = BOT.into();
+            // The lead is asked to pick one, like a conflict.
+            if !res.local.raised.contains(&id) {
+                res.raise.push((id.clone(), format!("Two pages look like copies of the final spec: \"{}\" and \"{}\". \"{}\" was edited last. Please pick the main copy. [question {id}]", a.title, b.title, last.title)));
+            }
             touched.insert(id.clone());
             pool.insert(id, it);
         }
@@ -871,6 +986,9 @@ pub fn run_check(mut job: CheckJob) -> CheckResult {
         touched.insert(id.clone());
         pool.insert(id, it);
     }
+    if let Some(tickets) = &tickets {
+        ticket_records(&board, tickets, &job.me, &mut pool, &mut touched);
+    }
 
     // 5. Plain-code facts on every item: closed in the source, frame removed, branch done, owner.
     let ids: Vec<String> = pool.keys().cloned().collect();
@@ -880,7 +998,7 @@ pub fn run_check(mut job: CheckJob) -> CheckResult {
         if let Some(m) = res.local.origin.get(&id).and_then(|k| by_key.get(k)) {
             it.closed_in_source = m.closed;
         }
-        let mut flags: Vec<LedgerFlag> = it.flags.iter().copied().filter(|f| !PLAIN_FLAGS.contains(f) || (*f == LedgerFlag::Mismatch && id.starts_with("qm"))).collect();
+        let mut flags: Vec<LedgerFlag> = it.flags.iter().copied().filter(|f| !PLAIN_FLAGS.contains(f) || (*f == LedgerFlag::Mismatch && is_plain_record(&id))).collect();
         for f in flags_of(&board, &it) {
             if PLAIN_FLAGS.contains(&f) && !flags.contains(&f) {
                 flags.push(f);
@@ -933,27 +1051,42 @@ fn trim(mut i: LedgerItem) -> LedgerItem {
 
 #[allow(clippy::too_many_arguments)]
 fn apply_links(out: &Value, board: &Board, job: &CheckJob, model: &str, fresh: &[Msg], pool: &mut BTreeMap<String, LedgerItem>, touched: &mut BTreeSet<String>, crops: &mut Vec<(String, Vec<u8>)>, res: &mut CheckResult) {
-    let msg = |id: Option<&str>| id.and_then(|id| fresh.iter().find(|m| m.key == id));
-    // An answer read from an image keeps the image as its proof, stored like a crop.
+    // A message id, or an attachment id ("<message key>@<n>") when the answer is inside that attachment.
+    let find = |id: Option<&str>| -> Option<(&Msg, Option<&Att>)> {
+        let id = id?;
+        if let Some(m) = fresh.iter().find(|m| m.key == id) {
+            return Some((m, None));
+        }
+        fresh.iter().find_map(|m| m.atts.iter().find(|a| a.id == id).map(|a| (m, Some(a))))
+    };
+    let msg = |id: Option<&str>| find(id).map(|(m, _)| m);
+    // An answer read from an attachment keeps that attachment as its proof: its reading, and the image stored like a crop.
     // The exact answer sentences when the agent copied them word for word; else the whole message.
-    let answer_of = |m: &Msg, quote: Option<&str>, why: &str, sure: bool, crops: &mut Vec<(String, Vec<u8>)>| {
+    let answer_of = |m: &Msg, att: Option<&Att>, quote: Option<&str>, why: &str, sure: bool, left: &str, crops: &mut Vec<(String, Vec<u8>)>| {
         let mut p = m.proof();
-        if let Some(q) = quote.map(str::trim).filter(|q| !q.is_empty() && p.quote.contains(*q)) {
+        let q = quote.map(str::trim).filter(|q| !q.is_empty());
+        let in_body = q.is_some_and(|q| p.quote.contains(q));
+        if let Some(q) = q.filter(|_| in_body) {
             p.quote = q.to_string();
         }
-        if let Some((path, t)) = &m.att {
-            if t.starts_with("image/") {
-                if let Some(png) = std::fs::read(path).ok().and_then(figma::as_png) {
-                    let cid = format!("c{}", hex(&m.key, 40));
-                    save_crop(&job.data_dir, &cid, &png);
-                    if !crops.iter().any(|(c, _)| *c == cid) {
-                        crops.push((cid.clone(), png));
-                    }
-                    p.crop = Some(cid);
+        // Which attachment: the one the agent named, else the one whose text holds the quoted answer, else (when the
+        // answer is not in the body) the first one read.
+        let att = att
+            .or_else(|| q.and_then(|q| m.atts.iter().find(|a| a.reading.as_ref().is_some_and(|r| squash(&r.text).contains(&squash(q))))))
+            .or_else(|| m.atts.iter().find(|a| a.reading.is_some()).filter(|_| !in_body));
+        p.attachment = None;
+        if let Some(a) = att {
+            p.attachment = a.reading.clone();
+            if let Some(png) = a.is_image().then(|| image_png(&a.path)).flatten() {
+                let cid = format!("c{}", hex(&a.id, 40));
+                save_crop(&job.data_dir, &cid, &png);
+                if !crops.iter().any(|(c, _)| *c == cid) {
+                    crops.push((cid.clone(), png));
                 }
+                p.crop = Some(cid);
             }
         }
-        LedgerAnswer { proof: p, why: cut(why, MAX_WHY), sure }
+        LedgerAnswer { proof: p, why: cut(why, MAX_WHY), sure, left: cut(left, MAX_WHY) }
     };
     for l in out["links"].as_array().into_iter().flatten() {
         let Some(id) = l["askId"].as_str().map(String::from) else { continue };
@@ -961,17 +1094,20 @@ fn apply_links(out: &Value, board: &Board, job: &CheckJob, model: &str, fresh: &
         let before = it.clone();
         let is_new = !board.ledger.contains_key(&id);
         let mut flags: Vec<LedgerFlag> = l["flags"].as_array().into_iter().flatten().filter_map(|f| serde_json::from_value::<LedgerFlag>(f.clone()).ok()).filter(|f| MODEL_FLAGS.contains(f)).collect();
-        let ans = msg(l["answerMessageId"].as_str()).filter(|m| it.ask.at.is_empty() || m.at > it.ask.at);
+        let ans = find(l["answerMessageId"].as_str()).filter(|(m, _)| it.ask.at.is_empty() || m.at > it.ask.at);
         let why = l["why"].as_str().unwrap_or("");
+        // What a partial answer leaves open; the reason stands in when the agent left it empty.
+        let left = l["left"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(why);
         let sure = l["sure"].as_bool().unwrap_or(false) && !flags.iter().any(|f| matches!(f, LedgerFlag::Ambiguous | LedgerFlag::Conflict | LedgerFlag::Partial));
         match (l["state"].as_str(), ans) {
-            (Some("answered"), Some(m)) if !flags.contains(&LedgerFlag::Partial) => {
+            (Some("answered"), Some((m, a))) if !flags.contains(&LedgerFlag::Partial) => {
                 it.state = LedgerState::Answered;
-                it.answer = Some(answer_of(m, l["answerQuote"].as_str(), why, sure, crops));
+                it.answer = Some(answer_of(m, a, l["answerQuote"].as_str(), why, sure, "", crops));
             }
-            (_, Some(m)) if flags.contains(&LedgerFlag::Partial) => {
+            // Answers only part: the item stays open for the part that is left, which it shows.
+            (_, Some((m, a))) if flags.contains(&LedgerFlag::Partial) => {
                 it.state = LedgerState::Open;
-                it.answer = Some(answer_of(m, l["answerQuote"].as_str(), why, false, crops));
+                it.answer = Some(answer_of(m, a, l["answerQuote"].as_str(), why, false, left, crops));
             }
             _ if is_new => {
                 flags.retain(|f| matches!(f, LedgerFlag::Duplicate | LedgerFlag::Mismatch));
@@ -998,7 +1134,7 @@ fn apply_links(out: &Value, board: &Board, job: &CheckJob, model: &str, fresh: &
             _ => flags.retain(|f| *f != LedgerFlag::Reversed),
         }
         // The other side of a conflict, shown beside the answer.
-        let others: Vec<&Msg> = l["conflictWith"].as_array().into_iter().flatten().filter_map(|v| msg(v.as_str())).filter(|m| ans.is_some_and(|a| a.key != m.key)).collect();
+        let others: Vec<&Msg> = l["conflictWith"].as_array().into_iter().flatten().filter_map(|v| msg(v.as_str())).filter(|m| ans.is_some_and(|(a, _)| a.key != m.key)).collect();
         if flags.contains(&LedgerFlag::Conflict) && others.is_empty() {
             flags.retain(|f| *f != LedgerFlag::Conflict);
         }
@@ -1030,7 +1166,7 @@ fn apply_links(out: &Value, board: &Board, job: &CheckJob, model: &str, fresh: &
             }
         }
         // Model flags replace the old model flags; plain-code flags are set later.
-        let mut all: Vec<LedgerFlag> = it.flags.iter().copied().filter(|f| PLAIN_FLAGS.contains(f) && !(*f == LedgerFlag::Mismatch && !id.starts_with("qm"))).collect();
+        let mut all: Vec<LedgerFlag> = it.flags.iter().copied().filter(|f| PLAIN_FLAGS.contains(f) && !(*f == LedgerFlag::Mismatch && !is_plain_record(&id))).collect();
         all.extend(flags);
         it.flags = all;
         if it != before {
@@ -1134,6 +1270,7 @@ impl CollabCore {
             target: model.as_ref().map(|m| self.agent_target(m)),
             figma: self.direct_session(ContextSource::Figma),
             notion: self.direct_session(ContextSource::Notion),
+            linear: self.direct_session(ContextSource::Linear).filter(|_| self.context_auth.get("linear").is_some_and(|a| a.access_token().is_some())),
             local,
             started: self.questions.jobs_started.clone(),
             threads: self.questions.job_threads.clone(),
@@ -1162,12 +1299,15 @@ impl CollabCore {
         if let Some(a) = res.notion_auth {
             self.context_auth.insert("notion".into(), a);
         }
+        if let Some(a) = res.linear_auth {
+            self.context_auth.insert("linear".into(), a);
+        }
         let _ = store::write(&self.cfg.data_dir, "context-auth.json", &self.context_auth);
         self.questions.error = (!res.errors.is_empty()).then(|| res.errors.join(" "));
         for chunk in res.items.chunks(PUT_BATCH) {
             self.send(Op::LedgerPut { items: chunk.to_vec(), remove: vec![] }, cx);
         }
-        // Conflicts go to the board owner as an ask on the root card.
+        // Conflicts and duplicate pages go to the board owner as an ask on the root card.
         let owner = self.board.as_ref().and_then(|b| b.owner_id.clone()).filter(|o| o != self.my_id());
         let mut local = res.local;
         for (id, note) in res.raise {
@@ -1258,10 +1398,11 @@ impl CollabCore {
             proof: Proof { quote: cut(text, MAX_QUOTE), author: self.name_of(self.my_id()), at: t3::now_iso(), url: String::new(), source: ProofSource::Manual, attachment: None, frame_id: None, crop: None },
             why,
             sure: true,
+            left: String::new(),
         }
     }
 
-    fn log_item_decision(&mut self, item: &LedgerItem, text: &str, why: &str, target: DecisionTarget, cx: &mut Context<Self>) -> Option<String> {
+    fn log_item_decision(&mut self, item: &LedgerItem, text: &str, why: &str, target: DecisionTarget, at: String, cx: &mut Context<Self>) -> Option<String> {
         let decision = Decision {
             id: uuid::Uuid::new_v4().to_string(),
             proposal_id: None,
@@ -1272,7 +1413,7 @@ impl CollabCore {
             outcome: DecisionOutcome::Logged,
             target: Some(target),
             possibly_reversed_by: None,
-            at: t3::now_iso(),
+            at,
         };
         let id = decision.id.clone();
         self.send(Op::DecisionAdd { decision }, cx).then_some(id)
@@ -1286,9 +1427,10 @@ impl CollabCore {
         }
         let Some(mut item) = self.item(&id) else { return };
         let who = self.name_of(self.my_id());
-        let Some(did) = self.log_item_decision(&item, &text, &format!("Logged by hand by {who}"), DecisionTarget { kind: "ledger".into(), id: id.clone() }, cx) else { return };
+        let answer = self.manual_answer(&text, format!("Settled by a decision that {who} logged by hand."));
+        let Some(did) = self.log_item_decision(&item, &text, &format!("Logged by hand by {who}"), DecisionTarget { kind: "ledger".into(), id: id.clone() }, answer.proof.at.clone(), cx) else { return };
         item.state = LedgerState::Superseded;
-        item.answer = Some(self.manual_answer(&text, format!("Settled by a decision that {who} logged by hand.")));
+        item.answer = Some(answer);
         item.decision_id = Some(did);
         self.put_items(vec![item], cx);
         self.questions.form = None;
@@ -1304,9 +1446,10 @@ impl CollabCore {
         let Some(mut item) = self.item(&id) else { return };
         let title = page_title(self.board.as_ref(), &page).unwrap_or_else(|| page.clone());
         let text = format!("Main copy: \"{title}\"");
-        let Some(did) = self.log_item_decision(&item, &text, "Picked as the main copy of two near-duplicate pages", DecisionTarget { kind: "page".into(), id: page.clone() }, cx) else { return };
+        let answer = self.manual_answer(&text, format!("Picked by {}, the board owner.", self.name_of(self.my_id())));
+        let Some(did) = self.log_item_decision(&item, &text, "Picked as the main copy of two near-duplicate pages", DecisionTarget { kind: "page".into(), id: page.clone() }, answer.proof.at.clone(), cx) else { return };
         item.state = LedgerState::Superseded;
-        item.answer = Some(self.manual_answer(&text, format!("Picked by {}, the board owner.", self.name_of(self.my_id()))));
+        item.answer = Some(answer);
         item.decision_id = Some(did);
         self.put_items(vec![item], cx);
         cx.notify();
@@ -1428,7 +1571,12 @@ impl CollabCore {
         });
         let Some((_, r)) = key else { return self.toast("Only the member who added this email can read it again", cx) };
         let mkey = format!("email:{}", r.message_id);
-        let Some(path) = local.atts.get(&mkey).cloned() else { return self.toast("The attachment file is not on this computer", cx) };
+        // The attachment the proof shows (its picture is named after it), else the message's first one.
+        let p = if answer_side { &item.answer.as_ref().unwrap().proof } else { &item.ask };
+        let mine: Vec<(&String, &String)> = local.atts.iter().filter(|(k, _)| k.strip_prefix(mkey.as_str()).is_some_and(|r| r.starts_with('@'))).collect();
+        let Some((att_id, path)) = mine.iter().find(|(k, _)| p.crop.as_deref() == Some(format!("c{}", hex(k, 40)).as_str())).or(mine.first()).map(|(k, v)| ((*k).clone(), (*v).clone())) else {
+            return self.toast("The attachment file is not on this computer", cx);
+        };
         let target = self.agent_target(&model);
         let t3 = self.t3.clone();
         let (started, threads) = (self.questions.jobs_started.clone(), self.questions.job_threads.clone());
@@ -1440,8 +1588,9 @@ impl CollabCore {
             let cancel = AtomicBool::new(false);
             let runner = JobRunner { t3: &t3, target: &target, cancel: &cancel, started, threads };
             let ext = if path.ends_with(".pdf") { "application/pdf" } else { "image/png" };
-            let mut msgs = vec![Msg { key: mkey, text: p.quote.clone(), author: p.author.clone(), at: p.at.clone(), source: Some(ProofSource::Email), att: Some((PathBuf::from(path), ext.into())), ..Default::default() }];
-            collect(&runner, &mut msgs).map(|_| msgs.remove(0).reading)
+            let att = Att { id: att_id, path: PathBuf::from(path), mime: ext.into(), name: String::new(), reading: None };
+            let mut msgs = vec![Msg { key: mkey, text: p.quote.clone(), author: p.author.clone(), at: p.at.clone(), source: Some(ProofSource::Email), atts: vec![att], ..Default::default() }];
+            collect(&runner, &mut msgs).map(|_| msgs.remove(0).atts.remove(0).reading)
         });
         cx.spawn(async move |this, cx| {
             let res = task.await;
@@ -1529,6 +1678,9 @@ impl CollabCore {
             "filter": { "state": self.questions.state_filter.map(Shown::key), "source": self.questions.source_filter.map(source_word) },
             "byCard": by_card, "lastThreadMessage": self.questions.last_thread_message, "lastAskNote": self.questions.last_ask_note, "reading": self.questions.reading,
             "model": self.map_model().map(|m| format!("{}/{}", m.instance_id, m.model)),
+            "attachments": self.questions.local.readings.iter().map(|(id, r)| json!({ "id": id, "file": self.questions.local.atts.contains_key(id), "text": r.text, "summary": r.summary })).collect::<Vec<_>>(),
+            "leftMembers": board.left.iter().filter_map(|id| board.members.get(id).map(|m| m.name.clone())).collect::<Vec<_>>(),
+            "linearConnected": self.context_auth.get("linear").is_some_and(|a| a.access_token().is_some()),
         })
     }
 }
@@ -1544,3 +1696,130 @@ pub fn page_item<'a>(board: &'a Board, page: &str) -> Option<&'a MapItem> {
     board.maps.get(map)?.items.get(item)
 }
 
+
+// ---------- Linear tickets against the design (plain code) ----------
+
+/// A Linear issue, as far as the ledger needs it.
+#[derive(Clone, Debug, Default)]
+struct Ticket {
+    key: String,
+    title: String,
+    url: String,
+    status: String,
+    done: bool,
+    created: String,
+    closed: String,
+    /// Figma frames it links to: (file key, node id as "1:10").
+    frames: Vec<(String, String)>,
+}
+
+/// The Figma frames a text or link names: "figma.com/design/<key>/...?node-id=1-10".
+fn figma_frames(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for part in text.split("https://").skip(1) {
+        let url = format!("https://{}", part.split(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '<' | '>')).next().unwrap_or(""));
+        let Some(key) = figma::file_key(&url) else { continue };
+        let node = url.split(['?', '&']).find_map(|q| q.strip_prefix("node-id=")).map(|n| n.split('#').next().unwrap_or(n).replace("%3A", ":").replace('-', ":"));
+        if let Some(node) = node.filter(|n| !n.is_empty()) {
+            if !out.contains(&(key.clone(), node.clone())) {
+                out.push((key, node));
+            }
+        }
+    }
+    out
+}
+
+/// Issues from the Linear MCP server (`list_issues`), newest change first.
+fn linear_tickets(mcp: &mut McpSession) -> Result<Vec<Ticket>, McpError> {
+    let v = mcp_json(&mcp.call_tool("list_issues", json!({ "limit": 100, "orderBy": "updatedAt" }))?);
+    let list = match &v {
+        Value::Array(a) => a.clone(),
+        v => v["issues"].as_array().or_else(|| v["nodes"].as_array()).or_else(|| v["results"].as_array()).cloned().unwrap_or_default(),
+    };
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+    Ok(list
+        .iter()
+        .map(|i| {
+            let state = &i["state"];
+            let status = state["name"].as_str().or_else(|| state.as_str()).or_else(|| i["status"].as_str()).unwrap_or("").to_string();
+            let kind = state["type"].as_str().unwrap_or("");
+            let completed = s(&i["completedAt"]);
+            let done = !completed.is_empty() || kind == "completed" || matches!(status.to_lowercase().as_str(), "done" | "completed");
+            let links = match &i["attachments"] {
+                Value::Array(a) => a.clone(),
+                v => v["nodes"].as_array().cloned().unwrap_or_default(),
+            };
+            let mut text = s(&i["description"]);
+            for l in &links {
+                text.push(' ');
+                text.push_str(l["url"].as_str().unwrap_or(""));
+            }
+            Ticket {
+                key: i["identifier"].as_str().or_else(|| i["id"].as_str()).unwrap_or("").to_string(),
+                title: s(&i["title"]),
+                url: s(&i["url"]),
+                status,
+                done,
+                created: norm_at(&s(&i["createdAt"])),
+                closed: norm_at(&if completed.is_empty() { s(&i["updatedAt"]) } else { completed }),
+                frames: figma_frames(&text),
+            }
+        })
+        .filter(|t| !t.key.is_empty())
+        .collect())
+}
+
+/// When the design of a frame last changed, as far as the board saw it: the refresh that changed it, or None when it
+/// has not changed since the map was built.
+fn frame_changed(map: &ContextMap, frame: &MapItem) -> Option<String> {
+    let built = map.items.values().map(|i| i.ingested.at.as_str()).min()?;
+    (frame.ingested.at.as_str() > built).then(|| frame.ingested.at.clone())
+}
+
+/// Section 11 row 5: a ticket closed while its frame still shows the old design, or the design changed while its ticket
+/// is still open. One record per ticket, region and kind, on the region and its branch, with both links. A record whose
+/// ticket and design agree again is settled.
+fn ticket_records(board: &Board, tickets: &[Ticket], me: &str, pool: &mut BTreeMap<String, LedgerItem>, touched: &mut BTreeSet<String>) {
+    let mut live: BTreeSet<String> = BTreeSet::new();
+    for t in tickets {
+        for r in board.regions.values() {
+            let Some(map) = board.maps.get(&r.map_id).filter(|m| m.source == MapSource::Figma) else { continue };
+            if !t.frames.iter().any(|(k, n)| figma::file_key(&map.url).as_deref() == Some(k.as_str()) && *n == r.frame_id) {
+                continue;
+            }
+            let Some(frame) = map.items.get(&r.frame_id) else { continue };
+            let changed = frame_changed(map, frame);
+            let opened = t.created.as_str();
+            let (kind, at, quote) = if t.done && changed.as_deref().is_none_or(|c| c <= opened) {
+                ("closed", t.closed.clone(), format!("{} \"{}\" was closed on {}, but the design of \"{}\" has not changed since the ticket was opened on {}.", t.key, t.title, day(&t.closed), frame.title, day(opened)))
+            } else if !t.done && let Some(c) = changed.as_deref().filter(|c| *c > opened) {
+                ("open", c.to_string(), format!("The design of \"{}\" changed on {}, but {} \"{}\" is still open ({}).", frame.title, day(c), t.key, t.title, if t.status.is_empty() { "not done" } else { &t.status }))
+            } else {
+                continue;
+            };
+            let id = format!("ql{}", hex(&format!("{}/{}/{kind}", t.key, r.id), 24));
+            live.insert(id.clone());
+            if pool.contains_key(&id) {
+                continue;
+            }
+            let ask = Proof { quote: cut(&quote, MAX_QUOTE), author: BOT.into(), at: norm_at(&at), url: safe_url(&t.url), source: ProofSource::Linear, attachment: None, frame_id: Some(r.frame_id.clone()), crop: None };
+            let mut it = new_item(id.clone(), ask, board, Some(r.id.clone()), r.card_id.iter().cloned().collect(), me, PLAIN);
+            it.flags = vec![LedgerFlag::Mismatch];
+            it.raised_by = BOT.into();
+            touched.insert(id.clone());
+            pool.insert(id, it);
+        }
+    }
+    let settled: Vec<String> = pool.values().filter(|i| is_ticket(i) && is_open(i) && !live.contains(&i.id)).map(|i| i.id.clone()).collect();
+    for id in settled {
+        let Some(it) = pool.get_mut(&id) else { continue };
+        it.state = LedgerState::Superseded;
+        it.answer = Some(LedgerAnswer {
+            proof: Proof { quote: "The ticket and the design agree now.".into(), author: BOT.into(), at: t3::now_iso(), url: it.ask.url.clone(), source: ProofSource::Linear, attachment: None, frame_id: it.ask.frame_id.clone(), crop: None },
+            why: "Checked again: the design changed after the ticket was opened, or the ticket's state changed.".into(),
+            sure: true,
+            left: String::new(),
+        });
+        touched.insert(id);
+    }
+}
