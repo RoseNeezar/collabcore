@@ -1,0 +1,89 @@
+// Files a branch changed, read with plain local git. Read-only commands only, each with a short timeout.
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_FILES: usize = 300;
+const MAX_PATH: usize = 300;
+
+/// Runs one read-only git command in `dir`. None on error, non-zero exit or timeout.
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let end = Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let s = reader.join().ok()?;
+                return status.success().then_some(s);
+            }
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// The default branch to diff against: origin's HEAD, else a local main or master.
+fn default_branch(dir: &Path) -> Option<String> {
+    if let Some(r) = git(dir, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]) {
+        return Some(r.trim().to_string());
+    }
+    ["main", "master"].into_iter().find(|b| git(dir, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{b}")]).is_some()).map(String::from)
+}
+
+/// What HEAD points at, read from the file (no git command), so a branch switch is seen between git runs.
+pub fn head_of(dir: &Path) -> Option<String> {
+    let dot = dir.join(".git");
+    let gitdir = if dot.is_dir() {
+        dot
+    } else {
+        let text = std::fs::read_to_string(&dot).ok()?;
+        let p = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+        if p.is_absolute() { p } else { dir.join(p) }
+    };
+    std::fs::read_to_string(gitdir.join("HEAD")).ok().map(|s| s.trim().to_string())
+}
+
+/// Files changed against the merge-base with the default branch, plus uncommitted and untracked ones.
+/// On the default branch itself only the working tree counts. None when `dir` is not a git work tree.
+pub fn changed_files(dir: &Path) -> Option<Vec<String>> {
+    let head = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_string();
+    let base_branch = default_branch(dir);
+    let on_default = base_branch.as_deref().is_none_or(|b| b == head || b.ends_with(&format!("/{head}")));
+    let base = match (&base_branch, on_default) {
+        (Some(b), false) => git(dir, &["merge-base", "HEAD", b]).map(|s| s.trim().to_string()).unwrap_or_else(|| "HEAD".into()),
+        _ => "HEAD".into(),
+    };
+    let mut files = BTreeSet::new();
+    let diff = git(dir, &["diff", "--name-only", &base])?;
+    let untracked = git(dir, &["ls-files", "--others", "--exclude-standard"])?;
+    for line in diff.lines().chain(untracked.lines()) {
+        let f = line.trim();
+        if !f.is_empty() && f.chars().count() <= MAX_PATH {
+            files.insert(f.to_string());
+        }
+    }
+    Some(files.into_iter().take(MAX_FILES).collect())
+}

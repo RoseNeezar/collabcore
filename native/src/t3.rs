@@ -1,5 +1,12 @@
 // T3 Code over MCP (Streamable HTTP, JSON-RPC), its OAuth sign-in, and the bridge that turns threads into card facts.
-use crate::board::{Board, Latest, MAX_PRS, MAX_TITLE, PrState, PullRequest, Run, T3Ref, ThreadCard, ThreadFacts, is_https_url};
+use crate::board::{
+    Board, ContextSource, ContextVia, Latest, MAX_PRS, MAX_TITLE, PrState, PullRequest, Run, T3Ref, ThreadCard,
+    ThreadFacts, default_title_for_url, is_https_url, url_host,
+};
+use crate::context_adapter::{
+    MAX_STORED_TEXT_CHARS, NormalizedContext, adapter_for, cap_text, cap_title, now_iso as context_now_iso,
+    sanitize_doc_kind,
+};
 use crate::store::{self, AuthState};
 use base64::Engine;
 use serde::Deserialize;
@@ -11,7 +18,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const AUTH_FILE: &str = "auth.json";
 pub const SIGN_IN_CANCELLED: &str = "sign-in cancelled";
@@ -389,6 +396,8 @@ impl SignIn {
 #[serde(rename_all = "camelCase")]
 struct Listed {
     thread_id: String,
+    #[serde(default)]
+    project_id: Option<String>,
     title: String,
     link: Option<String>,
     status: String,
@@ -401,8 +410,11 @@ struct Listed {
 pub struct MyThread {
     pub thread_id: String,
     pub environment_id: String,
+    pub project_id: Option<String>,
     pub title: String,
     pub updated_at: String,
+    /// T3 Code's raw status ("idle", "running", "waiting", ...).
+    pub status: String,
 }
 
 #[derive(Clone, Debug)]
@@ -411,7 +423,7 @@ pub struct Project {
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
 pub struct Model {
     pub instance_id: String,
     pub model: String,
@@ -484,17 +496,43 @@ struct Read {
     latest: Option<Latest>,
     pending: u64,
     prs: Vec<PullRequest>,
+    /// From the thread detail: the thread's own branch and worktree, when it has them.
+    branch: Option<String>,
+    worktree: Option<String>,
 }
+
+/// The last local git read for a card: when, in which folder, and the run state and branch it saw.
+struct FilesRead {
+    at: Instant,
+    dir: PathBuf,
+    run: String,
+    branch: String,
+    files: Vec<String>,
+}
+
+/// Git runs at most this often per card, and only when the run state or branch changed, or `FILES_STALE` passed.
+const FILES_MIN: Duration = Duration::from_secs(30);
+const FILES_STALE: Duration = Duration::from_secs(120);
 
 /// Reads this member's T3 Code threads and keeps the facts on the cards they own up to date (bridge.ts).
 #[derive(Default)]
 pub struct Bridge {
     listed: HashMap<String, Listed>,
     reads: HashMap<String, Read>,
+    /// Project id -> workspaceRoot, and when it was listed.
+    roots: HashMap<String, String>,
+    roots_at: Option<Instant>,
+    /// Card id -> its last local git read.
+    files: HashMap<String, FilesRead>,
+    /// Thread id -> "archived" or "deleted", for attached threads that left T3 Code's list.
+    pub gone: HashMap<String, &'static str>,
+    /// How long the last full thread list took, in milliseconds.
+    pub list_ms: u128,
 }
 
 impl Bridge {
     pub fn list(&mut self, t3: &T3) -> Result<Vec<MyThread>, T3Error> {
+        let started = Instant::now();
         let mut all: Vec<Listed> = Vec::new();
         let mut cursor = Value::from(0);
         while !cursor.is_null() {
@@ -508,24 +546,47 @@ impl Bridge {
                 Some(MyThread {
                     thread_id: t.thread_id.clone(),
                     environment_id: environment_of(t.link.as_deref())?,
+                    project_id: t.project_id.clone(),
                     title: t.title.clone(),
                     updated_at: t.updated_at.clone(),
+                    status: t.status.clone(),
                 })
             })
             .collect();
         threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        self.list_ms = started.elapsed().as_millis();
         self.listed = all.into_iter().map(|t| (t.thread_id.clone(), t)).collect();
         Ok(threads)
     }
 
-    /// Facts for the cards `me` owns whose facts changed (or whose heartbeat is due).
+    /// Facts for the cards `me` drives whose facts changed (or whose heartbeat is due).
     pub fn patches(&mut self, t3: &T3, board: &Board, me: &str) -> Result<Vec<(String, ThreadFacts)>, T3Error> {
         let mut out = Vec::new();
         for card in board.cards.values().filter_map(ThreadCard::from_json) {
-            let Some(r) = card.t3.as_ref().filter(|_| card.owner_id == me) else { continue };
-            // Gone from T3 Code: keep the last facts.
-            let Some(thread) = self.listed.get(&r.thread_id).cloned() else { continue };
-            let facts = self.facts_for(t3, &thread)?;
+            let Some(r) = card.t3.as_ref().filter(|_| card.driver() == me) else { continue };
+            // Gone from T3 Code: keep the last facts, and read once whether it was archived or deleted.
+            let Some(thread) = self.listed.get(&r.thread_id).cloned() else {
+                if !self.gone.contains_key(&r.thread_id) {
+                    match t3.call("t3_thread_read", json!({"threadId": r.thread_id, "limit": 1})) {
+                        Ok(v) if v["thread"]["archived"] == true => {
+                            self.gone.insert(r.thread_id.clone(), "archived");
+                        }
+                        Ok(v) if v["thread"].is_object() => {}
+                        Ok(_) => {
+                            self.gone.insert(r.thread_id.clone(), "deleted");
+                        }
+                        Err(T3Error::NeedsAuth) => return Err(T3Error::NeedsAuth),
+                        Err(_) if t3.connected() => {
+                            self.gone.insert(r.thread_id.clone(), "deleted");
+                        }
+                        Err(_) => {}
+                    }
+                }
+                continue;
+            };
+            self.gone.remove(&r.thread_id);
+            let mut facts = self.facts_for(t3, &thread)?;
+            facts.files = self.files_for(t3, &card.id, &thread);
             let due = match &card.facts {
                 None => true,
                 Some(prev) => {
@@ -556,21 +617,75 @@ impl Bridge {
                         Some("closed") => PrState::Closed,
                         _ => PrState::Open,
                     };
+                    let number = x["number"].as_u64().unwrap_or(0);
                     prs.push(PullRequest {
-                        number: x["number"].as_u64().unwrap_or(0),
+                        number,
                         url: url.into(),
                         title: x["title"].as_str().map(|t| t.chars().take(MAX_TITLE).collect()),
                         state,
                         review: None,
+                        files: vec![],
                     });
                 }
             }
             let items = r["items"].as_array().cloned().unwrap_or_default();
-            let read = Read { key, latest: latest_of(&items), pending: r["thread"]["pendingRequestCount"].as_u64().unwrap_or(0), prs };
+            let text = |k: &str| r["thread"][k].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
+            let read = Read { key, latest: latest_of(&items), pending: r["thread"]["pendingRequestCount"].as_u64().unwrap_or(0), prs, branch: text("branch"), worktree: text("worktreePath") };
             self.reads.insert(thread.thread_id.clone(), read);
         }
         let read = &self.reads[&thread.thread_id];
-        Ok(ThreadFacts { run: run_of(&thread.status), pending_requests: read.pending, pull_requests: read.prs.clone(), latest: read.latest.clone(), seen_at: now_iso() })
+        Ok(ThreadFacts { run: run_of(&thread.status), pending_requests: read.pending, pull_requests: read.prs.clone(), latest: read.latest.clone(), seen_at: now_iso(), files: vec![] })
+    }
+
+    /// Files the card's branch changed, read with local git in the thread's worktree (else the project's root).
+    /// The test build may point a card at a folder instead (`COLLABCORE_TEST_WORKTREES`, a JSON file of card id -> path).
+    fn files_for(&mut self, t3: &T3, card_id: &str, thread: &Listed) -> Vec<String> {
+        let Some(read) = self.reads.get(&thread.thread_id) else { return vec![] };
+        let (thread_branch, worktree) = (read.branch.clone(), read.worktree.clone());
+        let dir = match test_worktree(card_id).or_else(|| worktree.map(PathBuf::from)) {
+            Some(d) => d,
+            None => {
+                let Some(project) = thread.project_id.clone() else { return vec![] };
+                if !self.roots.contains_key(&project) && self.roots_at.is_none_or(|t| t.elapsed() >= FILES_STALE) {
+                    self.roots_at = Some(Instant::now());
+                    if let Ok(p) = t3.call("t3_project_list", json!({"limit": 100})) {
+                        for x in p["projects"].as_array().into_iter().flatten() {
+                            if let (Some(id), Some(root)) = (x["id"].as_str(), x["workspaceRoot"].as_str()) {
+                                self.roots.insert(id.into(), root.into());
+                            }
+                        }
+                    }
+                }
+                let Some(root) = self.roots.get(&project) else { return vec![] };
+                PathBuf::from(root)
+            }
+        };
+        let branch = format!("{}|{}", thread_branch.unwrap_or_default(), crate::worktree::head_of(&dir).unwrap_or_default());
+        if let Some(prev) = self.files.get(card_id) {
+            let age = prev.at.elapsed();
+            let changed = prev.run != thread.status || prev.branch != branch || prev.dir != dir;
+            if age < FILES_MIN || (!changed && age < FILES_STALE) {
+                return prev.files.clone();
+            }
+        }
+        let files = crate::worktree::changed_files(&dir).unwrap_or_default();
+        self.files.insert(card_id.into(), FilesRead { at: Instant::now(), dir, run: thread.status.clone(), branch, files: files.clone() });
+        files
+    }
+}
+
+/// Test build only: a card id -> folder map that stands in for a thread's worktree.
+fn test_worktree(card_id: &str) -> Option<PathBuf> {
+    #[cfg(feature = "automation")]
+    {
+        let file = std::env::var("COLLABCORE_TEST_WORKTREES").ok()?;
+        let map: Value = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+        map[card_id].as_str().map(PathBuf::from)
+    }
+    #[cfg(not(feature = "automation"))]
+    {
+        let _ = card_id;
+        None
     }
 }
 
@@ -619,7 +734,7 @@ pub fn launch(t3: &T3, card_id: &str, project_id: &str, title: &str, message: &s
             .map(|t| t.environment_id)
             .ok_or(T3Error::Failed("T3 Code started the thread but didn't say where it lives".into()))?,
     };
-    let facts = ThreadFacts { run: run_of(r["status"].as_str().unwrap_or("idle")), pending_requests: 0, pull_requests: vec![], latest: None, seen_at: now_iso() };
+    let facts = ThreadFacts { run: run_of(r["status"].as_str().unwrap_or("idle")), pending_requests: 0, pull_requests: vec![], latest: None, seen_at: now_iso(), files: vec![] };
     Ok((T3Ref { environment_id, thread_id }, facts))
 }
 
@@ -659,6 +774,501 @@ pub fn send_message(t3: &T3, thread_id: &str, message: &str, client_request_id: 
         }),
     )?;
     Ok(())
+}
+
+/// Which T3 Code agent (provider instance + model + optional project) should perform a context fetch.
+#[derive(Clone, Debug)]
+pub struct AgentTarget {
+    pub provider_instance_id: String,
+    pub model: String,
+    pub project_id: Option<String>,
+    pub display_name: String,
+}
+
+/// Plain human-friendly name for a T3 Code provider instance (no internal IDs in UI copy).
+pub fn agent_display_name(instance_id: &str) -> String {
+    let lower = instance_id.trim().to_ascii_lowercase();
+    if lower.starts_with("claude") {
+        "Claude".into()
+    } else if lower.starts_with("codex") || lower.starts_with("openai") || lower.starts_with("chatgpt") {
+        "ChatGPT".into()
+    } else if lower.starts_with("antigravity") || lower.starts_with("gemini") {
+        "Gemini".into()
+    } else if lower.starts_with("cursor") {
+        "Cursor".into()
+    } else if lower.is_empty() {
+        "Your agent".into()
+    } else {
+        let mut chars = instance_id.trim().chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+            None => "Your agent".into(),
+        }
+    }
+}
+
+/// Reads an existing T3 Code thread's agent configuration (`providerInstanceId`, `model`, `projectId`)
+/// via `t3_thread_read` so CollabCore can fetch context using the card's exact agent.
+pub fn thread_agent_target(t3: &T3, thread_id: &str) -> Result<AgentTarget, T3Error> {
+    let r = t3.call("t3_thread_read", json!({ "threadId": thread_id, "limit": 1 }))?;
+    let thread = &r["thread"];
+    let provider_instance_id = thread["providerInstanceId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| T3Error::Failed("Couldn't tell which agent this thread uses".into()))?
+        .to_string();
+    let model = thread["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| T3Error::Failed("Couldn't tell which model this thread uses".into()))?
+        .to_string();
+    let project_id = thread["projectId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let display_name = agent_display_name(&provider_instance_id);
+    Ok(AgentTarget { provider_instance_id, model, project_id, display_name })
+}
+
+pub fn archive_thread(t3: &T3, thread_id: &str) {
+    let _ = t3.call("t3_thread_organize", json!({ "threadId": thread_id, "action": "archive" }));
+}
+
+pub fn interrupt_thread(t3: &T3, thread_id: &str) {
+    let _ = t3.call("t3_thread_interrupt", json!({ "threadId": thread_id, "stop": true }));
+}
+
+#[derive(Clone, Debug)]
+pub enum AgentFetchOutcome {
+    Fetched {
+        doc: NormalizedContext,
+        agent_name: String,
+        #[allow(dead_code)]
+        connector_name: Option<String>,
+    },
+    NoConnector {
+        connector_name: String,
+        agent_name: String,
+    },
+    AuthRequired {
+        connector_name: String,
+        agent_name: String,
+    },
+    ApprovalNeeded {
+        agent_name: String,
+    },
+    Failed {
+        agent_name: String,
+        reason: String,
+    },
+    Cancelled,
+}
+
+fn default_connector_name(url: &str, source: ContextSource) -> String {
+    match source {
+        ContextSource::Notion => "Notion".into(),
+        ContextSource::GoogleDrive => "Google Drive".into(),
+        ContextSource::Figma => "Figma".into(),
+        ContextSource::Slack => "Slack".into(),
+        ContextSource::Github => "GitHub".into(),
+        ContextSource::Link => url_host(url)
+            .map(|h| h.strip_prefix("www.").unwrap_or(&h).to_string())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "this site".into()),
+    }
+}
+
+/// Ensures an ephemeral fetcher thread is always interrupted (if needed) and archived on exit.
+struct EphemeralThreadGuard<'a> {
+    t3: &'a T3,
+    thread_id: String,
+    stop_first: bool,
+}
+
+impl Drop for EphemeralThreadGuard<'_> {
+    fn drop(&mut self) {
+        if self.stop_first {
+            interrupt_thread(self.t3, &self.thread_id);
+        }
+        archive_thread(self.t3, &self.thread_id);
+    }
+}
+
+fn is_meta_or_non_connector_tool(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "toolsearch"
+            | "tool_search"
+            | "mcp__t3-code__tool_search"
+            | "mcp__t3_code__tool_search"
+            | "t3_submit_output"
+            | "mcp__t3-code__t3_submit_output"
+            | "mcp__t3_code__t3_submit_output"
+            | "bash"
+            | "websearch"
+            | "web_search"
+            | "search_web"
+            | "read"
+            | "read_file"
+            | "glob"
+            | "grep"
+    )
+}
+
+/// Verifies via T3 Code's `t3_thread_read(view: "activity")` timeline that the agent actually invoked
+/// at least one real external/MCP tool (not only ToolSearch / t3_submit_output / shell).
+fn activity_called_connector_tool(items: &[Value]) -> bool {
+    for item in items {
+        if item["type"].as_str() != Some("dynamic_tool") {
+            continue;
+        }
+        if item["status"].as_str() != Some("completed") {
+            continue;
+        }
+        let Some(raw) = item["text"].as_str() else { continue };
+        let Ok(parsed) = serde_json::from_str::<Value>(raw) else { continue };
+        let tool_name = parsed["toolName"].as_str().unwrap_or("");
+        if !is_meta_or_non_connector_tool(tool_name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_json_object_from_text(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+        && v.is_object()
+    {
+        return Some(v);
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<Value>(&trimmed[start..=end]).ok().filter(Value::is_object)
+}
+
+fn first_error_text(items: &[Value]) -> Option<String> {
+    items
+        .iter()
+        .rev()
+        .find(|i| i["type"].as_str() == Some("error"))
+        .and_then(|i| i["text"].as_str().or_else(|| i["title"].as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.lines().next().unwrap_or(s).chars().take(160).collect())
+}
+
+/// Fetches a pasted link's real content through the card's T3 Code agent using whatever MCP connectors
+/// that agent already has enabled. Runs in a short-lived ephemeral thread (with T3 Code's `outputSchema`
+/// + `t3_thread_wait`), verifies an actual connector tool ran via `t3_thread_read(view: "activity")`,
+/// and always archives the helper thread via `t3_thread_organize` so the card's own chat stays clean.
+/// One structured job for the user's own agent, run in a helper thread that is archived on every exit.
+pub struct AgentJob<'a> {
+    /// Thread title in T3 Code.
+    pub title: &'a str,
+    pub prompt: &'a str,
+    /// JSON schema of the output; T3 Code checks the agent's `t3_submit_output` against it.
+    pub schema: &'a Value,
+    pub deadline: Duration,
+    /// When true, an output with status "ok" counts only if the agent really called a connector tool.
+    pub require_connector: bool,
+    pub request_key: &'a str,
+    /// PNG images (file name, bytes) sent as real attachments with the prompt, at most 8.
+    pub images: &'a [(String, Vec<u8>)],
+}
+
+/// Uploads one PNG to T3 Code and returns the attachment entry for a launch or a send.
+pub fn upload_image(t3: &T3, name: &str, bytes: &[u8]) -> Result<Value, T3Error> {
+    let prep = t3.call(
+        "t3_attachment_prepare_upload",
+        json!({ "upload": { "type": "image", "name": name, "mimeType": "image/png", "sizeBytes": bytes.len() } }),
+    )?;
+    let id = prep["attachmentId"].as_str().ok_or_else(|| T3Error::Failed("T3 Code gave no attachment id".into()))?;
+    let url = prep["uploadUrl"]
+        .as_str()
+        .map(String::from)
+        .or_else(|| prep["relativeUrl"].as_str().map(|r| format!("{}{}", t3.origin, r)))
+        .ok_or_else(|| T3Error::Failed("T3 Code gave no upload address".into()))?;
+    let res = t3.agent.post(&url).header("Content-Type", "image/png").send(bytes).map_err(|e| T3Error::Failed(format!("Image upload failed: {e}")))?;
+    if !res.status().is_success() {
+        return Err(T3Error::Failed(format!("Image upload failed (HTTP {})", res.status().as_u16())));
+    }
+    Ok(json!({ "type": "image", "id": id, "name": name, "mimeType": "image/png", "sizeBytes": bytes.len() }))
+}
+
+/// Sends images with a message into an existing thread, as real attachments.
+pub fn send_images(t3: &T3, thread_id: &str, message: &str, images: &[(String, Vec<u8>)]) -> Result<(), T3Error> {
+    let attachments = images.iter().take(8).map(|(n, b)| upload_image(t3, n, b)).collect::<Result<Vec<_>, _>>()?;
+    t3.call("t3_thread_send_attachments", json!({ "threadId": thread_id, "message": message, "attachments": attachments }))?;
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum AgentJobOutcome {
+    /// The parsed output object.
+    Output(Value),
+    /// The output said "ok" but no connector tool ran.
+    NoConnectorProof,
+    ApprovalNeeded,
+    Failed(String),
+    Cancelled,
+}
+
+/// Starts a helper thread on `target`, waits for its structured output, checks the proof and archives the thread.
+/// `on_thread` gets the helper thread id as soon as it exists.
+pub fn run_agent_job(
+    t3: &T3,
+    target: &AgentTarget,
+    job: &AgentJob,
+    cancel: &AtomicBool,
+    on_thread: &mut dyn FnMut(&str),
+) -> Result<AgentJobOutcome, T3Error> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(AgentJobOutcome::Cancelled);
+    }
+    let mut launch_args = json!({
+        "title": cap_title(job.title),
+        "modelSelection": {
+            "instanceId": target.provider_instance_id,
+            "model": target.model,
+        },
+        "message": job.prompt,
+        "outputSchema": job.schema,
+        "clientRequestId": job.request_key,
+    });
+    if let Some(pid) = target.project_id.as_deref().filter(|s| !s.is_empty()) {
+        launch_args["projectId"] = json!(pid);
+        launch_args["workspaceStrategy"] = json!({ "type": "root" });
+    } else {
+        launch_args["scratch"] = json!(true);
+    }
+    if !job.images.is_empty() {
+        let attachments = job.images.iter().take(8).map(|(n, b)| upload_image(t3, n, b)).collect::<Result<Vec<_>, _>>()?;
+        launch_args["attachments"] = json!(attachments);
+    }
+
+    let launched = t3.call("t3_thread_launch", launch_args)?;
+    let thread_id = launched["threadId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| T3Error::Failed("T3 Code didn't start the helper thread".into()))?
+        .to_string();
+    on_thread(&thread_id);
+
+    let mut guard = EphemeralThreadGuard { t3, thread_id: thread_id.clone(), stop_first: true };
+
+    let deadline = Instant::now() + job.deadline;
+    let mut output_val: Option<Value> = None;
+    let mut final_status;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(AgentJobOutcome::Cancelled);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(AgentJobOutcome::Failed("Timed out waiting for a reply".into()));
+        }
+        let step_ms = remaining.as_millis().min(8_000) as u64;
+        let waited = t3.call(
+            "t3_thread_wait",
+            json!({
+                "threadId": thread_id,
+                "timeoutMs": step_ms.max(1_000),
+                "untilOutput": true,
+            }),
+        )?;
+        final_status = waited["status"].as_str().unwrap_or_default().to_string();
+        if let Some(out) = waited.get("output").filter(|v| v.is_object()) {
+            output_val = Some(out.clone());
+            guard.stop_first = false;
+            break;
+        }
+        let timed_out = waited["timedOut"].as_bool().unwrap_or(false);
+        let terminal = matches!(
+            final_status.as_str(),
+            "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back"
+        ) || (final_status == "idle" && !timed_out);
+        if terminal {
+            guard.stop_first = false;
+            break;
+        }
+        if timed_out
+            && let Ok(peek) = t3.call("t3_thread_read", json!({ "threadId": thread_id, "limit": 1 }))
+            && peek["thread"]["pendingRequestCount"].as_u64().unwrap_or(0) > 0
+        {
+            return Ok(AgentJobOutcome::ApprovalNeeded);
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(AgentJobOutcome::Cancelled);
+    }
+
+    // Always read activity so we can (a) verify a real connector tool ran when status == "ok",
+    // (b) extract real provider errors on failed runs, and (c) fall back to JSON in assistant text.
+    let activity = t3
+        .call(
+            "t3_thread_read",
+            json!({ "threadId": thread_id, "view": "activity", "limit": 50, "maxCharsPerItem": 20000 }),
+        )
+        .ok();
+    let items: Vec<Value> = activity
+        .as_ref()
+        .and_then(|r| r["items"].as_array().cloned())
+        .unwrap_or_default();
+
+    if output_val.is_none() {
+        if final_status == "failed" {
+            return Ok(AgentJobOutcome::Failed(first_error_text(&items).unwrap_or_else(|| "Agent run failed".into())));
+        }
+        output_val = items
+            .iter()
+            .rev()
+            .filter(|i| i["type"].as_str() == Some("assistant_message"))
+            .find_map(|i| i["text"].as_str().and_then(extract_json_object_from_text));
+    }
+
+    let Some(obj) = output_val else {
+        return Ok(AgentJobOutcome::Failed(first_error_text(&items).unwrap_or_else(|| "No structured reply returned".into())));
+    };
+    let ok = obj["status"].as_str().map(|s| s.trim().eq_ignore_ascii_case("ok")).unwrap_or(false);
+    if job.require_connector && ok && !activity_called_connector_tool(&items) {
+        // Hard anti-hallucination guard: never accept content when no connector tool ran.
+        return Ok(AgentJobOutcome::NoConnectorProof);
+    }
+    Ok(AgentJobOutcome::Output(obj))
+}
+
+pub fn fetch_context_via_agent(
+    t3: &T3,
+    target: &AgentTarget,
+    url: &str,
+    fallback_title: Option<&str>,
+    request_key: &str,
+    cancel: &AtomicBool,
+) -> Result<AgentFetchOutcome, T3Error> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(AgentFetchOutcome::Cancelled);
+    }
+    let source = ContextSource::from_url(url);
+    let adapter = adapter_for(source);
+    let fallback_connector = default_connector_name(url, source);
+    let agent_name = target.display_name.clone();
+
+    let prompt = format!(
+        "You are reading an external link to attach as context on a CollabCore card.\n\
+         URL: {url}\n\
+         Source: {}\n\n\
+         Rules:\n\
+         1. Check your available MCP tools and connectors (for example Figma, Google Drive, Notion, Slack, GitHub, Linear, Claude Docs, Context7, T3 Code's issue/PR readers, or any other MCP connector matching this URL or service).\n\
+         2. If you have an MCP tool or connector that can read this URL or its documentation, call it now to fetch the real content.\n\
+            - Return status \"ok\" ONLY if a connector/MCP tool actually returned real content for this URL.\n\
+            - Put the document's real title in `title`, a short kind word (like \"design\", \"doc\", \"folder\", \"page\", \"issue\", \"pr\", \"thread\", \"channel\", \"docs\") in `docKind`, the connector name in `connectorName`, and clean markdown text of the real fetched content in `text` (max 15000 chars).\n\
+         3. If you do NOT have a connector or MCP tool enabled for this service, do NOT invent, guess, or fabricate any content, and do NOT use shell/curl or web search as a substitute.\n\
+            - Return status \"no_connector\", set `connectorName` to the service name the user should switch on (e.g. \"{fallback_connector}\"), and set `reason` to one short plain sentence.\n\
+         4. If the connector exists but needs sign-in or returned an auth/permission error, return status \"auth_required\" with `connectorName` and a short plain `reason`.\n\
+         5. If the connector ran but the item was not found or failed, return status \"not_found\" or \"error\" with `connectorName` and a short plain `reason`.\n\
+         6. Never fabricate content under any circumstance. Submit the result via `t3_submit_output`.",
+        source.label()
+    );
+
+    let output_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status"],
+        "properties": {
+            "status": {
+                "type": "string",
+                "enum": ["ok", "no_connector", "auth_required", "not_found", "error"]
+            },
+            "title": { "type": "string" },
+            "docKind": { "type": "string" },
+            "text": { "type": "string" },
+            "connectorName": { "type": "string" },
+            "reason": { "type": "string" }
+        }
+    });
+
+    let title = format!("Read context: {fallback_connector}");
+    let job = AgentJob {
+        title: &title,
+        prompt: &prompt,
+        schema: &output_schema,
+        deadline: Duration::from_secs(90),
+        require_connector: true,
+        request_key,
+        images: &[],
+    };
+    let obj = match run_agent_job(t3, target, &job, cancel, &mut |_| {})? {
+        AgentJobOutcome::Output(v) => v,
+        AgentJobOutcome::NoConnectorProof => {
+            return Ok(AgentFetchOutcome::NoConnector { connector_name: fallback_connector, agent_name });
+        }
+        AgentJobOutcome::ApprovalNeeded => return Ok(AgentFetchOutcome::ApprovalNeeded { agent_name }),
+        AgentJobOutcome::Failed(reason) => return Ok(AgentFetchOutcome::Failed { agent_name, reason }),
+        AgentJobOutcome::Cancelled => return Ok(AgentFetchOutcome::Cancelled),
+    };
+
+    let status = obj["status"].as_str().unwrap_or("error").trim().to_ascii_lowercase();
+    let connector = obj["connectorName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| fallback_connector.clone());
+
+    match status.as_str() {
+        "ok" => {
+            let raw_text = obj["text"].as_str().map(str::trim).unwrap_or("");
+            if raw_text.is_empty() {
+                return Ok(AgentFetchOutcome::NoConnector { connector_name: connector, agent_name });
+            }
+            let title = obj["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(fallback_title.filter(|t| !t.trim().is_empty()))
+                .map(cap_title)
+                .unwrap_or_else(|| default_title_for_url(url));
+            let default_kind = adapter.infer_doc_kind(url);
+            let doc_kind = obj["docKind"]
+                .as_str()
+                .map(|k| sanitize_doc_kind(k, &default_kind))
+                .unwrap_or(default_kind);
+            let doc = NormalizedContext {
+                source,
+                url: url.to_string(),
+                title,
+                doc_kind,
+                text: Some(cap_text(raw_text, MAX_STORED_TEXT_CHARS)),
+                fetched_at: Some(context_now_iso()),
+                via: ContextVia::Mcp,
+            };
+            Ok(AgentFetchOutcome::Fetched {
+                doc,
+                agent_name,
+                connector_name: Some(connector),
+            })
+        }
+        "no_connector" => Ok(AgentFetchOutcome::NoConnector { connector_name: connector, agent_name }),
+        "auth_required" => Ok(AgentFetchOutcome::AuthRequired { connector_name: connector, agent_name }),
+        _ => {
+            let reason = obj["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("Couldn't read from {connector}"));
+            Ok(AgentFetchOutcome::Failed { agent_name, reason })
+        }
+    }
 }
 
 fn sleep_stop(stop: &AtomicBool, ms: u64) {

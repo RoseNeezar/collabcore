@@ -2,6 +2,7 @@
 // OAuth 2.1 PKCE (S256) + Streamable HTTP JSON-RPC 2.0 protocol used by Notion's official remote MCP.
 import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
+import { createFigmaFile, createNotionTree } from "./fixtures.mjs";
 
 function base64url(buf) {
   return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -51,7 +52,24 @@ export async function startFakeMcpServer(opts = {}) {
       tokenRefreshes: 0,
       searches: 0,
       fetches: 0,
+      // New counters. `resetCounts()` zeroes only these.
+      perTool: {}, // tool name -> calls (every tools/call, any mode)
+      pageFetches: {}, // notion-tree: page id -> notion-fetch calls that returned the page
+      pageCommentReads: {}, // notion-tree: page id -> notion-get-comments calls
+      frameReads: {}, // figma: node id -> get_design_context + get_screenshot calls
+      imageRequests: 0, // figma: HTTP GETs of /img/...
     },
+    resetCounts() {
+      control.stats.perTool = {};
+      control.stats.pageFetches = {};
+      control.stats.pageCommentReads = {};
+      control.stats.frameReads = {};
+      control.stats.imageRequests = 0;
+    },
+    // mode "notion-tree": the tree object of fixtures.mjs (createNotionTree). Null in other modes.
+    tree: mode === "notion-tree" ? createNotionTree({ small: Boolean(opts.small) }) : null,
+    // mode "figma": the file object of fixtures.mjs (createFigmaFile). Null in other modes.
+    figma: mode === "figma" ? createFigmaFile(() => origin) : null,
   };
 
   function docs() {
@@ -93,6 +111,19 @@ export async function startFakeMcpServer(opts = {}) {
       res.writeHead(code, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body), ...extra });
       res.end(body);
     };
+
+    // Frame images of the figma mode. No auth, so that the app or an agent can fetch the URL.
+    if (req.method === "GET" && control.figma && u.pathname.startsWith(`/img/${control.figma.fileKey}/`)) {
+      const m = /^\/img\/[^/]+\/([\d-]+)\.png$/.exec(u.pathname);
+      if (m && control.figma.hasFrame(m[1])) {
+        control.stats.imageRequests++;
+        const png = control.figma.imagePng(m[1]);
+        res.writeHead(200, { "Content-Type": "image/png", "Content-Length": png.length });
+        return res.end(png);
+      }
+      res.writeHead(404);
+      return res.end("No such frame");
+    }
 
     // RFC 9728 Protected Resource Metadata
     if (req.method === "GET" && (u.pathname === "/.well-known/oauth-protected-resource/mcp" || u.pathname === "/.well-known/oauth-protected-resource")) {
@@ -169,7 +200,7 @@ export async function startFakeMcpServer(opts = {}) {
       codes.set(code, { client_id, redirect_uri, code_challenge });
       control.stats.authorizations++;
       const approveUrl = `${redirect_uri}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
-      const providerLabel = mode === "github" ? "GitHub" : "Notion";
+      const providerLabel = mode === "github" ? "GitHub" : mode === "figma" ? "Figma" : "Notion";
       const html = `<!doctype html><html><body style="margin:0;padding:36px;background:#15171c;color:#eceae4;font-family:-apple-system,sans-serif">
         <h2>Connect ${providerLabel} (e2e)</h2>
         <p>CollabCore wants read access to your workspace pages.</p>
@@ -270,8 +301,24 @@ export async function startFakeMcpServer(opts = {}) {
         return json(404, { jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32000, message: "Unknown session" } });
       }
       if (msg.method === "tools/list") {
+        const treeTools = [
+          { name: "notion-search", description: "Search Notion pages. Optional page_url limits the search to that page and its sub-pages. Results carry the last edited time as timestamp." },
+          { name: "notion-fetch", description: "Fetch a Notion page by ID or URL. Sub-pages show as <page url=...>Title</page> lines." },
+          { name: "notion-get-comments", description: "Get the comments of a page (page_id)" },
+        ];
+        const figmaTools = [
+          { name: "get_metadata", description: "File metadata (version), pages and frames of a Figma file (fileKey)" },
+          { name: "get_design_context", description: "Layers and input controls of a frame (fileKey, nodeId)" },
+          { name: "get_screenshot", description: "Image of a frame (fileKey, nodeId). The fake returns an image URL." },
+          { name: "get_comments", description: "Comment threads of a Figma file (fileKey)" },
+          { name: "whoami", description: "The signed-in user" },
+        ];
         const tools =
-          mode === "github"
+          mode === "notion-tree"
+            ? treeTools
+            : mode === "figma"
+              ? figmaTools
+              : mode === "github"
             ? [
                 { name: "search_repositories", description: "Search repositories" },
                 { name: "search_issues", description: "Search issues" },
@@ -293,6 +340,67 @@ export async function startFakeMcpServer(opts = {}) {
       if (msg.method === "tools/call") {
         const name = msg.params?.name;
         const args = msg.params?.arguments || {};
+        control.stats.perTool[name] = (control.stats.perTool[name] || 0) + 1;
+        const replyText = (text) => json(200, { jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text }] } });
+        const replyJson = (obj) => replyText(JSON.stringify(obj));
+        const replyError = (text) => json(200, { jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text", text }] } });
+        const unknownTool = () => json(200, { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Unknown tool ${name}` } });
+
+        if (mode === "notion-tree") {
+          const tree = control.tree;
+          // The id is the last 32 hex digits of a URL or id (a URL slug can hold hex letters, so match at the end).
+          const pageIdOf = (s) => /([0-9a-f]{32})$/.exec(String(s || "").split(/[?#]/)[0].replace(/-/g, "").toLowerCase())?.[1] ?? "";
+          if (name === "notion-search") {
+            control.stats.searches++;
+            if (control.failSearch) return replyError("Upstream workspace temporarily unavailable");
+            const q = String(args.query || "").trim().toLowerCase();
+            const scope = args.page_url ? pageIdOf(args.page_url) : "";
+            const inScope = scope ? new Set([scope, ...(tree.isLive(scope) ? tree.descendantIds(scope) : [])]) : null;
+            const results = tree
+              .list()
+              .filter((p) => !inScope || inScope.has(p.id))
+              .filter((p) => !q || p.title.toLowerCase().includes(q) || tree.render(p.id).toLowerCase().includes(q))
+              .slice(0, 100)
+              .map((p) => ({ id: p.id, url: p.url, title: p.title, type: "page", highlight: p.title, timestamp: p.editedAt }));
+            return replyJson({ results });
+          }
+          if (name === "notion-fetch") {
+            control.stats.fetches++;
+            if (control.failFetch) return replyError("Page could not be read from Notion");
+            const id = pageIdOf(args.id);
+            if (!id || !tree.isLive(id)) return replyError("Page not found");
+            control.stats.pageFetches[id] = (control.stats.pageFetches[id] || 0) + 1;
+            const p = tree.get(id);
+            return replyJson({ id, url: tree.urlOf(id), title: p.title, type: "page", editedAt: p.editedAt, text: tree.render(id) });
+          }
+          if (name === "notion-get-comments") {
+            const id = pageIdOf(args.page_id);
+            if (!id || !tree.isLive(id)) return replyError("Page not found");
+            control.stats.pageCommentReads[id] = (control.stats.pageCommentReads[id] || 0) + 1;
+            return replyJson({
+              comments: tree.commentsOf(id).map((c) => ({ id: c.id, pageId: id, author: c.author, createdTime: c.createdTime, text: c.text, resolved: c.resolved })),
+            });
+          }
+          return unknownTool();
+        }
+
+        if (mode === "figma") {
+          const fig = control.figma;
+          const fileKeyOk = !args.fileKey || args.fileKey === fig.fileKey;
+          if (name === "whoami") return replyJson({ handle: "e2e-user", email: "e2e@example.com" });
+          if (!fileKeyOk) return replyError("File not found");
+          if (name === "get_metadata") return replyText(fig.metadataXml());
+          if (name === "get_comments") return replyJson({ comments: fig.comments() });
+          if (name === "get_design_context" || name === "get_screenshot") {
+            const id = fig.normId(args.nodeId);
+            if (!fig.hasFrame(id)) return replyError(`Node ${id} not found`);
+            control.stats.frameReads[id] = (control.stats.frameReads[id] || 0) + 1;
+            if (name === "get_design_context") return replyText(fig.designContext(id));
+            return replyJson({ nodeId: id, mimeType: "image/png", imageUrl: fig.imageUrl(id) });
+          }
+          return unknownTool();
+        }
+
         if (mode === "github" && (name === "search_repositories" || name === "search_issues")) {
           control.stats.searches++;
           const vSuffix = version > 1 ? ` (v${version})` : "";

@@ -14,17 +14,23 @@ import {
   type DirectLookup,
   type HistoryEntry,
   type HistoryEvent,
+  type LedgerItem,
+  type MapItem,
   type Member,
   type MemberId,
+  NOTICE_CAP,
   type Op,
   type PeerSignal,
   type ServerMessage,
   type SharingMode,
+  type ThreadCard,
 } from "../../src/shared/board";
 import type { AccountLedger } from "./account";
 import { authRequired, verifySessionToken, type AuthEnv, type VerifiedAccount } from "./auth";
 import { idleCleanupEnabled, limitsEnabled, resolvePlanLimits } from "./limits";
 import { hashSecret, hashesMatch } from "./secret";
+import { effectsOf, proposalCheck } from "./gatekeeper";
+import { CONTENT_ID, ledgerItemError, mapItemError } from "./ingest-schema";
 
 export const ENCRYPTION_OVERHEAD_BYTES = 41;
 export const SERVICE_VERSION = "2";
@@ -50,7 +56,7 @@ const MAX_BOARD_CONTEXT = 50;
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_SHARED_TEXT_BYTES = 64 * 1024;
 const MAX_ROOM_STORAGE_BYTES = 100 * 1024 * 1024;
-const MAX_ROOM_STORAGE_OBJECTS = 50;
+const MAX_ROOM_STORAGE_OBJECTS = 1000;
 const ORPHAN_UPLOAD_TTL_MS = 10 * 60 * 1000;
 const MAX_CONNECTIONS_PER_ROOM = 64;
 const MAX_CONNECTIONS_PER_MEMBER = 5;
@@ -61,6 +67,19 @@ const MAX_HISTORY_PER_OP = 10;
 const MAX_SDP_CHARS = 8192;
 const MAX_CANDIDATE_CHARS = 512;
 const MAX_SIGNAL_REASON = 200;
+const MAX_PR_FILES = 300;
+const MAX_PATH = 300;
+const MAX_SCOPE_LIST = 100;
+const MAX_ENDPOINT = 160;
+const MAX_SOURCE = 401;
+const MAX_MAPS = 40;
+const MAX_MAP_ITEMS = 400;
+const MAX_ITEMS_PER_OP = 60;
+const MAX_REGIONS = 400;
+const MAX_PROPOSALS = 500;
+const MAX_DECISIONS = 1000;
+const MAX_LEDGER = 2000;
+const MAX_LEDGER_PER_OP = 40;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const TRANSFER_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const SECRET_TOKEN = /^[A-Za-z0-9_-]{43}$/;
@@ -72,12 +91,26 @@ const SIGNAL_SDP_KEYS = new Set(["kind", "sdp"]);
 const SIGNAL_CANDIDATE_KEYS = new Set(["kind", "candidate"]);
 const SIGNAL_REJECT_KEYS = new Set(["kind", "reason"]);
 
-const PR_KEYS = new Set(["number", "url", "title", "state", "review"]);
+const PR_KEYS = new Set(["number", "url", "title", "state", "review", "files"]);
 const LATEST_KEYS = new Set(["text", "at"]);
-const FACTS_KEYS = new Set(["run", "pendingRequests", "pullRequests", "latest", "seenAt"]);
+const FACTS_KEYS = new Set(["run", "pendingRequests", "pullRequests", "latest", "seenAt", "files"]);
 const T3_KEYS = new Set(["environmentId", "threadId"]);
-const CLOSED_KEYS = new Set(["as", "reason", "by", "at"]);
-const THREAD_KEYS = new Set(["id", "kind", "x", "y", "updatedAt", "ownerId", "parentId", "title", "goal", "t3", "facts", "closed"]);
+const CLOSED_KEYS = new Set(["as", "reason", "summary", "by", "at"]);
+const THREAD_KEYS = new Set(["id", "kind", "x", "y", "updatedAt", "ownerId", "parentId", "title", "goal", "t3", "facts", "closed", "assigneeId", "spec", "scope"]);
+const SPEC_KEYS = new Set(["text", "version", "by", "at"]);
+const SCOPE_KEYS = new Set(["regions", "sources", "endpoints"]);
+/** card.patch keys only the creator or the board owner may send. */
+const PLAN_KEYS = new Set(["title", "goal", "parentId", "assigneeId", "spec", "scope"]);
+/** card.patch keys only the driver (creator or assignee) may send. */
+const DRIVE_KEYS = new Set(["t3", "facts", "closed"]);
+const PROJECT_KEYS = new Set(["id", "title"]);
+const MAP_KEYS = new Set(["id", "by", "source", "title", "url", "refreshedAt", "version", "canonicalOf", "items"]);
+const REGION_KEYS = new Set(["id", "mapId", "frameId", "x", "y", "w", "h", "label", "cardId", "endpoints", "by"]);
+const NOTICE_KEYS = new Set(["id", "to", "kind", "text", "from", "state", "by", "at"]);
+const NOTICE_FROM_KEYS = new Set(["source", "itemId", "decisionId", "cardId", "prs"]);
+const PROPOSAL_KEYS = new Set(["id", "from", "to", "by", "change", "reason", "target", "added", "removed", "state", "check", "replies", "at"]);
+const TARGET_KEYS = new Set(["kind", "id"]);
+const DECISION_KEYS = new Set(["id", "proposalId", "ledgerId", "by", "text", "why", "outcome", "target", "possiblyReversedBy", "at"]);
 const CONTEXT_KEYS = new Set(["id", "kind", "x", "y", "updatedAt", "by", "source", "title", "url", "snapshot"]);
 const NOTE_KEYS = new Set(["id", "kind", "x", "y", "updatedAt", "by", "text"]);
 const SNAPSHOT_KEYS = new Set(["text", "at"]);
@@ -89,7 +122,7 @@ const SCOPE_BOARD_KEYS = new Set(["kind"]);
 const SCOPE_THREAD_KEYS = new Set(["kind", "cardId"]);
 
 type Attachment = { memberId: MemberId | null; verified?: VerifiedAccount };
-type Kind = "member" | "card" | "wire" | "ask" | "context" | "history";
+type Kind = "member" | "card" | "wire" | "ask" | "context" | "history" | "map" | "mapitem" | "region" | "notice" | "proposal" | "decision" | "ledger";
 type Env = AuthEnv & {
   CONTENT_BUCKET?: R2Bucket;
   ACCOUNTS?: DurableObjectNamespace<AccountLedger>;
@@ -195,7 +228,27 @@ function isPullRequest(v: unknown): boolean {
     isHttpsUrl(v.url) &&
     (v.title === null || v.title === undefined || isStr(v.title, MAX_TITLE)) &&
     (v.state === "open" || v.state === "merged" || v.state === "closed") &&
-    (v.review === null || v.review === undefined || v.review === "approved" || v.review === "changes-requested" || v.review === "review-required")
+    (v.review === null || v.review === undefined || v.review === "approved" || v.review === "changes-requested" || v.review === "review-required") &&
+    (v.files === undefined || isStrList(v.files, MAX_PR_FILES, MAX_PATH))
+  );
+}
+
+/** A list of non-empty strings, at most maxLen entries of at most maxEach chars. */
+function isStrList(v: unknown, maxLen: number, maxEach: number): v is string[] {
+  return Array.isArray(v) && v.length <= maxLen && v.every((s) => typeof s === "string" && s.length > 0 && isStr(s, maxEach));
+}
+
+function isSpec(v: unknown): boolean {
+  return isObject(v) && onlyKeys(v, SPEC_KEYS) && isStr(v.text, MAX_TEXT) && isNonNegInt(v.version) && isId(v.by) && isStr(v.at, 40);
+}
+
+function isScope(v: unknown): boolean {
+  return (
+    isObject(v) &&
+    onlyKeys(v, SCOPE_KEYS) &&
+    isStrList(v.regions, MAX_SCOPE_LIST, 200) &&
+    isStrList(v.sources, MAX_SCOPE_LIST, MAX_SOURCE) &&
+    isStrList(v.endpoints, MAX_SCOPE_LIST, MAX_ENDPOINT)
   );
 }
 
@@ -209,7 +262,8 @@ function isThreadFacts(v: unknown): boolean {
     v.pullRequests.length <= MAX_PRS &&
     v.pullRequests.every(isPullRequest) &&
     (v.latest === null || (isObject(v.latest) && onlyKeys(v.latest, LATEST_KEYS) && isStr(v.latest.text, MAX_TEXT) && isStr(v.latest.at, 40))) &&
-    isStr(v.seenAt, 40)
+    isStr(v.seenAt, 40) &&
+    (v.files === undefined || isStrList(v.files, MAX_PR_FILES, MAX_PATH))
   );
 }
 
@@ -223,6 +277,7 @@ function isClosed(v: unknown): boolean {
     onlyKeys(v, CLOSED_KEYS) &&
     (v.as === "done" || v.as === "dropped") &&
     (v.reason === null || isStr(v.reason, MAX_REASON)) &&
+    (v.summary === undefined || v.summary === null || isStr(v.summary, MAX_TEXT)) &&
     isId(v.by) &&
     isStr(v.at, 40)
   );
@@ -243,7 +298,10 @@ function isValidCard(c: unknown): c is Card {
       isStr(c.goal, MAX_GOAL) &&
       (c.t3 === null || isT3Ref(c.t3)) &&
       (c.facts === null || isThreadFacts(c.facts)) &&
-      (c.closed === null || isClosed(c.closed))
+      (c.closed === null || isClosed(c.closed)) &&
+      (c.assigneeId === undefined || c.assigneeId === null || isId(c.assigneeId)) &&
+      (c.spec === undefined || c.spec === null || isSpec(c.spec)) &&
+      (c.scope === undefined || isScope(c.scope))
     );
   }
   if (c.kind === "context") {
@@ -262,12 +320,27 @@ function isValidCard(c: unknown): c is Card {
   return false;
 }
 
-function isValidPatch(card: Card, patch: Record<string, unknown>, isOwner: boolean): boolean {
+/** Who may send which card.patch keys. Returns null when allowed, else the reason. */
+function patchRefusal(board: Board, card: Card, patch: Record<string, unknown>, by: MemberId): string | null {
   const keys = Object.keys(patch);
-  if (keys.length === 0) return false;
-  if (!isOwner) {
-    if (!keys.every((k) => DRAG_KEYS.has(k)) || (!has(patch, "x") && !has(patch, "y"))) return false;
+  if (keys.length === 0) return "empty patch";
+  const creator = ownerOf(card) === by;
+  if (!creator && keys.every((k) => DRAG_KEYS.has(k)) && !has(patch, "x") && !has(patch, "y")) return "only x and y may be moved by others";
+  for (const k of keys) {
+    if (DRAG_KEYS.has(k) || creator) continue;
+    if (card.kind !== "thread") return `only the creator may change ${k}`;
+    if (PLAN_KEYS.has(k) && by !== board.ownerId) return `only the creator or the board owner may change ${k}`;
+    if (DRIVE_KEYS.has(k) && (card.assigneeId ?? null) !== by) return `only the creator or the assignee may change ${k}`;
   }
+  if (!isValidPatch(card, patch)) return "invalid patch";
+  if (card.kind === "thread" && has(patch, "assigneeId") && patch.assigneeId !== null && !has(board.members, patch.assigneeId as string)) {
+    return "assignee is not a member";
+  }
+  if (card.kind === "thread" && has(patch, "parentId") && !validParent(board, card.id, patch.parentId as CardId | null)) return "invalid parent";
+  return null;
+}
+
+function isValidPatch(card: Card, patch: Record<string, unknown>): boolean {
   for (const [k, v] of Object.entries(patch)) {
     if (k === "x" || k === "y") {
       if (!isNum(v)) return false;
@@ -286,6 +359,12 @@ function isValidPatch(card: Card, patch: Record<string, unknown>, isOwner: boole
         if (v !== null && !isThreadFacts(v)) return false;
       } else if (k === "closed") {
         if (v !== null && !isClosed(v)) return false;
+      } else if (k === "assigneeId") {
+        if (v !== null && !isId(v)) return false;
+      } else if (k === "spec") {
+        if (v !== null && !isSpec(v)) return false;
+      } else if (k === "scope") {
+        if (!isScope(v)) return false;
       } else {
         return false;
       }
@@ -449,105 +528,450 @@ function parseOp(v: unknown): Op | null {
       return { op: "context.share", id: v.id, shared: false };
     }
     case "context.del":
+    case "map.del":
+    case "region.del":
       return isId(v.id) ? (v as Op) : null;
+    case "board.project":
+      return v.project === null || isObject(v.project) ? (v as Op) : null;
+    case "board.owner":
+      return isId(v.to) ? (v as Op) : null;
+    case "map.put":
+      return isObject(v.map) && isId(v.map.id) ? (v as Op) : null;
+    case "map.items":
+      return isId(v.mapId) && Array.isArray(v.upsert) && Array.isArray(v.remove) ? (v as Op) : null;
+    case "region.put":
+      return isObject(v.region) && isId(v.region.id) ? (v as Op) : null;
+    case "notice.add":
+      return isObject(v.notice) && isId(v.notice.id) ? (v as Op) : null;
+    case "notice.state":
+      return isId(v.id) && (v.state === "pulled" || v.state === "skipped") ? (v as Op) : null;
+    case "proposal.add":
+      return isObject(v.proposal) && isId(v.proposal.id) ? (v as Op) : null;
+    case "proposal.reply":
+      return isId(v.id) && typeof v.text === "string" ? { op: "proposal.reply", id: v.id, text: v.text } : null;
+    case "proposal.resolve":
+      return isId(v.id) && (v.outcome === "approved" || v.outcome === "rejected") && typeof v.why === "string" ? (v as Op) : null;
+    case "decision.add":
+      return isObject(v.decision) && isId(v.decision.id) ? (v as Op) : null;
+    case "ledger.put":
+      return Array.isArray(v.items) && Array.isArray(v.remove) ? (v as Op) : null;
+    case "ledger.confirm":
+      return isId(v.id) && typeof v.accept === "boolean" ? (v as Op) : null;
+    case "ledger.owner":
+      return isId(v.id) && (v.ownerId === null || isId(v.ownerId)) ? (v as Op) : null;
     default:
       return null;
   }
 }
 
-/** Semantic, structural, cap and ownership checks. Refused ops are silently dropped. */
-function allowed(board: Board, op: Op, by: MemberId): boolean {
+const no = (ok: boolean, why: string): string | null => (ok ? null : why);
+
+function threadOf(board: Board, id: unknown): ThreadCard | null {
+  if (!isId(id) || !has(board.cards, id)) return null;
+  const c = board.cards[id];
+  return c.kind === "thread" ? c : null;
+}
+
+/** Creator or assignee. */
+const isDriver = (card: ThreadCard, by: MemberId): boolean => card.ownerId === by || (card.assigneeId ?? null) === by;
+
+function rootOfCard(board: Board, card: ThreadCard): ThreadCard {
+  let cur = card;
+  const seen = new Set<string>();
+  while (cur.parentId !== null && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    const parent = threadOf(board, cur.parentId);
+    if (!parent) break;
+    cur = parent;
+  }
+  return cur;
+}
+
+/** Board owner, or the creator of the root card (of the region's card, or of any root card when it has none). */
+function mayEditRegion(board: Board, cardId: CardId | null, by: MemberId): boolean {
+  if (by === board.ownerId) return true;
+  const card = threadOf(board, cardId);
+  if (card) return rootOfCard(board, card).ownerId === by;
+  return Object.values(board.cards).some((c) => c.kind === "thread" && c.parentId === null && c.ownerId === by);
+}
+
+/** Empty, or an https URL. */
+const isUrlOrEmpty = (v: unknown): boolean => v === "" || isHttpsUrl(v);
+const isOptStr = (v: unknown, max: number): boolean => v === null || isStr(v, max);
+const isOptId = (v: unknown): boolean => v === null || isId(v);
+const isFraction = (v: unknown): boolean => isNum(v) && v >= 0 && v <= 1;
+
+function mapError(m: Record<string, unknown>, by: MemberId): string | null {
+  if (!onlyKeys(m, MAP_KEYS)) return "map has an unknown key";
+  if (!isId(m.by)) return "bad map.by";
+  if (m.source !== "notion" && m.source !== "gdoc" && m.source !== "figma" && m.source !== "file") return "bad map.source";
+  if (!isStr(m.title, MAX_TITLE)) return "bad map.title";
+  if (!isUrlOrEmpty(m.url)) return "bad map.url";
+  if (!isOptStr(m.refreshedAt, 40)) return "bad map.refreshedAt";
+  if (!isOptStr(m.version, 200)) return "bad map.version";
+  if (!isOptId(m.canonicalOf)) return "bad map.canonicalOf";
+  if (m.items !== undefined) {
+    if (!isObject(m.items)) return "bad map.items";
+    const entries = Object.entries(m.items);
+    if (entries.length > MAX_MAP_ITEMS) return `a map holds at most ${MAX_MAP_ITEMS} items`;
+    for (const [id, item] of entries) {
+      const bad = mapItemError(item, by);
+      if (bad) return `map item ${id}: bad ${bad}`;
+      if ((item as MapItem).id !== id) return `map item ${id}: bad id`;
+    }
+  }
+  return null;
+}
+
+function regionError(r: Record<string, unknown>, board: Board, by: MemberId): string | null {
+  if (!onlyKeys(r, REGION_KEYS)) return "region has an unknown key";
+  if (!isId(r.mapId) || !has(board.maps, r.mapId)) return "bad region.mapId";
+  const map = board.maps[r.mapId];
+  if (!isId(r.frameId) || !has(map.items, r.frameId) || map.items[r.frameId].kind !== "frame") return "bad region.frameId";
+  if (!isFraction(r.x) || !isFraction(r.y) || !isFraction(r.w) || !isFraction(r.h)) return "bad region.x, y, w or h";
+  if (!isStr(r.label, MAX_TITLE)) return "bad region.label";
+  if (r.cardId !== null && !threadOf(board, r.cardId)) return "bad region.cardId";
+  if (!isStrList(r.endpoints, MAX_SCOPE_LIST, MAX_ENDPOINT)) return "bad region.endpoints";
+  if (r.by !== by) return "region.by must be the sender";
+  return null;
+}
+
+function noticeError(n: Record<string, unknown>, by: MemberId): string | null {
+  if (!onlyKeys(n, NOTICE_KEYS)) return "notice has an unknown key";
+  if (n.kind !== "report") return "members may only add report notices";
+  if (!isId(n.to)) return "bad notice.to";
+  if (!isStr(n.text, MAX_TEXT)) return "bad notice.text";
+  const f = n.from;
+  if (!isObject(f) || !onlyKeys(f, NOTICE_FROM_KEYS)) return "bad notice.from";
+  if (!isStr(f.source, MAX_TITLE) || !isOptId(f.itemId) || !isOptId(f.decisionId) || !isId(f.cardId)) return "bad notice.from";
+  if (!Array.isArray(f.prs) || f.prs.length > MAX_PRS || !f.prs.every((u) => isStr(u, MAX_URL))) return "bad notice.from.prs";
+  if (n.state !== "new") return "bad notice.state";
+  if (n.by !== by) return "notice.by must be the sender";
+  if (!isStr(n.at, 40)) return "bad notice.at";
+  return null;
+}
+
+function proposalError(p: Record<string, unknown>, by: MemberId): string | null {
+  if (!onlyKeys(p, PROPOSAL_KEYS)) return "proposal has an unknown key";
+  if (!isId(p.from) || !isId(p.to)) return "bad proposal.from or proposal.to";
+  if (p.by !== by) return "proposal.by must be the sender";
+  if (!isStr(p.change, MAX_TEXT) || p.change.trim().length === 0) return "bad proposal.change";
+  if (!isStr(p.reason, MAX_TEXT)) return "bad proposal.reason";
+  const t = p.target;
+  if (!isObject(t) || !onlyKeys(t, TARGET_KEYS) || (t.kind !== "region" && t.kind !== "page" && t.kind !== "contract") || !isId(t.id)) {
+    return "bad proposal.target";
+  }
+  if (p.added !== undefined && !isStrList(p.added, MAX_SCOPE_LIST, MAX_ENDPOINT)) return "bad proposal.added";
+  if (p.removed !== undefined && !isStrList(p.removed, MAX_SCOPE_LIST, MAX_ENDPOINT)) return "bad proposal.removed";
+  if (!isStr(p.at, 40)) return "bad proposal.at";
+  return null;
+}
+
+function decisionError(d: Record<string, unknown>, by: MemberId): string | null {
+  if (!onlyKeys(d, DECISION_KEYS)) return "decision has an unknown key";
+  if (d.outcome !== "logged") return "members may only add logged decisions";
+  if (d.by !== by) return "decision.by must be the sender";
+  if (!isStr(d.text, MAX_TEXT) || d.text.trim().length === 0) return "bad decision.text";
+  if (!isStr(d.why, MAX_TEXT)) return "bad decision.why";
+  if (!isOptId(d.proposalId) || !isOptId(d.ledgerId)) return "bad decision.proposalId or decision.ledgerId";
+  const t = d.target;
+  if (t !== null && (!isObject(t) || !onlyKeys(t, TARGET_KEYS) || !isStr(t.kind, 40) || !isId(t.id))) return "bad decision.target";
+  if (d.possiblyReversedBy !== null) return "bad decision.possiblyReversedBy";
+  if (!isStr(d.at, 40)) return "bad decision.at";
+  return null;
+}
+
+/** Semantic, structural, cap and ownership checks. Returns null when the op may apply, else the reason sent back to the sender. */
+function refusal(board: Board, op: Op, by: MemberId): string | null {
   switch (op.op) {
     case "board.rename":
-      return op.name.trim().length > 0 && charLen(op.name) <= MAX_BOARD_NAME;
+      return no(op.name.trim().length > 0 && charLen(op.name) <= MAX_BOARD_NAME, "invalid name");
     case "board.sharing":
-      return has(board.members, by) && (board.sharingMode ?? "none") === "none" && (op.mode === "direct" || op.mode === "stored");
+      return no(has(board.members, by) && (board.sharingMode ?? "none") === "none" && (op.mode === "direct" || op.mode === "stored"), "sharing mode is already set");
     case "member.put":
-      return op.member.id === by;
+      return no(op.member.id === by, "you may only update yourself");
     case "card.add": {
-      if (has(board.cards, op.card.id) || Object.keys(board.cards).length >= MAX_CARDS) return false;
-      if (!isValidCard(op.card) || ownerOf(op.card) !== by) return false;
-      return op.card.kind !== "thread" || validParent(board, op.card.id, op.card.parentId);
+      if (has(board.cards, op.card.id)) return "card exists";
+      if (Object.keys(board.cards).length >= MAX_CARDS) return `a board holds at most ${MAX_CARDS} cards`;
+      if (!isValidCard(op.card)) return "invalid card";
+      if (ownerOf(op.card) !== by) return "the card's creator must be the sender";
+      if (op.card.kind !== "thread") return null;
+      const assignee = op.card.assigneeId ?? null;
+      if (assignee !== null && !has(board.members, assignee)) return "assignee is not a member";
+      return no(validParent(board, op.card.id, op.card.parentId), "invalid parent");
     }
     case "card.patch": {
-      if (!has(board.cards, op.id)) return false;
-      const card = board.cards[op.id];
-      if (!isValidPatch(card, op.patch, ownerOf(card) === by)) return false;
-      if (card.kind === "thread" && has(op.patch, "parentId")) {
-        return validParent(board, op.id, op.patch.parentId as CardId | null);
-      }
-      return true;
+      if (!has(board.cards, op.id)) return "no such card";
+      return patchRefusal(board, board.cards[op.id], op.patch, by);
     }
     case "card.del":
-      return has(board.cards, op.id) && ownerOf(board.cards[op.id]) === by;
+      if (!has(board.cards, op.id)) return "no such card";
+      return no(ownerOf(board.cards[op.id]) === by || by === board.ownerId, "only the creator or the board owner may delete this card");
     case "wire.add": {
       const { id, from, to } = op.wire;
-      if (Object.keys(board.wires).length >= MAX_WIRES || from === to) return false;
-      if (!has(board.cards, from) || !has(board.cards, to) || has(board.wires, id)) return false;
-      return !Object.values(board.wires).some((w) => w.from === from && w.to === to);
+      if (Object.keys(board.wires).length >= MAX_WIRES || from === to) return "invalid wire";
+      if (!has(board.cards, from) || !has(board.cards, to) || has(board.wires, id)) return "invalid wire";
+      return no(!Object.values(board.wires).some((w) => w.from === from && w.to === to), "wire exists");
     }
     case "wire.del":
-      return has(board.wires, op.id);
+      return no(has(board.wires, op.id), "no such wire");
     case "ask.add": {
-      if (Object.keys(board.asks).length >= MAX_ASKS) return false;
-      if (op.ask.from !== by || op.ask.to === by) return false;
-      if (op.ask.to !== null && !has(board.members, op.ask.to)) return false;
-      if (!has(board.cards, op.ask.cardId) || has(board.asks, op.ask.id)) return false;
+      if (Object.keys(board.asks).length >= MAX_ASKS) return `a board holds at most ${MAX_ASKS} asks`;
+      if (op.ask.from !== by || op.ask.to === by) return "invalid ask";
+      if (op.ask.to !== null && !has(board.members, op.ask.to)) return "invalid ask";
+      if (!has(board.cards, op.ask.cardId) || has(board.asks, op.ask.id)) return "invalid ask";
       const card = board.cards[op.ask.cardId];
-      return card.kind === "thread" && card.closed === null;
+      return no(card.kind === "thread" && card.closed === null, "card is not an open thread");
     }
     case "ask.resolve": {
-      if (!has(board.asks, op.id)) return false;
+      if (!has(board.asks, op.id)) return "no such ask";
       const ask = board.asks[op.id];
-      if (op.as === "withdrawn") return ask.from === by;
-      return ask.to === null ? ask.from !== by : ask.to === by;
+      if (op.as === "withdrawn") return no(ask.from === by, "only the asker may withdraw");
+      return no(ask.to === null ? ask.from !== by : ask.to === by, "this ask is not for you");
     }
     case "context.add": {
       const item = op.item;
-      if (!has(board.members, by) || has(board.contexts, item.id)) return false;
-      if (!isValidContextItem(item) || item.addedBy !== by) return false;
+      if (!has(board.members, by) || has(board.contexts, item.id)) return "invalid context item";
+      if (!isValidContextItem(item) || item.addedBy !== by) return "invalid context item";
       const existing = Object.values(board.contexts);
       if (item.scope.kind === "thread") {
         const cardId = item.scope.cardId;
-        if (!has(board.cards, cardId)) return false;
+        if (!has(board.cards, cardId)) return "no such card";
         const card = board.cards[cardId];
-        if (card.kind !== "thread" || card.ownerId !== by) return false;
+        if (card.kind !== "thread" || card.ownerId !== by) return "only the card's creator may add context";
         const inScope = existing.filter((c) => c.scope.kind === "thread" && c.scope.cardId === cardId);
-        if (inScope.length >= MAX_THREAD_CONTEXT) return false;
-        if (item.kind === "link" && inScope.some((c) => c.kind === "link" && c.url === item.url)) return false;
+        if (inScope.length >= MAX_THREAD_CONTEXT) return `a card holds at most ${MAX_THREAD_CONTEXT} context items`;
+        if (item.kind === "link" && inScope.some((c) => c.kind === "link" && c.url === item.url)) return "link exists";
       } else {
         const inScope = existing.filter((c) => c.scope.kind === "board");
-        if (inScope.length >= MAX_BOARD_CONTEXT) return false;
-        if (item.kind === "link" && inScope.some((c) => c.kind === "link" && c.url === item.url)) return false;
+        if (inScope.length >= MAX_BOARD_CONTEXT) return `a board holds at most ${MAX_BOARD_CONTEXT} context items`;
+        if (item.kind === "link" && inScope.some((c) => c.kind === "link" && c.url === item.url)) return "link exists";
       }
-      return true;
+      return null;
     }
     case "context.patch": {
-      if (!has(board.contexts, op.id)) return false;
+      if (!has(board.contexts, op.id)) return "no such context item";
       const prev = board.contexts[op.id];
-      return prev.kind === "link" && prev.addedBy === by && isValidContextPatch(op.patch);
+      return no(prev.kind === "link" && prev.addedBy === by && isValidContextPatch(op.patch), "invalid context patch");
     }
     case "context.share": {
-      if (!has(board.members, by) || (board.sharingMode ?? "none") === "none") return false;
-      if (!has(board.contexts, op.id)) return false;
+      if (!has(board.members, by) || (board.sharingMode ?? "none") === "none") return "sharing is off";
+      if (!has(board.contexts, op.id)) return "no such context item";
       const prev = board.contexts[op.id];
-      if (prev.addedBy !== by) return false;
-      if (prev.kind === "link" && prev.via !== "mcp") return false;
+      if (prev.addedBy !== by) return "only the adder may share";
+      if (prev.kind === "link" && prev.via !== "mcp") return "link was not fetched";
       if (op.shared) {
         const cap = prev.kind === "file" ? MAX_FILE_BYTES : MAX_SHARED_TEXT_BYTES;
-        return (
+        return no(
           typeof op.sharedSize === "number" &&
-          Number.isSafeInteger(op.sharedSize) &&
-          op.sharedSize >= 1 &&
-          op.sharedSize <= cap &&
-          typeof op.sharedHash === "string" &&
-          SHA256_HEX.test(op.sharedHash)
+            Number.isSafeInteger(op.sharedSize) &&
+            op.sharedSize >= 1 &&
+            op.sharedSize <= cap &&
+            typeof op.sharedHash === "string" &&
+            SHA256_HEX.test(op.sharedHash),
+          "invalid share",
         );
       }
-      return op.sharedSize === undefined && op.sharedHash === undefined;
+      return no(op.sharedSize === undefined && op.sharedHash === undefined, "invalid share");
     }
     case "context.del":
-      return has(board.contexts, op.id) && board.contexts[op.id].addedBy === by;
+      return no(has(board.contexts, op.id) && board.contexts[op.id].addedBy === by, "only the adder may remove this item");
+    case "board.project": {
+      if (by !== board.ownerId) return "only the board owner may set the project";
+      const p = op.project;
+      return no(p === null || (isObject(p) && onlyKeys(p, PROJECT_KEYS) && isId(p.id) && isStr(p.title, MAX_TITLE)), "invalid project");
+    }
+    case "board.owner":
+      if (by !== board.ownerId) return "only the board owner may hand over the board";
+      return no(has(board.members, op.to), "new owner is not a member");
+    case "map.put": {
+      const m = op.map as unknown as Record<string, unknown>;
+      const bad = mapError(m, by);
+      if (bad) return bad;
+      const prev = has(board.maps, op.map.id) ? board.maps[op.map.id] : undefined;
+      const canonical = op.map.canonicalOf;
+      if (canonical !== null && (canonical === op.map.id || !has(board.maps, canonical))) return "bad map.canonicalOf";
+      if (!prev) {
+        if (Object.keys(board.maps).length >= MAX_MAPS) return `a board holds at most ${MAX_MAPS} maps`;
+        if (op.map.by !== by) return "map.by must be the sender";
+        return no(canonical === null || by === board.ownerId, "only the board owner may set canonicalOf");
+      }
+      if (has(m, "items")) return "items may only be sent when the map is first added";
+      if (op.map.by !== prev.by) return "map.by may not change";
+      if (canonical !== prev.canonicalOf && by !== board.ownerId) return "only the board owner may set canonicalOf";
+      if (by === prev.by) return null;
+      if (by !== board.ownerId) return "only the map adder may change this map";
+      const same = (["source", "title", "url", "refreshedAt", "version"] as const).every((k) => op.map[k] === prev[k]);
+      return no(same, "the board owner may only change canonicalOf");
+    }
+    case "map.items": {
+      if (!has(board.maps, op.mapId)) return "no such map";
+      const map = board.maps[op.mapId];
+      if (map.by !== by) return "only the map adder may change its items";
+      if (op.upsert.length > MAX_ITEMS_PER_OP) return `at most ${MAX_ITEMS_PER_OP} items per op`;
+      if (!op.remove.every(isId)) return "bad remove";
+      if (op.refreshedAt !== undefined && !isOptStr(op.refreshedAt, 40)) return "bad refreshedAt";
+      if (op.version !== undefined && !isOptStr(op.version, 200)) return "bad version";
+      for (let i = 0; i < op.upsert.length; i++) {
+        const bad = mapItemError(op.upsert[i], by);
+        if (bad) return `upsert[${i}]: bad ${bad}`;
+      }
+      const ids = new Set(Object.keys(map.items));
+      for (const id of op.remove) ids.delete(id);
+      for (const item of op.upsert) ids.add(item.id);
+      return no(ids.size <= MAX_MAP_ITEMS, `a map holds at most ${MAX_MAP_ITEMS} items`);
+    }
+    case "map.del":
+      if (!has(board.maps, op.id)) return "no such map";
+      return no(board.maps[op.id].by === by || by === board.ownerId, "only the map adder or the board owner may remove this map");
+    case "region.put": {
+      const bad = regionError(op.region as unknown as Record<string, unknown>, board, by);
+      if (bad) return bad;
+      const prev = has(board.regions, op.region.id) ? board.regions[op.region.id] : undefined;
+      if (!prev && Object.keys(board.regions).length >= MAX_REGIONS) return `a board holds at most ${MAX_REGIONS} regions`;
+      const ok = mayEditRegion(board, op.region.cardId, by) && (!prev || mayEditRegion(board, prev.cardId, by));
+      return no(ok, "only the board owner or the creator of the root card may change regions");
+    }
+    case "region.del":
+      if (!has(board.regions, op.id)) return "no such region";
+      return no(mayEditRegion(board, board.regions[op.id].cardId, by), "only the board owner or the creator of the root card may change regions");
+    case "notice.add": {
+      if (has(board.notices, op.notice.id)) return "notice exists";
+      const bad = noticeError(op.notice as unknown as Record<string, unknown>, by);
+      if (bad) return bad;
+      const from = threadOf(board, op.notice.from.cardId);
+      if (!from || !isDriver(from, by)) return "only the driver of the source card may report";
+      if (from.parentId === null || op.notice.to !== from.parentId) return "a report goes to the parent card";
+      return no(roomHasNoticeRoom(board), "too many new notices");
+    }
+    case "notice.state": {
+      if (!has(board.notices, op.id)) return "no such notice";
+      const card = threadOf(board, board.notices[op.id].to);
+      return no(card !== null && isDriver(card, by), "only the driver or creator of the card may change this notice");
+    }
+    case "proposal.add": {
+      if (has(board.proposals, op.proposal.id)) return "proposal exists";
+      if (Object.keys(board.proposals).length >= MAX_PROPOSALS) return `a board holds at most ${MAX_PROPOSALS} proposals`;
+      const bad = proposalError(op.proposal as unknown as Record<string, unknown>, by);
+      if (bad) return bad;
+      const from = threadOf(board, op.proposal.from);
+      if (!from || !isDriver(from, by)) return "only the driver or creator of the source card may propose";
+      let cur = from.parentId;
+      const seen = new Set<string>();
+      while (cur !== null && cur !== op.proposal.to && !seen.has(cur)) {
+        seen.add(cur);
+        cur = threadOf(board, cur)?.parentId ?? null;
+      }
+      return no(cur !== null && cur === op.proposal.to, "a proposal goes to an ancestor card");
+    }
+    case "proposal.reply": {
+      if (!has(board.proposals, op.id)) return "no such proposal";
+      if (!has(board.members, by)) return "not a member";
+      if (board.proposals[op.id].replies.length >= MAX_ASKS) return `a proposal holds at most ${MAX_ASKS} replies`;
+      return no(isStr(op.text, MAX_TEXT) && op.text.trim().length > 0, "bad text");
+    }
+    case "proposal.resolve": {
+      if (!has(board.proposals, op.id)) return "no such proposal";
+      const p = board.proposals[op.id];
+      if (p.state !== "open") return "proposal is not open";
+      if (!isStr(op.why, MAX_TEXT)) return "bad why";
+      const to = threadOf(board, p.to);
+      return no(by === board.ownerId || (to !== null && to.ownerId === by), "only the creator of the target card or the board owner may resolve");
+    }
+    case "decision.add":
+      if (has(board.decisions, op.decision.id)) return "decision exists";
+      if (Object.keys(board.decisions).length >= MAX_DECISIONS) return `a board holds at most ${MAX_DECISIONS} decisions`;
+      return decisionError(op.decision as unknown as Record<string, unknown>, by);
+    case "ledger.put": {
+      if (op.items.length > MAX_LEDGER_PER_OP) return `at most ${MAX_LEDGER_PER_OP} items per op`;
+      if (op.remove.length > MAX_LEDGER_PER_OP || !op.remove.every(isId)) return "bad remove";
+      for (let i = 0; i < op.items.length; i++) {
+        const bad = ledgerItemError(op.items[i], by);
+        if (bad) return `items[${i}]: bad ${bad}`;
+        const item = op.items[i] as LedgerItem;
+        const prev = has(board.ledger, item.id) ? board.ledger[item.id] : undefined;
+        if (item.state === "confirmed" && prev?.state !== "confirmed") return `items[${i}]: only ledger.confirm may confirm`;
+        if (prev && item.ownerId !== prev.ownerId) return `items[${i}]: only ledger.owner may change ownerId`;
+        if (item.ownerId !== null && !prev && !has(board.members, item.ownerId)) return `items[${i}]: bad ownerId`;
+      }
+      const ids = new Set(Object.keys(board.ledger));
+      for (const id of op.remove) ids.delete(id);
+      for (const item of op.items) ids.add(item.id);
+      return no(ids.size <= MAX_LEDGER, `a board holds at most ${MAX_LEDGER} ledger items`);
+    }
+    case "ledger.confirm": {
+      if (!has(board.ledger, op.id)) return "no such ledger item";
+      if (!has(board.members, by)) return "not a member";
+      const item = board.ledger[op.id];
+      if (item.answer === null) return "the item has no answer";
+      return no(!op.accept || item.state !== "confirmed", "already confirmed");
+    }
+    case "ledger.owner":
+      if (by !== board.ownerId) return "only the board owner may set a ledger owner";
+      if (!has(board.ledger, op.id)) return "no such ledger item";
+      return no(op.ownerId === null || has(board.members, op.ownerId), "owner is not a member");
+  }
+}
+
+/** Who may upload a content id that a MapItem (its map's adder) or a ledger crop (the item's ingester) names, or null. */
+function namedContentUploader(board: Board, contentId: string): MemberId | null {
+  if (!CONTENT_ID.test(contentId)) return null;
+  for (const map of Object.values(board.maps)) {
+    for (const item of Object.values(map.items)) if (item.contentId === contentId) return map.by;
+  }
+  for (const l of Object.values(board.ledger)) {
+    if (l.ask.crop === contentId || l.answer?.crop === contentId) return l.ingested.by;
+  }
+  return null;
+}
+
+/** A notice.add fits when the board is under the cap, or applyOp can drop an old pulled or skipped one. */
+function roomHasNoticeRoom(board: Board): boolean {
+  const notices = Object.values(board.notices);
+  return notices.length < NOTICE_CAP || notices.some((n) => n.state !== "new");
+}
+
+/** Caps for the ops the room makes itself. */
+function roomOpFits(board: Board, op: Op): boolean {
+  if (op.op === "notice.add") return roomHasNoticeRoom(board);
+  if (op.op === "proposal.add") return Object.keys(board.proposals).length < MAX_PROPOSALS;
+  if (op.op === "decision.add") return has(board.decisions, op.decision.id) || Object.keys(board.decisions).length < MAX_DECISIONS;
+  return true;
+}
+
+/** The entity id a refused reply names. */
+function idOf(op: Op): string | null {
+  switch (op.op) {
+    case "card.add":
+      return op.card.id;
+    case "wire.add":
+      return op.wire.id;
+    case "ask.add":
+      return op.ask.id;
+    case "context.add":
+      return op.item.id;
+    case "member.put":
+      return op.member.id;
+    case "map.put":
+      return op.map.id;
+    case "map.items":
+      return op.mapId;
+    case "region.put":
+      return op.region.id;
+    case "notice.add":
+      return op.notice.id;
+    case "proposal.add":
+      return op.proposal.id;
+    case "decision.add":
+      return op.decision.id;
+    case "board.rename":
+    case "board.sharing":
+    case "board.project":
+    case "board.owner":
+    case "ledger.put":
+      return null;
+    default:
+      return op.id;
   }
 }
 
@@ -882,18 +1306,32 @@ export class BoardRoom extends DurableObject<Env> {
         if (parsed) directLookup = parsed;
       } catch {}
     }
+    let project: Board["project"] = null;
+    try {
+      const raw = meta.get("project");
+      if (raw) project = JSON.parse(raw);
+    } catch {}
     const board: Board = {
       id,
       name,
       sharingMode,
       ...(directLookup ? { directLookup } : {}),
+      ownerId: meta.get("ownerId") ?? null,
+      project,
       members: {},
       cards: {},
       wires: {},
       asks: {},
       contexts: {},
       history: [],
+      maps: {},
+      regions: {},
+      notices: {},
+      proposals: {},
+      decisions: {},
+      ledger: {},
     };
+    const items: [string, MapItem][] = [];
     for (const row of sql.exec<{ kind: Kind; id: string; json: string }>("SELECT kind, id, json FROM entities").toArray()) {
       if (row.id === "__proto__") continue;
       const value = JSON.parse(row.json);
@@ -902,8 +1340,16 @@ export class BoardRoom extends DurableObject<Env> {
       else if (row.kind === "ask") board.asks[row.id] = value;
       else if (row.kind === "context") board.contexts[row.id] = value;
       else if (row.kind === "history") board.history.push(value);
-      else board.wires[row.id] = value;
+      else if (row.kind === "wire") board.wires[row.id] = value;
+      else if (row.kind === "map") board.maps[row.id] = { ...value, items: {} };
+      else if (row.kind === "mapitem") items.push([JSON.parse(row.id)[0], value]);
+      else if (row.kind === "region") board.regions[row.id] = value;
+      else if (row.kind === "notice") board.notices[row.id] = value;
+      else if (row.kind === "proposal") board.proposals[row.id] = value;
+      else if (row.kind === "decision") board.decisions[row.id] = value;
+      else if (row.kind === "ledger") board.ledger[row.id] = value;
     }
+    for (const [mapId, item] of items) if (has(board.maps, mapId) && item.id !== "__proto__") board.maps[mapId].items[item.id] = item;
     board.history.sort((a, b) => a.id - b.id);
     this.ensureStorageTable(board);
     return board;
@@ -952,12 +1398,20 @@ export class BoardRoom extends DurableObject<Env> {
       name,
       sharingMode: mode,
       ...(lookup ? { directLookup: lookup } : {}),
+      ownerId: null,
+      project: null,
       members: {},
       cards: {},
       wires: {},
       asks: {},
       contexts: {},
       history: [],
+      maps: {},
+      regions: {},
+      notices: {},
+      proposals: {},
+      decisions: {},
+      ledger: {},
     };
     await this.scheduleNextAlarm();
   }
@@ -1035,7 +1489,19 @@ export class BoardRoom extends DurableObject<Env> {
     if (!hashesMatch(await hashSecret(secret), stored)) return { ok: false, status: 403, reason: "invalid_secret" };
     if (this.board.sharingMode !== "stored") return { ok: false, status: 403, reason: "not_stored_mode" };
     if (!has(this.board.members, memberId)) return { ok: false, status: 403, reason: "not_a_member" };
-    if (!has(this.board.contexts, itemId)) return { ok: false, status: 404, reason: "item_not_found" };
+    if (!has(this.board.contexts, itemId)) {
+      // A raw page copy, frame image or crop that a MapItem or a ledger item names.
+      const uploader = namedContentUploader(this.board, itemId);
+      if (uploader === null) return { ok: false, status: 404, reason: "item_not_found" };
+      if (action === "get") return { ok: true, maxBytes: 0, remainingBytes: 0 };
+      if (uploader !== memberId) return { ok: false, status: 403, reason: "not_item_owner" };
+      if (action === "delete") return { ok: true, maxBytes: 0, remainingBytes: 0 };
+      const stats = this.storageStats(itemId);
+      if (stats.existingBytes === 0 && stats.objectCount >= MAX_ROOM_STORAGE_OBJECTS) return { ok: false, status: 413, reason: "room_object_limit" };
+      const remainingBytes = Math.max(0, this.roomStorageCapBytes() - (stats.totalBytes - stats.existingBytes));
+      if (remainingBytes < 1) return { ok: false, status: 413, reason: "room_storage_limit" };
+      return { ok: true, maxBytes: MAX_FILE_BYTES, remainingBytes };
+    }
     const item = this.board.contexts[itemId];
     if (action === "put") {
       if (item.addedBy !== memberId) return { ok: false, status: 403, reason: "not_item_owner" };
@@ -1067,7 +1533,9 @@ export class BoardRoom extends DurableObject<Env> {
   ): Promise<{ ok: true } | { ok: false; status: number; reason: string; message?: string }> {
     if (this.expiredAt !== null) return { ok: false, status: 410, reason: "board_expired" };
     if (!this.board) return { ok: false, status: 404, reason: "room_not_found" };
-    if (!has(this.board.contexts, itemId)) return { ok: false, status: 404, reason: "item_not_found" };
+    if (!has(this.board.contexts, itemId) && namedContentUploader(this.board, itemId) === null) {
+      return { ok: false, status: 404, reason: "item_not_found" };
+    }
     const stats = this.storageStats(itemId);
     const isNew = stats.existingBytes === 0;
     const roomCap = this.roomStorageCapBytes();
@@ -1170,7 +1638,7 @@ export class BoardRoom extends DurableObject<Env> {
       for (const row of rows) {
         const item = has(this.board.contexts, row.item_id) ? this.board.contexts[row.item_id] : undefined;
         if (!item) {
-          toDelete.push(row.item_id);
+          if (namedContentUploader(this.board, row.item_id) === null) toDelete.push(row.item_id);
         } else if (!item.shared && now - row.created_at >= ORPHAN_UPLOAD_TTL_MS) {
           toDelete.push(row.item_id);
         }
@@ -1331,10 +1799,17 @@ export class BoardRoom extends DurableObject<Env> {
         if (memberChanged) {
           this.apply({ op: "member.put", member: effectiveMember }, effectiveMember.id);
         }
+        // The board owner: the hosted owner account's member, else the first member to say hello.
+        let ownerOp: Op | null = null;
+        if (this.board.ownerId === null && (!this.ownerAccountId || effectiveMember.accountId === this.ownerAccountId)) {
+          ownerOp = { op: "board.owner", to: effectiveMember.id };
+          this.apply(ownerOp, effectiveMember.id);
+        }
         ws.serializeAttachment({ memberId: effectiveMember.id, ...(verified ? { verified } : {}) } satisfies Attachment);
         const expiry = this.computeExpiry();
         this.send(ws, { t: "snapshot", board: this.board, online: this.online(), ...(expiry ? { expiry } : {}) });
         if (memberChanged) this.broadcast({ t: "op", op: { op: "member.put", member: effectiveMember }, by: effectiveMember.id }, ws);
+        if (ownerOp) this.broadcast({ t: "op", op: ownerOp, by: "room" }, ws);
         this.broadcast({ t: "presence", online: this.online() });
       } else if (msg.t === "touch") {
         if (!joinedId) {
@@ -1393,7 +1868,21 @@ export class BoardRoom extends DurableObject<Env> {
             },
           };
         }
-        if (!allowed(this.board, opToApply, joinedId)) return;
+        if (opToApply.op === "proposal.reply") opToApply = { ...opToApply, by: joinedId, at: new Date().toISOString() };
+        const reason = refusal(this.board, opToApply, joinedId);
+        if (reason !== null) {
+          this.send(ws, { t: "refused", op: opToApply.op, id: idOf(opToApply), reason });
+          return;
+        }
+        if (opToApply.op === "proposal.add") {
+          // The gatekeeper decides the state; whatever the client sent for room-owned fields is replaced.
+          const check = proposalCheck(this.board, opToApply);
+          const { added, removed } = opToApply.proposal;
+          opToApply = {
+            op: "proposal.add",
+            proposal: { ...opToApply.proposal, added: added ?? [], removed: removed ?? [], state: check ? "bounced" : "open", check, replies: [] },
+          };
+        }
         if (opToApply.op === "board.sharing" && opToApply.mode === "stored" && this.ownerAccountId && this.env.ACCOUNTS) {
           const upgrade = await this.env.ACCOUNTS.getByName(this.ownerAccountId).upgradeBoardToStored(
             this.board.id,
@@ -1411,6 +1900,7 @@ export class BoardRoom extends DurableObject<Env> {
           }
         }
         const prevContexts = this.board.contexts;
+        const prevBoard = this.board;
         const entries = this.apply(opToApply, joinedId);
         if (entries === null) return;
         if (opToApply.op === "board.rename" && this.ownerAccountId && this.env.ACCOUNTS) {
@@ -1448,6 +1938,11 @@ export class BoardRoom extends DurableObject<Env> {
         await this.recordActivity(Date.now(), true);
         this.broadcast({ t: "op", op: opToApply, by: joinedId });
         for (const entry of entries) this.broadcast({ t: "history", entry });
+        const at = new Date().toISOString();
+        for (const roomOp of effectsOf(prevBoard, this.board, opToApply, joinedId, { at, newId: () => crypto.randomUUID() })) {
+          if (!roomOpFits(this.board, roomOp)) continue;
+          if (this.apply(roomOp, joinedId) !== null) this.broadcast({ t: "op", op: roomOp, by: "room" });
+        }
       }
     } catch {
       logEvent("error", "ws_internal_error", { roomId, code: 4500 });
@@ -1480,7 +1975,12 @@ export class BoardRoom extends DurableObject<Env> {
     const board = this.board!;
     const online = new Set(this.online());
     const referenced = new Set<string>();
-    for (const c of Object.values(board.cards)) referenced.add(ownerOf(c));
+    for (const c of Object.values(board.cards)) {
+      referenced.add(ownerOf(c));
+      if (c.kind === "thread" && c.assigneeId) referenced.add(c.assigneeId);
+    }
+    if (board.ownerId) referenced.add(board.ownerId);
+    for (const m of Object.values(board.maps)) referenced.add(m.by);
     for (const a of Object.values(board.asks)) {
       referenced.add(a.from);
       if (a.to !== null) referenced.add(a.to);
@@ -1530,8 +2030,43 @@ export class BoardRoom extends DurableObject<Env> {
       sync("wire", prev.wires, next.wires);
       sync("ask", prev.asks, next.asks);
       sync("context", prev.contexts, next.contexts);
+      if (next.ownerId !== prev.ownerId) {
+        if (next.ownerId) sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('ownerId', ?)", next.ownerId);
+        else sql.exec("DELETE FROM meta WHERE key = 'ownerId'");
+      }
+      if (next.project !== prev.project) {
+        if (next.project) sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('project', ?)", JSON.stringify(next.project));
+        else sql.exec("DELETE FROM meta WHERE key = 'project'");
+      }
+      // A map row holds the map without items; each item is its own row so no row grows past the SQLite value limit.
+      if (next.maps !== prev.maps) {
+        const itemKey = (mapId: string, itemId: string) => JSON.stringify([mapId, itemId]);
+        for (const id of Object.keys(prev.maps)) {
+          if (has(next.maps, id)) continue;
+          sql.exec("DELETE FROM entities WHERE kind = 'map' AND id = ?", id);
+          for (const itemId of Object.keys(prev.maps[id].items)) sql.exec("DELETE FROM entities WHERE kind = 'mapitem' AND id = ?", itemKey(id, itemId));
+        }
+        for (const [id, map] of Object.entries(next.maps)) {
+          const old = has(prev.maps, id) ? prev.maps[id] : undefined;
+          if (old === map) continue;
+          const { items, ...row } = map;
+          sql.exec("INSERT OR REPLACE INTO entities (kind, id, json) VALUES ('map', ?, ?)", id, JSON.stringify(row));
+          const before = old?.items ?? {};
+          for (const itemId of Object.keys(before)) if (!has(items, itemId)) sql.exec("DELETE FROM entities WHERE kind = 'mapitem' AND id = ?", itemKey(id, itemId));
+          for (const [itemId, item] of Object.entries(items)) {
+            if (!has(before, itemId) || before[itemId] !== item) {
+              sql.exec("INSERT OR REPLACE INTO entities (kind, id, json) VALUES ('mapitem', ?, ?)", itemKey(id, itemId), JSON.stringify(item));
+            }
+          }
+        }
+      }
+      sync("region", prev.regions, next.regions);
+      sync("notice", prev.notices, next.notices);
+      sync("proposal", prev.proposals, next.proposals);
+      sync("decision", prev.decisions, next.decisions);
+      sync("ledger", prev.ledger, next.ledger);
       for (const e of entries) sql.exec("INSERT INTO entities (kind, id, json) VALUES ('history', ?, ?)", String(e.id), JSON.stringify(e));
-      for (const e of evicted) sql.exec("DELETE FROM entities (kind, id, json) VALUES ('history', ?, ?)", String(e.id));
+      for (const e of evicted) sql.exec("DELETE FROM entities WHERE kind = 'history' AND id = ?", String(e.id));
     });
     this.board = next;
     return entries;

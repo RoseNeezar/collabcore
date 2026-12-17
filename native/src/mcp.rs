@@ -752,6 +752,10 @@ impl McpSession {
             if let Some(sc) = result.get("structuredContent").filter(|v| !v.is_null()) {
                 return Ok(sc.clone());
             }
+            // An inline image (such as a screenshot tool's answer) comes back with its text.
+            if let Some(img) = result.get("content").and_then(Value::as_array).and_then(|a| a.iter().find(|c| c["type"] == "image")) {
+                return Ok(json!({ "image": { "data": img["data"], "mimeType": img["mimeType"] }, "text": extract_text(&result) }));
+            }
             let text = extract_text(&result);
             if let Ok(v) = serde_json::from_str::<Value>(&text) {
                 return Ok(v);

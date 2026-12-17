@@ -77,7 +77,7 @@ fn slack_callback_port() -> u16 {
         .unwrap_or(SLACK_OAUTH_CALLBACK_PORT)
 }
 
-/// Whether a source can connect via remote MCP (OAuth + DCR or pre-registered client).
+/// Whether a source connects directly via remote MCP or routes through the card's T3 Code agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpSupport {
     Supported {
@@ -86,10 +86,8 @@ pub enum McpSupport {
         scopes: Vec<String>,
         oauth: crate::mcp::OAuthOptions,
     },
-    LinkOnly {
-        /// Plain one-line user-facing explanation (no jargon).
-        reason: Option<&'static str>,
-    },
+    /// Fetched through the card's agent in T3 Code using whatever connectors/MCPs the agent has enabled.
+    AgentMcp,
 }
 
 #[derive(Debug, Clone)]
@@ -195,13 +193,13 @@ pub fn cap_text(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn cap_title(title: &str) -> String {
+pub fn cap_title(title: &str) -> String {
     let clean = title.split_whitespace().collect::<Vec<_>>().join(" ");
     let clean = if clean.is_empty() { "Untitled".to_string() } else { clean };
     clean.chars().take(MAX_TITLE).collect()
 }
 
-fn sanitize_doc_kind(raw: &str, default: &str) -> String {
+pub fn sanitize_doc_kind(raw: &str, default: &str) -> String {
     let k: String = raw
         .to_lowercase()
         .chars()
@@ -215,8 +213,60 @@ fn sanitize_doc_kind(raw: &str, default: &str) -> String {
     }
 }
 
-fn now_iso() -> String {
+pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Concise single-line plain preview of locally cached context text for display on a card.
+pub fn text_preview(text: &str) -> Option<String> {
+    let mut heading: Option<String> = None;
+    let mut parts: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() || trimmed.chars().all(|c| matches!(c, '-' | '_' | '*' | '=' | '|' | ' ')) {
+            continue;
+        }
+        let is_h1 = trimmed.starts_with("# ") && !trimmed.starts_with("##");
+        let cleaned: String = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches(['-', '*', '>', ' '])
+            .chars()
+            .filter(|c| !matches!(c, '*' | '`' | '_'))
+            .collect();
+        let line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            continue;
+        }
+        if is_h1 && heading.is_none() && parts.is_empty() {
+            heading = Some(line);
+            continue;
+        }
+        parts.push(line);
+        if parts.iter().map(|p| p.len()).sum::<usize>() >= 220 {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        if let Some(h) = heading {
+            parts.push(h);
+        } else {
+            return None;
+        }
+    }
+    let joined = parts.join(" · ");
+    let count = joined.chars().count();
+    if count <= 180 {
+        Some(joined)
+    } else {
+        let mut s: String = joined.chars().take(179).collect();
+        s.push('…');
+        Some(s)
+    }
 }
 
 fn env_url(var: &str) -> Option<String> {
@@ -446,9 +496,7 @@ impl ContextAdapter for GoogleDriveAdapter {
                 oauth,
             }
         } else {
-            McpSupport::LinkOnly {
-                reason: Some("Google Drive sign-in isn't set up here. Paste a link instead."),
-            }
+            McpSupport::AgentMcp
         }
     }
 
@@ -460,6 +508,8 @@ impl ContextAdapter for GoogleDriveAdapter {
             "sheet".into()
         } else if path.starts_with("presentation/") {
             "slides".into()
+        } else if path.contains("folders/") {
+            "folder".into()
         } else {
             "file".into()
         }
@@ -588,9 +638,7 @@ impl ContextAdapter for FigmaAdapter {
                 oauth: crate::mcp::OAuthOptions::default(),
             }
         } else {
-            McpSupport::LinkOnly {
-                reason: Some("Figma sign-in isn't available here. Paste a link instead."),
-            }
+            McpSupport::AgentMcp
         }
     }
 
@@ -731,9 +779,7 @@ impl ContextAdapter for SlackAdapter {
                 oauth,
             }
         } else {
-            McpSupport::LinkOnly {
-                reason: Some("Slack sign-in isn't available here. Paste a link instead."),
-            }
+            McpSupport::AgentMcp
         }
     }
 
@@ -884,9 +930,7 @@ impl ContextAdapter for GitHubAdapter {
                 oauth,
             }
         } else {
-            McpSupport::LinkOnly {
-                reason: Some("GitHub sign-in isn't set up here. Paste a link instead."),
-            }
+            McpSupport::AgentMcp
         }
     }
 
@@ -1007,6 +1051,6 @@ impl ContextAdapter for LinkAdapter {
         "Add a link".into()
     }
     fn mcp_support(&self) -> McpSupport {
-        McpSupport::LinkOnly { reason: None }
+        McpSupport::AgentMcp
     }
 }

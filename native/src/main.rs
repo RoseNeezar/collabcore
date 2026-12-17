@@ -3,13 +3,27 @@ mod app;
 mod automation;
 mod board;
 mod context_adapter;
+mod email;
+mod figma;
+mod import;
+mod import_ui;
+mod ledger;
+mod ledger_ui;
+mod map_ui;
+mod maps;
 mod mcp;
+mod proposal_ui;
+mod proposals;
+mod pull_server;
 mod room;
+mod screen_ui;
+mod screens;
 mod sharing;
 mod store;
 mod t3;
 mod ui;
 mod webview;
+mod worktree;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
@@ -36,6 +50,14 @@ fn main() {
             t.font_size = px(13.);
         });
         cx.on_window_closed(|cx, _| cx.quit()).detach();
+        // e2e runs share the machine with a person at work: no Dock icon, no activation, no key window.
+        #[cfg(feature = "automation")]
+        let quiet = std::env::var_os("COLLABCORE_AUTOMATION").is_some();
+        #[cfg(not(feature = "automation"))]
+        let quiet = false;
+        if quiet {
+            cx.set_activation_policy(ActivationPolicy::Accessory);
+        }
         // The header row is the title bar: AppKit draws only the traffic lights, and the header moves the window.
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
@@ -46,6 +68,7 @@ fn main() {
             app_owns_titlebar_drag: true,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(820.)), cx))),
             window_min_size: Some(size(px(900.), px(560.))),
+            focus: !quiet,
             ..Default::default()
         };
         let (_window, _view) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| app::CollabCore::new(cfg, window, cx))).expect("open window");
@@ -53,6 +76,8 @@ fn main() {
         if std::env::var_os("COLLABCORE_AUTOMATION").is_some() {
             automation::start(_window, _view, cx);
         }
-        cx.activate(true);
+        if !quiet {
+            cx.activate(true);
+        }
     });
 }

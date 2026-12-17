@@ -122,6 +122,22 @@ fn run(line: &str, window: AnyWindowHandle, app: &Entity<CollabCore>, cx: &mut A
                     Err(error) => json!({"ok": false, "error": error}),
                 }
             }
+            // add-screen <path>: the same as dropping a screen image on the Screens view.
+            "add-screen" => {
+                let path = std::path::PathBuf::from(arg.trim());
+                match app.update(cx, |s, cx| s.add_screen_image(path, None, cx)) {
+                    Ok(key) => json!({"ok": true, "id": key}),
+                    Err(error) => json!({"ok": false, "error": error}),
+                }
+            }
+            // add-email <path>: the same as dropping an email thread file on the Questions view.
+            "add-email" => {
+                let path = std::path::PathBuf::from(arg.trim());
+                match app.update(cx, |s, cx| s.add_email_file(path, cx)) {
+                    Ok(id) => json!({"ok": true, "id": id}),
+                    Err(error) => json!({"ok": false, "error": error}),
+                }
+            }
             _ => json!({"ok": false, "error": format!("unknown command {cmd}")}),
         }
     });

@@ -17,7 +17,10 @@ pub const MAX_THREAD_CONTEXT: usize = 20;
 pub const MAX_BOARD_CONTEXT: usize = 50;
 pub const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 pub const MAX_SHARED_TEXT_BYTES: u64 = 64 * 1024;
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
+pub const NOTICE_CAP: usize = 2000;
+/// Spec, summary and notice text cap (MAX_TEXT in the room).
+pub const MAX_TEXT: usize = 2000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -244,6 +247,9 @@ pub struct PullRequest {
     pub title: Option<String>,
     pub state: PrState,
     pub review: Option<Review>,
+    /// Changed file paths. Absent on old data.
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -269,6 +275,9 @@ pub struct ThreadFacts {
     pub pull_requests: Vec<PullRequest>,
     pub latest: Option<Latest>,
     pub seen_at: String,
+    /// Files the branch changed against its base, read with plain local git (cap 300).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -290,8 +299,29 @@ pub struct Closed {
     #[serde(rename = "as")]
     pub as_: CloseAs,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
     pub by: String,
     pub at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Spec {
+    pub text: String,
+    pub version: u64,
+    pub by: String,
+    pub at: String,
+}
+
+/// `sources` hold a map id or "mapId/itemId".
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CardScope {
+    #[serde(default)]
+    pub regions: Vec<String>,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub endpoints: Vec<String>,
 }
 
 /// Typed view of a card whose `kind` is "thread". Cards are stored as raw JSON so other kinds round-trip untouched.
@@ -310,9 +340,20 @@ pub struct ThreadCard {
     pub t3: Option<T3Ref>,
     pub facts: Option<ThreadFacts>,
     pub closed: Option<Closed>,
+    #[serde(default)]
+    pub assignee_id: Option<String>,
+    #[serde(default)]
+    pub spec: Option<Spec>,
+    #[serde(default)]
+    pub scope: CardScope,
 }
 
 impl ThreadCard {
+    /// Who builds it: the assignee when set, else the creator.
+    pub fn driver(&self) -> &str {
+        self.assignee_id.as_deref().unwrap_or(&self.owner_id)
+    }
+
     pub fn from_json(card: &Json) -> Option<ThreadCard> {
         if card.get("kind").and_then(Value::as_str) != Some("thread") {
             return None;
@@ -607,6 +648,300 @@ pub struct HistoryEntry {
 
 pub const HISTORY_CAP: usize = 500;
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BoardProject {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Ingested {
+    pub by: String,
+    pub model: String,
+    pub at: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MapItemKind {
+    Page,
+    Frame,
+    Attachment,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapItem {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub url: String,
+    pub kind: MapItemKind,
+    pub summary: String,
+    pub edited_at: String,
+    #[serde(default)]
+    pub contracts: Vec<String>,
+    pub content_id: Option<String>,
+    pub hash: Option<String>,
+    pub duplicate_of: Option<String>,
+    pub ingested: Ingested,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MapSource {
+    Notion,
+    Gdoc,
+    Figma,
+    File,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextMap {
+    pub id: String,
+    pub by: String,
+    pub source: MapSource,
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub refreshed_at: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub canonical_of: Option<String>,
+    /// Sent only on a map's first `map.put`; the room refuses items on an existing map.
+    #[serde(default, deserialize_with = "deserialize_lossy_map", skip_serializing_if = "BTreeMap::is_empty")]
+    pub items: BTreeMap<String, MapItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Region {
+    pub id: String,
+    pub map_id: String,
+    pub frame_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub label: String,
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    pub by: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NoticeKind {
+    HeadsUp,
+    MustReview,
+    Report,
+    Bounce,
+    Reversed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoticeState {
+    New,
+    Pulled,
+    Skipped,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoticeFrom {
+    pub source: String,
+    pub item_id: Option<String>,
+    pub decision_id: Option<String>,
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub prs: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notice {
+    pub id: String,
+    pub to: String,
+    pub kind: NoticeKind,
+    pub text: String,
+    pub from: NoticeFrom,
+    pub state: NoticeState,
+    /// A member id, or "room".
+    pub by: String,
+    pub at: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetKind {
+    Region,
+    Page,
+    Contract,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProposalTarget {
+    pub kind: TargetKind,
+    pub id: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProposalState {
+    Bounced,
+    #[default]
+    Open,
+    Approved,
+    Rejected,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reply {
+    pub by: String,
+    pub text: String,
+    pub at: String,
+}
+
+/// In `proposal.add` a client leaves state, check, added, removed and replies to the room.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub id: String,
+    pub from: Option<String>,
+    pub to: String,
+    pub by: String,
+    pub change: String,
+    pub reason: String,
+    pub target: ProposalTarget,
+    #[serde(default)]
+    pub added: Vec<String>,
+    #[serde(default)]
+    pub removed: Vec<String>,
+    #[serde(default)]
+    pub state: ProposalState,
+    #[serde(default)]
+    pub check: Option<String>,
+    #[serde(default)]
+    pub replies: Vec<Reply>,
+    pub at: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionOutcome {
+    Approved,
+    Rejected,
+    Logged,
+    Confirmed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DecisionTarget {
+    pub kind: String,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Decision {
+    pub id: String,
+    pub proposal_id: Option<String>,
+    pub ledger_id: Option<String>,
+    pub by: String,
+    pub text: String,
+    pub why: String,
+    pub outcome: DecisionOutcome,
+    pub target: Option<DecisionTarget>,
+    #[serde(default)]
+    pub possibly_reversed_by: Option<String>,
+    pub at: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProofSource {
+    Figma,
+    Notion,
+    Email,
+    File,
+    Manual,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProofAttachment {
+    pub url: String,
+    pub text: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Proof {
+    pub quote: String,
+    pub author: String,
+    pub at: String,
+    pub url: String,
+    pub source: ProofSource,
+    pub attachment: Option<ProofAttachment>,
+    pub frame_id: Option<String>,
+    pub crop: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LedgerAnswer {
+    #[serde(flatten)]
+    pub proof: Proof,
+    pub why: String,
+    /// false shows as "possibly answered".
+    pub sure: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LedgerState {
+    Open,
+    Answered,
+    Superseded,
+    Confirmed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LedgerFlag {
+    Orphaned,
+    Conflict,
+    Mismatch,
+    Ambiguous,
+    NoOwner,
+    Duplicate,
+    Reversed,
+    Partial,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerItem {
+    pub id: String,
+    pub ask: Proof,
+    pub state: LedgerState,
+    #[serde(default)]
+    pub flags: Vec<LedgerFlag>,
+    #[serde(default)]
+    pub candidates: Vec<String>,
+    pub owner_id: Option<String>,
+    pub raised_by: String,
+    pub answer: Option<LedgerAnswer>,
+    pub region_id: Option<String>,
+    #[serde(default)]
+    pub scope: Vec<String>,
+    #[serde(default)]
+    pub closed_in_source: bool,
+    pub decision_id: Option<String>,
+    pub ingested: Ingested,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Board {
     pub id: String,
@@ -627,6 +962,24 @@ pub struct Board {
     pub contexts: BTreeMap<String, ContextItem>,
     #[serde(default, deserialize_with = "deserialize_lossy_vec")]
     pub history: Vec<HistoryEntry>,
+    /// Set by the room only.
+    #[serde(default, rename = "ownerId")]
+    pub owner_id: Option<String>,
+    /// The T3 Code project of this board.
+    #[serde(default)]
+    pub project: Option<BoardProject>,
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
+    pub maps: BTreeMap<String, ContextMap>,
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
+    pub regions: BTreeMap<String, Region>,
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
+    pub notices: BTreeMap<String, Notice>,
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
+    pub proposals: BTreeMap<String, Proposal>,
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
+    pub decisions: BTreeMap<String, Decision>,
+    #[serde(default, deserialize_with = "deserialize_lossy_map")]
+    pub ledger: BTreeMap<String, LedgerItem>,
 }
 
 impl Board {
@@ -695,6 +1048,77 @@ pub enum Op {
     },
     #[serde(rename = "context.del")]
     ContextDel { id: String },
+    #[serde(rename = "board.project")]
+    BoardProject { project: Option<BoardProject> },
+    #[serde(rename = "board.owner")]
+    BoardOwner { to: String },
+    #[serde(rename = "map.put")]
+    MapPut { map: ContextMap },
+    #[serde(rename = "map.items")]
+    MapItems {
+        #[serde(rename = "mapId")]
+        map_id: String,
+        #[serde(deserialize_with = "deserialize_lossy_vec")]
+        upsert: Vec<MapItem>,
+        remove: Vec<String>,
+        /// None: keep the stored value. Some(None): clear it.
+        #[serde(rename = "refreshedAt", default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        refreshed_at: Option<Option<String>>,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        version: Option<Option<String>>,
+    },
+    #[serde(rename = "map.del")]
+    MapDel { id: String },
+    #[serde(rename = "region.put")]
+    RegionPut { region: Region },
+    #[serde(rename = "region.del")]
+    RegionDel { id: String },
+    #[serde(rename = "notice.add")]
+    NoticeAdd { notice: Notice },
+    #[serde(rename = "notice.state")]
+    NoticeState { id: String, state: NoticeState },
+    #[serde(rename = "proposal.add")]
+    ProposalAdd { proposal: Proposal },
+    /// A client sends id and text; the room adds by and at.
+    #[serde(rename = "proposal.reply")]
+    ProposalReply {
+        id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
+    },
+    #[serde(rename = "proposal.resolve")]
+    ProposalResolve { id: String, outcome: ProposalState, why: String },
+    #[serde(rename = "decision.add")]
+    DecisionAdd { decision: Decision },
+    #[serde(rename = "ledger.put")]
+    LedgerPut {
+        #[serde(deserialize_with = "deserialize_lossy_vec")]
+        items: Vec<LedgerItem>,
+        remove: Vec<String>,
+    },
+    #[serde(rename = "ledger.confirm")]
+    LedgerConfirm { id: String, accept: bool },
+    #[serde(rename = "ledger.owner")]
+    LedgerOwner {
+        id: String,
+        #[serde(rename = "ownerId")]
+        owner_id: Option<String>,
+    },
+    /// An op from a newer room. Applying it changes nothing.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Tells a present key (even `null`) from an absent one: absent stays None through `default`.
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -756,6 +1180,16 @@ pub enum ServerMessage {
         #[serde(default)]
         used: Option<u64>,
     },
+    /// Sent to the sender only, when the room refuses an op.
+    Refused {
+        op: String,
+        #[serde(default)]
+        id: Option<String>,
+        reason: String,
+    },
+    /// A message from a newer room. Ignored.
+    #[serde(other)]
+    Unknown,
 }
 
 fn valid_parent(board: &Board, card_id: &str, parent_id: Option<&str>) -> bool {
@@ -925,7 +1359,159 @@ pub fn apply_op(board: &mut Board, op: &Op) {
         Op::ContextDel { id } => {
             board.contexts.remove(id);
         }
+        Op::BoardProject { project } => board.project = project.clone(),
+        Op::BoardOwner { to } => {
+            if board.members.contains_key(to) {
+                board.owner_id = Some(to.clone());
+            }
+        }
+        Op::MapPut { map } => {
+            let mut map = map.clone();
+            if let Some(prev) = board.maps.get(&map.id) {
+                map.items = prev.items.clone();
+            }
+            board.maps.insert(map.id.clone(), map);
+        }
+        Op::MapItems { map_id, upsert, remove, refreshed_at, version } => {
+            let Some(map) = board.maps.get_mut(map_id) else { return };
+            for id in remove {
+                map.items.remove(id);
+            }
+            for item in upsert {
+                map.items.insert(item.id.clone(), item.clone());
+            }
+            if let Some(r) = refreshed_at {
+                map.refreshed_at = r.clone();
+            }
+            if let Some(v) = version {
+                map.version = v.clone();
+            }
+        }
+        Op::MapDel { id } => {
+            board.maps.remove(id);
+        }
+        Op::RegionPut { region } => {
+            board.regions.insert(region.id.clone(), region.clone());
+        }
+        Op::RegionDel { id } => {
+            board.regions.remove(id);
+        }
+        Op::NoticeAdd { notice } => {
+            if board.notices.contains_key(&notice.id) {
+                return;
+            }
+            board.notices.insert(notice.id.clone(), notice.clone());
+            let over = board.notices.len().saturating_sub(NOTICE_CAP);
+            if over > 0 {
+                let mut old: Vec<(String, String)> =
+                    board.notices.values().filter(|n| n.state != NoticeState::New).map(|n| (n.at.clone(), n.id.clone())).collect();
+                old.sort();
+                for (_, id) in old.into_iter().take(over) {
+                    board.notices.remove(&id);
+                }
+            }
+        }
+        Op::NoticeState { id, state } => {
+            if let Some(n) = board.notices.get_mut(id) {
+                n.state = *state;
+            }
+        }
+        Op::ProposalAdd { proposal } => {
+            if !board.proposals.contains_key(&proposal.id) {
+                board.proposals.insert(proposal.id.clone(), proposal.clone());
+            }
+        }
+        Op::ProposalReply { id, text, by, at } => {
+            let (Some(p), Some(by), Some(at)) = (board.proposals.get_mut(id), by, at) else { return };
+            p.replies.push(Reply { by: by.clone(), text: text.clone(), at: at.clone() });
+        }
+        Op::ProposalResolve { id, outcome, .. } => {
+            if let Some(p) = board.proposals.get_mut(id).filter(|p| p.state == ProposalState::Open) {
+                p.state = *outcome;
+            }
+        }
+        Op::DecisionAdd { decision } => {
+            board.decisions.insert(decision.id.clone(), decision.clone());
+        }
+        Op::LedgerPut { items, remove } => {
+            for id in remove {
+                board.ledger.remove(id);
+            }
+            for item in items {
+                board.ledger.insert(item.id.clone(), item.clone());
+            }
+        }
+        Op::LedgerConfirm { id, accept } => {
+            let Some(item) = board.ledger.get_mut(id).filter(|l| l.answer.is_some()) else { return };
+            if *accept {
+                item.state = LedgerState::Confirmed;
+            } else {
+                item.answer = None;
+                item.state = LedgerState::Open;
+            }
+        }
+        Op::LedgerOwner { id, owner_id } => {
+            if let Some(item) = board.ledger.get_mut(id) {
+                item.owner_id = owner_id.clone();
+            }
+        }
+        Op::Unknown => {}
     }
+}
+
+/// Done and total over the direct children of a card that are not dropped.
+pub fn rollup_of(board: &Board, card_id: &str) -> (usize, usize) {
+    let kids: Vec<ThreadCard> = board
+        .cards
+        .values()
+        .filter_map(ThreadCard::from_json)
+        .filter(|c| c.parent_id.as_deref() == Some(card_id) && c.closed.as_ref().is_none_or(|x| x.as_ != CloseAs::Dropped))
+        .collect();
+    (kids.iter().filter(|c| c.closed.is_some()).count(), kids.len())
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Collision {
+    pub a: String,
+    pub b: String,
+    pub files: Vec<String>,
+}
+
+/// Pairs of open thread cards that change the same file: local `facts.files` plus the files of open pull requests. Cards in id order, files sorted.
+pub fn collisions_of(board: &Board) -> Vec<Collision> {
+    let open: Vec<(String, std::collections::BTreeSet<String>)> = board
+        .cards
+        .values()
+        .filter_map(ThreadCard::from_json)
+        .filter(|c| c.closed.is_none())
+        .map(|c| {
+            let local = c.facts.iter().flat_map(|f| f.files.iter().cloned());
+            let files = c.facts.iter().flat_map(|f| &f.pull_requests).filter(|p| p.state == PrState::Open).flat_map(|p| p.files.iter().cloned()).chain(local).collect();
+            (c.id, files)
+        })
+        .filter(|(_, f): &(String, std::collections::BTreeSet<String>)| !f.is_empty())
+        .collect();
+    let mut out = vec![];
+    for (i, (a, fa)) in open.iter().enumerate() {
+        for (b, fb) in &open[i + 1..] {
+            let files: Vec<String> = fa.intersection(fb).cloned().collect();
+            if !files.is_empty() {
+                out.push(Collision { a: a.clone(), b: b.clone(), files });
+            }
+        }
+    }
+    out
+}
+
+/// Ledger items still open for a card: state open, or answered but not sure.
+pub fn open_items_for<'a>(board: &'a Board, card_id: &str) -> Vec<&'a LedgerItem> {
+    let regions = board.cards.get(card_id).and_then(ThreadCard::from_json).map(|c| c.scope.regions).unwrap_or_default();
+    board
+        .ledger
+        .values()
+        .filter(|l| l.state == LedgerState::Open || (l.state == LedgerState::Answered && l.answer.as_ref().is_some_and(|a| !a.sure)))
+        .filter(|l| l.scope.iter().any(|c| c == card_id) || l.region_id.as_ref().is_some_and(|r| regions.contains(r)))
+        .collect()
 }
 
 /// Appends a room-written entry, keeping only the newest HISTORY_CAP, mirroring addHistory in board.ts.

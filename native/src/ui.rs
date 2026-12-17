@@ -11,13 +11,15 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashMap;
 
-const GROUND: u32 = 0x15171c;
-const PANEL: u32 = 0x1b1e25;
-const RAISED: u32 = 0x232732;
-const LINE: u32 = 0x2e3340;
-const TEXT: u32 = 0xeceae4;
-const MUTED: u32 = 0x9aa1ae;
+pub(crate) const GROUND: u32 = 0x15171c;
+pub(crate) const PANEL: u32 = 0x1b1e25;
+pub(crate) const RAISED: u32 = 0x232732;
+pub(crate) const LINE: u32 = 0x2e3340;
+pub(crate) const TEXT: u32 = 0xeceae4;
+pub(crate) const MUTED: u32 = 0x9aa1ae;
 const DOT: u32 = 0x252933;
+/// Warnings: shared files, must-review notices.
+pub(crate) const WARN: u32 = 0xe0a458;
 const HEADER_H: f32 = 40.;
 const RAIL_W: f32 = 248.;
 
@@ -72,7 +74,7 @@ pub fn headline(n: usize) -> String {
 // Status is a shape plus a word, both in the text colour. Colour is kept for people.
 
 #[derive(Clone, Copy, PartialEq)]
-enum Shape {
+pub(crate) enum Shape {
     Dot,
     Ring,
     Triangle,
@@ -82,7 +84,7 @@ enum Shape {
     Dash,
 }
 
-fn shape_of(s: Status) -> Shape {
+pub(crate) fn shape_of(s: Status) -> Shape {
     match s {
         Status::Working => Shape::Dot,
         Status::NeedsSomeone => Shape::Triangle,
@@ -121,7 +123,7 @@ fn stroke(window: &mut Window, pts: &[Point<Pixels>], width: Pixels, dash: Optio
     }
 }
 
-fn glyph(shape: Shape, d: f32, color: Hsla) -> impl IntoElement {
+pub(crate) fn glyph(shape: Shape, d: f32, color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |b, _, window, _| {
@@ -189,13 +191,13 @@ fn ring(color: Hsla) -> Vec<BoxShadow> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Primary,
     Secondary,
     Ghost,
 }
 
-fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, kind: Kind, disabled: bool, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
+pub(crate) fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, kind: Kind, disabled: bool, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
     let (bg, fg, border) = match kind {
         Kind::Primary => (c(TEXT), c(GROUND), c(TEXT)),
         Kind::Secondary => (transparent_black(), c(TEXT), c(LINE)),
@@ -232,7 +234,7 @@ fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, kind: Kin
         .into_any_element()
 }
 
-fn h_label(text: impl Into<SharedString>) -> Div {
+pub(crate) fn h_label(text: impl Into<SharedString>) -> Div {
     div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(c(MUTED)).child(text.into())
 }
 
@@ -244,7 +246,7 @@ fn say(text: String, mono: &SharedString, z: f32) -> Div {
     div().p(px(8. * z)).rounded(px(6. * z)).bg(c(GROUND)).font_family(mono.clone()).text_size(px(11.5 * z)).line_height(relative(1.5)).child(text)
 }
 
-fn chip(text: impl Into<SharedString>, z: f32) -> Div {
+pub(crate) fn chip(text: impl Into<SharedString>, z: f32) -> Div {
     div().flex_none().px(px(6. * z)).py(px(2. * z)).rounded(px(5. * z)).border_1().border_color(c(LINE)).text_size(px(11.5 * z)).text_color(c(MUTED)).child(text.into())
 }
 
@@ -252,7 +254,7 @@ fn blank(input: &Entity<gpui_kit::component::input::InputState>, cx: &App) -> bo
     input.read(cx).value().trim().is_empty()
 }
 
-fn scroll_box(id: impl Into<SharedString>, max_h: f32) -> Stateful<Div> {
+pub(crate) fn scroll_box(id: impl Into<SharedString>, max_h: f32) -> Stateful<Div> {
     div().id(ElementId::Name(id.into())).flex().flex_col().max_h(px(max_h)).overflow_y_scroll().border_1().border_color(c(LINE)).rounded(px(8.))
 }
 
@@ -260,7 +262,7 @@ fn menu_row(id: impl Into<SharedString>, py: f32) -> Stateful<Div> {
     div().id(ElementId::Name(id.into())).px(px(10.)).py(px(py)).cursor_pointer().hover(|s| s.bg(c(RAISED)))
 }
 
-fn modal_card(title: &'static str, w: f32, pad: f32, gap: f32, title_size: f32) -> Div {
+pub(crate) fn modal_card(title: &'static str, w: f32, pad: f32, gap: f32, title_size: f32) -> Div {
     div().w(px(w)).p(px(pad)).flex().flex_col().gap(px(gap)).bg(c(PANEL)).border_1().border_color(c(LINE)).rounded(px(12.)).shadow_lg().child(div().text_size(px(title_size)).font_weight(FontWeight::SEMIBOLD).child(title))
 }
 
@@ -269,7 +271,7 @@ fn link(id: &'static str, label: &'static str, on_click: impl Fn(&ClickEvent, &m
     div().id(id).cursor_pointer().text_size(px(11.5)).text_color(c(MUTED)).hover(|s| s.text_color(c(TEXT))).child(label).on_click(on_click).test_support()
 }
 
-fn text_input(id: &'static str, state: &Entity<gpui_kit::component::input::InputState>) -> AnyElement {
+pub(crate) fn text_input(id: &'static str, state: &Entity<gpui_kit::component::input::InputState>) -> AnyElement {
     div().id(id).w_full().child(Input::new(state)).test_support().into_any_element()
 }
 
@@ -338,6 +340,7 @@ fn pane_width(window_w: f32, mine: bool) -> f32 {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Group {
     NeedsYou,
+    AssignedToYou,
     NeedsSomeone,
     Landing,
     InReview,
@@ -346,11 +349,12 @@ pub enum Group {
 }
 
 impl Group {
-    const ALL: [Group; 6] = [Group::NeedsYou, Group::NeedsSomeone, Group::Landing, Group::InReview, Group::Working, Group::Idle];
+    const ALL: [Group; 7] = [Group::NeedsYou, Group::AssignedToYou, Group::NeedsSomeone, Group::Landing, Group::InReview, Group::Working, Group::Idle];
 
     pub fn name(self) -> &'static str {
         match self {
             Group::NeedsYou => "Needs you",
+            Group::AssignedToYou => "Assigned to you",
             Group::NeedsSomeone => "Needs someone",
             Group::Landing => "Landing",
             Group::InReview => "In review",
@@ -364,7 +368,7 @@ impl Group {
             Group::NeedsYou | Group::NeedsSomeone => Shape::Triangle,
             Group::Landing => Shape::Half,
             Group::InReview => Shape::Diamond,
-            Group::Working => Shape::Dot,
+            Group::Working | Group::AssignedToYou => Shape::Dot,
             Group::Idle => Shape::Ring,
         }
     }
@@ -440,7 +444,7 @@ impl CollabCore {
 
     /// One person's threads: open ones first, then in board order.
     pub fn threads_of(&self, id: &str) -> Vec<ThreadCard> {
-        let mut cards: Vec<ThreadCard> = self.threads_on_board().into_iter().filter(|c| c.owner_id == id).collect();
+        let mut cards: Vec<ThreadCard> = self.threads_on_board().into_iter().filter(|c| c.driver() == id).collect();
         cards.sort_by(|a, b| (a.closed.is_some(), a.y, a.x).partial_cmp(&(b.closed.is_some(), b.y, b.x)).unwrap_or(std::cmp::Ordering::Equal));
         cards
     }
@@ -580,13 +584,15 @@ impl CollabCore {
             }
         }
         for card in self.threads_on_board().into_iter().filter(|c| !asked.contains(&c.id)) {
-            let mine = card.owner_id == self.my_id();
-            let owner = self.name_of(&card.owner_id);
+            let mine = self.drives(&card);
+            let owner = self.name_of(card.driver());
             let whose = if mine { "Yours".to_string() } else { owner.clone() };
             let look = if mine { Act::Open } else { Act::View };
+            let assigned = mine && card.owner_id != self.my_id();
             let (group, reason, act) = match status_of(&card) {
                 Status::NeedsSomeone if mine => (Group::NeedsYou, "Your agent is waiting on an answer".to_string(), Act::Open),
-                Status::NeedsSomeone if self.presence(&card.owner_id) == Presence::Away => (Group::NeedsSomeone, format!("{owner} is away"), Act::View),
+                Status::NotStarted if assigned => (Group::AssignedToYou, format!("{} assigned this to you", self.name_of(&card.owner_id)), Act::Open),
+                Status::NeedsSomeone if self.presence(card.driver()) == Presence::Away => (Group::NeedsSomeone, format!("{owner} is away"), Act::View),
                 Status::NeedsSomeone => (Group::NeedsSomeone, format!("{owner}'s agent is waiting on {owner}"), Act::View),
                 Status::ReadyToFinish if mine => (Group::Landing, "Yours, every PR is merged".to_string(), Act::Finish),
                 Status::ReadyToFinish => (Group::Landing, owner, Act::View),
@@ -669,6 +675,7 @@ impl Render for CollabCore {
             .when_some(self.source_connect.clone(), |d, sc| d.child(self.render_source_connect(sc, window, cx)))
             .when_some(self.room_sign_in.clone(), |d, rs| d.child(self.render_room_sign_in(rs, window, cx)))
             .when(self.room_settings_open, |d| d.child(self.render_room_settings(cx)))
+            .when(self.imp.open, |d| d.child(self.render_import(cx)))
             .when(self.connection.connecting(), |d| d.child(self.render_connect(window, cx)))
             .when_some(self.toast.clone(), |d, (text, _)| {
                 d.child(
@@ -1286,6 +1293,7 @@ impl CollabCore {
             .items_center()
             .py(px(28.))
             .child(dots(1., point(0., 0.)))
+            .children(self.render_import_offer(cx))
             .child(
                 modal_card("Pick a board", 480., 22., 12., 18.)
                     .flex_none()
@@ -1415,13 +1423,19 @@ impl CollabCore {
                                     .child("You can turn sharing on later, but you can't switch modes once set."),
                             ),
                     ))
-                    .child(div().flex().child(button(
-                        "create-board",
-                        "Create a board",
-                        Kind::Primary,
-                        blank(&self.inputs.board, cx) || self.busy || needs_sign_in_to_create,
-                        cx.listener(|s, _, _, cx| s.create_board(cx)),
-                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(button(
+                                "create-board",
+                                "Create a board",
+                                Kind::Primary,
+                                blank(&self.inputs.board, cx) || self.busy || needs_sign_in_to_create,
+                                cx.listener(|s, _, _, cx| s.create_board(cx)),
+                            ))
+                            .child(button("import-open", "Import from T3 Code", Kind::Secondary, self.busy || self.imp.run.is_some(), cx.listener(|s, _, window, cx| s.open_import(window, cx)))),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1530,11 +1544,14 @@ impl CollabCore {
     fn render_board(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let card = self.selected.clone().and_then(|id| self.card(&id));
         let vp = window.viewport_size();
-        let pane_w = card.as_ref().map(|card| pane_width(f32::from(vp.width), card.owner_id == self.my_id()));
+        let pane_w = card.as_ref().map(|card| pane_width(f32::from(vp.width), self.drives(card)));
         let centre = match self.view {
             BoardView::ForYou => self.render_for_you(cx).into_any_element(),
             BoardView::Lanes => self.render_lanes(cx).into_any_element(),
             BoardView::Context => self.render_context_view(cx).into_any_element(),
+            BoardView::Decisions => self.render_decisions(cx),
+            BoardView::Screens => self.render_screens(cx),
+            BoardView::Questions => self.render_questions(cx),
             BoardView::Map => {
                 let canvas = size(vp.width - px(RAIL_W + pane_w.unwrap_or(0.)), vp.height - px(HEADER_H));
                 if self.fit_if_needed(vp, Bounds::new(point(px(0.), px(0.)), canvas)) {
@@ -1547,7 +1564,7 @@ impl CollabCore {
             }
         };
         let pane = match card.zip(pane_w) {
-            Some((card, w)) if card.owner_id == self.my_id() => Some(self.render_own_pane(card, px(w), window, cx).into_any_element()),
+            Some((card, w)) if self.drives(&card) => Some(self.render_own_pane(card, px(w), window, cx).into_any_element()),
             Some((card, w)) => Some(self.render_team_pane(card, px(w), cx).into_any_element()),
             None if self.view == BoardView::ForYou => Some(self.render_today(px(pane_width(f32::from(vp.width), false)), cx)),
             None => None,
@@ -1715,7 +1732,10 @@ impl CollabCore {
             .child(self.nav_item(BoardView::Map, "view-map", "Map", 0, 0, cx))
             .child(self.nav_item(BoardView::Lanes, "view-lanes", "Lanes", 0, 0, cx))
             .child(self.nav_item(BoardView::ForYou, "view-for-you", "For you", self.needs_you_count(), 0, cx))
-            .child(self.nav_item(BoardView::Context, "view-context", "Context", 0, shared_ctx, cx));
+            .child(self.nav_item(BoardView::Context, "view-context", "Context", 0, shared_ctx, cx))
+            .child(self.nav_item(BoardView::Screens, "view-screens", "Screens", 0, self.screen_frames().len(), cx))
+            .child(self.nav_item(BoardView::Questions, "view-questions", "Questions", 0, self.board.as_ref().map_or(0, crate::ledger::open_count), cx))
+            .child(self.nav_item(BoardView::Decisions, "view-decisions", "Decisions", 0, self.board.as_ref().map_or(0, |b| b.decisions.len()), cx));
         let people: Vec<AnyElement> = self.people().iter().map(|m| self.rail_person(m, cx)).collect();
         div()
             .id("rail")
@@ -1733,7 +1753,9 @@ impl CollabCore {
                 div()
                     .px(px(10.))
                     .child(div().id("board-name").text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).truncate().child(name).test_support())
-                    .child(status_row),
+                    .child(status_row)
+                    .child(self.render_board_project(cx))
+                    .children(self.render_import_sync(cx)),
             )
             .child(nav)
             .child(
@@ -1786,6 +1808,9 @@ impl CollabCore {
                     .px(px(10.))
                     .child(avatar(Some(m), 20.))
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(m.name.clone()))
+                    .when(self.board.as_ref().and_then(|b| b.owner_id.as_deref()) == Some(m.id.as_str()), |d| {
+                        d.child(div().id(SharedString::from(format!("board-owner-{}", m.id))).flex_none().text_size(px(11.5)).text_color(c(MUTED)).child("owner").test_support())
+                    })
                     .child(div().flex_none().text_size(px(11.5)).text_color(c(MUTED)).child(self.presence(&m.id).short())),
             )
             .children(threads.into_iter().map(|card| {
@@ -1980,6 +2005,15 @@ impl CollabCore {
                             .on_click(cx.listener(move |s, _, window, cx| s.select(Some(open.clone()), Some(window), cx))),
                     )
                     .when_some(pr_chip(&row.card), |d, t| d.child(chip(t, 1.)))
+                    .when(self.new_notices(&row.card.id) > 0, |d| {
+                        let strong = self.must_review(&row.card.id);
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("fy-notices-{}", row.card.id)))
+                                .child(chip(format!("{} new{}", self.new_notices(&row.card.id), if strong { ", must review" } else { "" }), 1.).when(strong, |c2| c2.border_color(c(WARN)).text_color(c(WARN))))
+                                .test_support(),
+                        )
+                    })
                     .map(|d| match answer {
                         Some(answer) => d.child(answer),
                         None => d.child(button(
@@ -1988,7 +2022,10 @@ impl CollabCore {
                             kind,
                             false,
                             cx.listener(move |s, _, window, cx| match act {
-                                Act::Finish => s.close_card(id.clone(), CloseAs::Done, cx),
+                                Act::Finish => {
+                                    s.select(Some(id.clone()), Some(window), cx);
+                                    s.start_finish(id.clone(), window, cx)
+                                }
                                 Act::Open | Act::View => s.select(Some(id.clone()), Some(window), cx),
                             }),
                         )),
@@ -2073,6 +2110,7 @@ impl CollabCore {
             .child(div().flex().items_center().gap(px(8.)).child(avatar(asker, 20.)).child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(self.ask_line(&ask))))
             .child(div().text_size(px(12.)).text_color(c(MUTED)).child(context))
             .when(!ask.note.is_empty(), |d| d.child(div().child(ask.note.clone())))
+            .children(self.render_ask_proof(&ask, place, cx))
             .when(answerable || withdrawable, |d| {
                 d.child(
                     div()
@@ -2174,9 +2212,10 @@ impl CollabCore {
         self.card_frame(format!("lane-card-{}", card.id), &card, owner, 1.)
             .cursor_pointer()
             .child(div().font_weight(FontWeight::SEMIBOLD).line_clamp(2).text_ellipsis().child(card.title.clone()))
-            .child(status_line(status, card.owner_id == self.my_id(), 12., 9.))
+            .child(status_line(status, self.drives(&card), 12., 9.))
             .when_some(latest_of(&card), |d, l| d.child(say(l, mono, 1.).line_clamp(3).text_ellipsis()))
             .when_some(pr_chip(&card), |d, t| d.child(div().flex().flex_wrap().gap(px(4.)).child(chip(t, 1.))))
+            .children(self.card_badges(&card, 1.))
             .on_click(cx.listener(move |s, _, window, cx| s.select(Some(id.clone()), Some(window), cx)))
             .test_support()
             .into_any_element()
@@ -2299,13 +2338,18 @@ impl CollabCore {
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).when(status == Status::Done, |d| d.line_through()).child(card.title.clone())),
             )
             .child(
-                status_line(status, card.owner_id == self.my_id(), 12. * z, 9. * z)
+                status_line(status, self.drives(card), 12. * z, 9. * z)
                     .child(div().flex_1())
-                    .child(div().text_color(c(MUTED)).child(self.name_of(&card.owner_id))),
+                    .child(div().text_color(c(MUTED)).child(self.name_of(card.driver()))),
             )
+            .when_some(card.t3.as_ref().and_then(|t| self.imp.gone.get(&t.thread_id)), |d, g| {
+                d.child(div().id(SharedString::from(format!("card-gone-{}", card.id))).text_color(c(WARN)).child(if *g == "archived" { "Archived in T3 Code" } else { "Deleted in T3 Code" }).test_support())
+            })
             .when_some(latest_of(card), |d, l| d.child(say(l, mono, z).line_clamp(3).text_ellipsis()))
             .children(self.ask_bars(&card.id, z))
+            .children(self.card_question_line(card, z))
             .when_some(pr_chip(card), |d, t| d.child(div().flex().child(chip(t, z).line_height(s(16.)))))
+            .children(self.card_badges(card, z))
             .on_prepaint(move |bounds, _, _| {
                 geometry.borrow_mut().cards.insert(id2, bounds);
             })
@@ -2314,7 +2358,7 @@ impl CollabCore {
     }
 
     fn pane_status(&self, card: &ThreadCard, mine: bool) -> Div {
-        let who = if mine { "Yours".into() } else { format!("{}'s", self.name_of(&card.owner_id)) };
+        let who = if mine { "Yours".into() } else { format!("{}'s", self.name_of(card.driver())) };
         let whose = match self.parent_title(card) {
             Some(p) => format!("{who}, part of {p}"),
             None => who,
@@ -2357,7 +2401,7 @@ impl CollabCore {
             .gap(px(8.))
             .child(avatar(self.member(&card.owner_id), 20.))
             .child(div().flex_1().min_w_0().truncate().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(card.title.clone()))
-            .when(card.owner_id == self.my_id() && card.t3.is_some(), |d| d.child(button("open-in-t3", "Open in T3 Code", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.open_in_t3(cx)))))
+            .when(self.drives(card) && card.t3.is_some(), |d| d.child(button("open-in-t3", "Open in T3 Code", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.open_in_t3(cx)))))
             .child(button("panel-close", "Close", Kind::Secondary, false, cx.listener(|s, _, window, cx| s.select(None, Some(window), cx))))
     }
 
@@ -2415,7 +2459,8 @@ impl CollabCore {
             .pt(px(16.))
             .pb(px(12.))
             .child(self.pane_top(&card, cx))
-            .child(self.pane_status(&card, true));
+            .child(self.pane_status(&card, true))
+            .children(self.render_card_questions(&card, cx));
         // Everything between the title and the action row scrolls as one; the actions stay pinned above T3 Code,
         // and the T3 Code view keeps at least 55% of the pane.
         let summary = div()
@@ -2433,6 +2478,7 @@ impl CollabCore {
                     .px(px(14.))
                     .pt(px(14.))
                     .pb(px(14.))
+                    .child(self.render_plan(&card, cx))
                     .child(team)
                     .child(self.render_thread_context(&card, true, cx))
                     .children(self.asks_on(&card.id).into_iter().map(|a| self.render_ask(a, "pane", cx)))
@@ -2454,7 +2500,8 @@ impl CollabCore {
             || self.context_picker.is_some()
             || self.source_connect.is_some()
             || self.room_sign_in.is_some()
-            || self.room_settings_open;
+            || self.room_settings_open
+            || self.imp.open;
         let below = match self.thread_page() {
             Some(url) => {
                 let connecting = self.connection.connecting();
@@ -2511,7 +2558,7 @@ impl CollabCore {
 
     /// A teammate's thread: only the summary their app shares. Their chat never leaves their machine.
     fn render_team_pane(&self, card: ThreadCard, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
-        let name = self.name_of(&card.owner_id);
+        let name = self.name_of(card.driver());
         let mono = mono(cx);
         let prs: Vec<PullRequest> = card.facts.iter().flat_map(|f| f.pull_requests.iter()).cloned().collect();
         let open_pr = prs.iter().find(|p| p.state == PrState::Open).cloned();
@@ -2530,6 +2577,7 @@ impl CollabCore {
             .p(px(16.))
             .child(self.pane_top(&card, cx))
             .child(self.pane_status(&card, false))
+            .children(self.render_card_questions(&card, cx))
             .child(
                 div()
                     .id("pane-notice")
@@ -2543,6 +2591,7 @@ impl CollabCore {
                     .child(format!("You see {name}'s summary. The chat stays on {name}'s machine."))
                     .test_support(),
             )
+            .child(self.render_plan(&card, cx))
             .children(self.asks_on(&card.id).into_iter().map(|a| self.render_ask(a, "pane", cx)))
             .child(block("Goal", if card.goal.is_empty() { div().text_color(c(MUTED)).child("No goal written.") } else { div().child(card.goal.clone()) }))
             .when_some(card.closed.as_ref().filter(|c| c.as_ == CloseAs::Dropped).and_then(|c| c.reason.clone()), |d, r| d.child(block("Dropped because", div().child(r))))
@@ -2575,7 +2624,7 @@ impl CollabCore {
             })
             .children(self.pane_history(&card.id, false, cx));
         let open = card.closed.is_none();
-        let owner_id = card.owner_id.clone();
+        let owner_id = card.driver().to_string();
         let actions = if self.asking.is_some() {
             Some(div().flex_none().px(px(16.)).pb(px(16.)).child(self.render_ask_form(&card, cx)))
         } else if open || open_pr.is_some() {
@@ -2594,6 +2643,296 @@ impl CollabCore {
             None
         };
         div().id("panel").occlude().w(width).flex_none().h_full().flex().flex_col().border_l_1().border_color(c(LINE)).child(body).children(actions)
+    }
+
+    /// The board's T3 Code project under the board name. Only the board owner can change it.
+    fn render_board_project(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.board.as_ref().and_then(|b| b.project.as_ref()).map(|p| p.title.clone());
+        let owner = self.is_board_owner();
+        let line = div()
+            .id("board-project")
+            .mt(px(2.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(12.))
+            .text_color(c(MUTED))
+            .child(div().min_w_0().truncate().child(match &current {
+                Some(t) => format!("Project: {t}"),
+                None => "Project: any".into(),
+            }))
+            .when(owner && !self.projects.is_empty(), |d| {
+                d.child(link("board-project-change", if self.board_project_open { "Cancel" } else { "Change" }, cx.listener(|s, _, _, cx| {
+                    s.board_project_open = !s.board_project_open;
+                    cx.notify()
+                })))
+            })
+            .test_support();
+        let list = (owner && self.board_project_open).then(|| {
+            scroll_box("board-project-options", 200.)
+                .child(menu_row("board-project-none", 6.).child("Any project").on_click(cx.listener(|s, _, _, cx| s.set_board_project(None, cx))).test_support())
+                .children(self.projects.iter().enumerate().map(|(i, p)| {
+                    let p = p.clone();
+                    menu_row(format!("board-project-opt-{i}"), 6.).child(p.name.clone()).on_click(cx.listener(move |s, _, _, cx| s.set_board_project(Some(p.clone()), cx))).test_support()
+                }))
+        });
+        div().flex().flex_col().gap(px(4.)).child(line).children(list)
+    }
+
+    /// "1 of 3 done" over a card's direct children, when it has any.
+    pub fn rollup_line(&self, card_id: &str) -> Option<String> {
+        let (done, total) = rollup_of(self.board.as_ref()?, card_id);
+        (total > 0).then(|| format!("{done} of {total} done"))
+    }
+
+    /// Other open branches whose open PRs change the same files as this card's: (their title, the files).
+    pub fn collisions_for(&self, card_id: &str) -> Vec<(String, Vec<String>)> {
+        let Some(board) = self.board.as_ref() else { return vec![] };
+        collisions_of(board)
+            .into_iter()
+            .filter_map(|x| {
+                let other = if x.a == card_id { x.b } else if x.b == card_id { x.a } else { return None };
+                Some((self.card(&other).map(|c| c.title).unwrap_or_default(), x.files))
+            })
+            .collect()
+    }
+
+    /// Notices sent to a card: new ones first, then newest first.
+    pub fn inbox_of(&self, card_id: &str) -> Vec<Notice> {
+        self.board.as_ref().map(|b| crate::proposals::inbox(b, card_id)).unwrap_or_default()
+    }
+
+    /// Notices on a card that nobody pulled or skipped yet.
+    pub fn new_notices(&self, card_id: &str) -> usize {
+        self.board.iter().flat_map(|b| b.notices.values()).filter(|n| n.to == card_id && n.state == NoticeState::New).count()
+    }
+
+    /// A must-review notice waits on the card until it is pulled or skipped.
+    pub fn must_review(&self, card_id: &str) -> bool {
+        self.board.iter().flat_map(|b| b.notices.values()).any(|n| n.to == card_id && n.state == NoticeState::New && n.kind == NoticeKind::MustReview)
+    }
+
+    fn card_badges(&self, card: &ThreadCard, z: f32) -> Vec<AnyElement> {
+        let mut out = vec![];
+        if let Some(line) = self.rollup_line(&card.id) {
+            out.push(div().flex().child(chip(line, z)).into_any_element());
+        }
+        if let Some((other, _)) = self.collisions_for(&card.id).into_iter().next() {
+            out.push(div().flex().child(chip(format!("Same files as {other}"), z).text_color(c(WARN))).into_any_element());
+        }
+        if self.must_review(&card.id) {
+            out.push(div().id(SharedString::from(format!("badge-must-{}", card.id))).flex().child(chip("Must review", z).border_color(c(WARN)).text_color(c(WARN))).test_support().into_any_element());
+        }
+        let fresh = self.new_notices(&card.id);
+        if fresh > 0 {
+            out.push(div().id(SharedString::from(format!("badge-new-{}", card.id))).flex().child(chip(format!("{fresh} new in inbox"), z).text_color(c(TEXT))).test_support().into_any_element());
+        }
+        out
+    }
+
+    /// Who builds it, the shared spec, the roll-up, file warnings, the inbox and delete. Both panes show it.
+    fn render_plan(&self, card: &ThreadCard, cx: &mut Context<Self>) -> AnyElement {
+        let plan = self.can_plan(card);
+        let id = card.id.clone();
+        let who = match card.assignee_id.as_deref() {
+            Some(a) => self.name_of(a),
+            None => format!("{} (who made it)", self.name_of(&card.owner_id)),
+        };
+        let mut col = div().id("pane-plan").flex().flex_col().gap(px(10.));
+        if let Some(line) = self.rollup_line(&card.id) {
+            col = col.child(div().id("rollup").flex().items_center().gap(px(8.)).child(h_label("Branches")).child(div().child(line)).test_support());
+        }
+        for (i, (other, files)) in self.collisions_for(&card.id).into_iter().enumerate() {
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("collision-{i}")))
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c(WARN))
+                    .text_color(c(WARN))
+                    .child(format!("{other} changes the same files: {}", files.join(", ")))
+                    .test_support(),
+            );
+        }
+        if let Some(inbox) = self.render_inbox(card, cx) {
+            col = col.child(inbox);
+        }
+        if let Some(proposals) = self.render_proposals(card, cx) {
+            col = col.child(proposals);
+        }
+        if let Some(scope) = self.render_scope_picker(card, cx) {
+            col = col.child(scope);
+        }
+        if let Some(endpoints) = self.render_endpoints(card, cx) {
+            col = col.child(endpoints);
+        }
+        col = col.child(
+            div()
+                .id("assignee-row")
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(h_label("Built by"))
+                .child(div().flex_1().min_w_0().truncate().child(who))
+                .when(plan && card.t3.is_none() && card.closed.is_none(), |d| {
+                    d.child(link("assign-change", if self.assigning { "Cancel" } else { "Change" }, cx.listener(|s, _, _, cx| {
+                        s.assigning = !s.assigning;
+                        cx.notify()
+                    })))
+                })
+                .test_support(),
+        );
+        if plan && self.assigning {
+            col = col.child(div().flex().flex_wrap().gap(px(6.)).children(self.people().into_iter().map(|m| {
+                let (cid, mid) = (id.clone(), m.id.clone());
+                button(format!("assign-{}", m.id), m.name.clone(), Kind::Secondary, false, cx.listener(move |s, _, _, cx| s.set_assignee(cid.clone(), Some(mid.clone()), cx)))
+            })));
+        }
+        if card.parent_id.is_none() && (card.spec.is_some() || plan) {
+            let sid = id.clone();
+            let head = div()
+                .flex()
+                .items_center()
+                .child(h_label(match &card.spec {
+                    Some(s) => format!("Shared spec v{}", s.version),
+                    None => "Shared spec".to_string(),
+                }))
+                .child(div().flex_1())
+                .when(plan && !self.editing_spec, |d| {
+                    d.child(link("spec-edit", if card.spec.is_some() { "Edit" } else { "Write" }, cx.listener(move |s, _, window, cx| s.start_spec_edit(sid.clone(), window, cx))))
+                });
+            let body = if plan && self.editing_spec {
+                let save = id.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(text_area("in-spec", &self.inputs.spec))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .child(button("spec-save", "Save spec", Kind::Primary, false, cx.listener(move |s, _, _, cx| s.save_spec(save.clone(), cx))))
+                            .child(button("spec-cancel", "Cancel", Kind::Ghost, false, cx.listener(|s, _, _, cx| {
+                                s.editing_spec = false;
+                                cx.notify()
+                            }))),
+                    )
+            } else {
+                match &card.spec {
+                    Some(s) => div().child(s.text.clone()),
+                    None => div().text_color(c(MUTED)).child("No spec yet. Every branch gets it when it launches."),
+                }
+            };
+            col = col.child(div().id("spec").flex().flex_col().gap(px(6.)).p(px(12.)).bg(c(PANEL)).border_1().border_color(c(LINE)).rounded(px(10.)).child(head).child(body).test_support());
+        }
+        if plan {
+            col = col.child(if self.deleting.as_deref() == Some(card.id.as_str()) {
+                let del = id.clone();
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().text_color(c(MUTED)).child("Delete this card for everyone?"))
+                    .child(button("delete-confirm", "Delete", Kind::Primary, false, cx.listener(move |s, _, _, cx| s.delete_card(del.clone(), cx))))
+                    .child(button("delete-cancel", "Cancel", Kind::Ghost, false, cx.listener(|s, _, _, cx| {
+                        s.deleting = None;
+                        cx.notify()
+                    })))
+                    .into_any_element()
+            } else {
+                let del = id.clone();
+                div()
+                    .flex()
+                    .child(link("delete-card", "Delete card", cx.listener(move |s, _, _, cx| {
+                        s.deleting = Some(del.clone());
+                        cx.notify()
+                    })))
+                    .into_any_element()
+            });
+        }
+        col.test_support().into_any_element()
+    }
+
+    /// A card's inbox. Pull sends a notice into the card's own thread; Skip sets it aside. Must review stands out.
+    fn render_inbox(&self, card: &ThreadCard, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let notices = self.inbox_of(&card.id);
+        if notices.is_empty() {
+            return None;
+        }
+        let can_pull = self.drives(card);
+        let can_skip = can_pull || card.owner_id == self.my_id();
+        let rows: Vec<AnyElement> = notices
+            .into_iter()
+            .map(|n| {
+                let strong = n.kind == NoticeKind::MustReview;
+                let fresh = n.state == NoticeState::New;
+                let source = self.board.as_ref().map(|b| crate::proposals::notice_source(b, &n)).unwrap_or_default();
+                let confirming = self.props.skip_confirm.as_deref() == Some(n.id.as_str());
+                let sure = n.id.clone();
+                let busy = self.pulling.contains(&n.id);
+                let (pull, skip) = (n.id.clone(), n.id.clone());
+                let when = match n.state {
+                    NoticeState::New => ago(&n.at),
+                    NoticeState::Pulled => "Pulled".into(),
+                    NoticeState::Skipped => "Skipped".into(),
+                };
+                div()
+                    .id(SharedString::from(format!("notice-{}", n.id)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c(if strong { WARN } else { LINE }))
+                    .when(strong, |d| d.border_2().bg(c(RAISED)))
+                    .when(!fresh, |d| d.opacity(0.6))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().font_weight(if strong { FontWeight::BOLD } else { FontWeight::SEMIBOLD }).text_color(c(if strong { WARN } else { TEXT })).child(notice_label(n.kind)))
+                            .child(div().flex_1())
+                            .child(div().text_size(px(11.5)).text_color(c(MUTED)).child(when)),
+                    )
+                    .child(div().child(self.board.as_ref().map_or(n.text.clone(), |b| crate::proposals::plain_ids(b, &n.text))))
+                    .when(!source.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(c(MUTED)).child(format!("From {source}"))))
+                    .when(fresh && strong, |d| d.child(div().text_size(px(11.5)).text_color(c(WARN)).child("A contract your branch builds against changed. Read it before you go on.")))
+                    .when(fresh && can_skip && confirming, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().text_color(c(WARN)).child("Skip a must-review change?"))
+                                .child(button(format!("notice-skip-confirm-{}", n.id), "Skip anyway", Kind::Secondary, false, cx.listener(move |s, _, _, cx| s.ask_skip(sure.clone(), cx))))
+                                .child(button(format!("notice-skip-cancel-{}", n.id), "Keep it", Kind::Ghost, false, cx.listener(|s, _, _, cx| {
+                                    s.props.skip_confirm = None;
+                                    cx.notify()
+                                }))),
+                        )
+                    })
+                    .when(fresh && can_skip && !confirming, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .gap(px(6.))
+                                .when(can_pull, |d| {
+                                    d.child(button(format!("notice-pull-{}", n.id), if busy { "Pulling…" } else { "Pull into thread" }, Kind::Primary, busy, cx.listener(move |s, _, _, cx| s.pull_notice(pull.clone(), cx))))
+                                })
+                                .child(button(format!("notice-skip-{}", n.id), "Skip", Kind::Ghost, busy, cx.listener(move |s, _, _, cx| s.ask_skip(skip.clone(), cx)))),
+                        )
+                    })
+                    .test_support()
+                    .into_any_element()
+            })
+            .collect();
+        Some(div().id("inbox").flex().flex_col().gap(px(6.)).child(h_label("Inbox")).children(rows).test_support().into_any_element())
     }
 
     fn render_fields(&self, card: &ThreadCard, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2633,7 +2972,11 @@ impl CollabCore {
                 let model = self.chosen_model();
                 let projects: Vec<String> = self.projects.iter().map(|p| p.name.clone()).collect();
                 let models: Vec<String> = self.models.iter().map(|m| m.label.clone()).collect();
-                s.child(self.picker_field(Picker::Project, "Project", project.map(|p| p.name).unwrap_or_default(), projects, cx))
+                let fixed = self.board.as_ref().and_then(|b| b.project.as_ref()).is_some();
+                s.map(|s| match (fixed, project) {
+                    (true, Some(p)) => s.child(block("Project", div().id("board-project-fixed").child(format!("{} (the board's project)", p.name)).test_support())),
+                    (_, project) => s.child(self.picker_field(Picker::Project, "Project", project.map(|p| p.name).unwrap_or_default(), projects, cx)),
+                })
                     .child(self.picker_field(Picker::Model, "Model", model.as_ref().map(|m| m.label.clone()).unwrap_or_default(), models, cx))
                     .child(div().text_color(c(MUTED)).text_size(px(12.)).child("The goal and what it is part of become the first message."))
                     .child(div().flex().child(button(
@@ -2647,7 +2990,7 @@ impl CollabCore {
             Tab::Attach => {
                 let query = self.inputs.search.read(cx).value().to_lowercase();
                 let attached: Vec<String> = self.threads_on_board().into_iter().filter_map(|c| c.t3.map(|t| t.thread_id)).collect();
-                let matches: Vec<_> = self.threads.iter().filter(|t| !attached.contains(&t.thread_id) && t.title.to_lowercase().contains(query.trim())).take(30).cloned().collect();
+                let matches: Vec<_> = self.attachable_threads().into_iter().filter(|t| !attached.contains(&t.thread_id) && t.title.to_lowercase().contains(query.trim())).take(30).collect();
                 let list = scroll_box("thread-list", 280.);
                 let list = if matches.is_empty() {
                     list.child(div().p(px(10.)).text_color(c(MUTED)).child("No threads match."))
@@ -2718,6 +3061,15 @@ impl CollabCore {
             row.child(button("reopen", "Reopen", Kind::Secondary, false, cx.listener(|s, _, _, cx| s.reopen(cx)))).child(new_child)
         } else if self.asking.is_some() {
             row.child(self.render_ask_form(card, cx))
+        } else if self.finishing.as_deref() == Some(card.id.as_str()) {
+            let done = id.clone();
+            row.child(div().w_full().child(block("What got done? Your parent card gets this.", text_input("in-summary", &self.inputs.summary))))
+                .children(self.render_finish_results(card, cx))
+                .child(button("done-confirm", "Mark done", Kind::Primary, false, cx.listener(move |s, _, _, cx| s.finish_card(done.clone(), cx))))
+                .child(button("done-cancel", "Cancel", Kind::Ghost, false, cx.listener(|s, _, _, cx| {
+                    s.finishing = None;
+                    cx.notify()
+                })))
         } else if self.dropping {
             row.child(div().w_full().child(block("Why drop it?", text_input("in-reason", &self.inputs.reason))))
                 .child(button("drop-confirm", "Drop thread", Kind::Secondary, false, cx.listener(move |s, _, _, cx| s.close_card(id.clone(), CloseAs::Dropped, cx))))
@@ -2726,7 +3078,7 @@ impl CollabCore {
                     cx.notify()
                 })))
         } else {
-            row.child(button("mark-done", "Mark done", Kind::Primary, false, cx.listener(move |s, _, _, cx| s.close_card(id.clone(), CloseAs::Done, cx))))
+            row.child(button("mark-done", "Mark done", Kind::Primary, false, cx.listener(move |s, _, window, cx| s.start_finish(id.clone(), window, cx))))
                 .child(new_child)
                 .child(button("ask-review", "Ask for a review", Kind::Secondary, false, cx.listener(|s, _, window, cx| s.open_ask(None, window, cx))))
                 .child(div().flex_1())
@@ -2764,6 +3116,18 @@ impl CollabCore {
                         Some(p) => format!("Part of: {p}"),
                         None => "Part of: nothing (top level)".into(),
                     }))
+                    .child(block(
+                        "Who builds it",
+                        div().flex().flex_wrap().gap(px(6.)).children(self.people().into_iter().map(|m| {
+                            let me = m.id == self.my_id();
+                            let on = self.dialog_assignee.as_deref().map_or(me, |a| a == m.id);
+                            let pick = m.id.clone();
+                            button(format!("dlg-assign-{}", m.id), if me { "Me".to_string() } else { m.name.clone() }, if on { Kind::Secondary } else { Kind::Ghost }, false, cx.listener(move |s, _, _, cx| {
+                                s.dialog_assignee = Some(pick.clone());
+                                cx.notify()
+                            }))
+                        })),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -2828,6 +3192,7 @@ impl CollabCore {
                                 cx.listener(|s, _, _, cx| s.toggle_context_menu(ContextMenuTarget::Board, false, cx)),
                             )),
                     )
+                    .child(self.render_maps(cx))
                     .child(
                         div()
                             .id("board-sharing-bar")
@@ -3074,6 +3439,11 @@ impl CollabCore {
         let fetch_error = (!is_owner && teammate_unavail.is_none())
             .then(|| self.context_fetch_errors.get(&id).cloned())
             .flatten();
+        let agent_fetching = is_owner.then(|| self.agent_fetching_context.get(&id).cloned()).flatten();
+        let agent_note = is_owner.then(|| self.context_agent_notes.get(&id).cloned()).flatten();
+        let local_preview = (is_owner || teammate_ready)
+            .then(|| self.local_text_previews.get(&id).cloned())
+            .flatten();
 
         let (subtitle, url_opt, is_mcp_item) = match item {
             ContextItem::Link { source, url, doc_kind, via, scope, .. } => {
@@ -3087,7 +3457,9 @@ impl CollabCore {
                     parts.push(dk.to_string());
                 }
                 let is_mcp = *via == Some(ContextVia::Mcp);
-                if is_owner && is_shared {
+                if let Some(agent) = agent_fetching.as_deref() {
+                    parts.push(format!("reading with {agent}…"));
+                } else if is_owner && is_shared {
                     parts.push("shared with team".to_string());
                 } else if is_mcp && is_owner {
                     parts.push("synced".to_string());
@@ -3113,8 +3485,9 @@ impl CollabCore {
             }
         };
         let can_remove = is_owner;
-        let can_refresh = is_owner && is_mcp_item;
-        let refreshing = self.refreshing_context.contains(&id);
+        let can_refresh = is_owner && matches!(item, ContextItem::Link { .. }) && (is_mcp_item || self.can_send_to_agent());
+        let is_agent_reading = agent_fetching.is_some();
+        let refreshing = self.refreshing_context.contains(&id) || is_agent_reading;
         let can_send = mine
             && self.can_send_to_agent()
             && card.is_some_and(|c| {
@@ -3145,9 +3518,8 @@ impl CollabCore {
         div()
             .id(SharedString::from(format!("{prefix}-ctx-row-{id}")))
             .flex()
-            .items_start()
-            .justify_between()
-            .gap(px(8.))
+            .flex_col()
+            .gap(px(5.))
             .px(px(10.))
             .py(px(6.))
             .rounded(px(8.))
@@ -3155,186 +3527,228 @@ impl CollabCore {
             .border_color(c(LINE))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
                     .items_start()
+                    .justify_between()
                     .gap(px(8.))
-                    .child(
-                        div()
-                            .size(px(22.))
-                            .mt(px(1.))
-                            .flex_none()
-                            .rounded(px(5.))
-                            .bg(c(RAISED))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c(TEXT))
-                            .child(item.badge()),
-                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .size(px(22.))
+                                    .mt(px(1.))
+                                    .flex_none()
+                                    .rounded(px(5.))
+                                    .bg(c(RAISED))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c(TEXT))
+                                    .child(item.badge()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(title_el)
+                                    .child(div().text_size(px(11.5)).text_color(c(MUTED)).truncate().child(subtitle))
+                                    .when_some(teammate_unavail, |col, reason| {
+                                        col.child(
+                                            div()
+                                                .id(SharedString::from(format!("ctx-unavail-{id}")))
+                                                .text_size(px(11.5))
+                                                .text_color(c(MUTED))
+                                                .child(reason)
+                                                .test_support(),
+                                        )
+                                    })
+                                    .when_some(fetch_error, |col, err| {
+                                        col.child(
+                                            div()
+                                                .id(SharedString::from(format!("ctx-fetch-err-{id}")))
+                                                .text_size(px(11.5))
+                                                .text_color(c(MUTED))
+                                                .child(err)
+                                                .test_support(),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
                             .flex_col()
-                            .gap(px(2.))
-                            .child(title_el)
-                            .child(div().text_size(px(11.5)).text_color(c(MUTED)).truncate().child(subtitle))
-                            .when_some(teammate_unavail, |col, reason| {
+                            .items_end()
+                            .gap(px(3.))
+                            .child(div().text_size(px(11.5)).text_color(c(MUTED)).child(meta))
+                            .when(has_actions, |col| {
                                 col.child(
                                     div()
-                                        .id(SharedString::from(format!("ctx-unavail-{id}")))
-                                        .text_size(px(11.5))
-                                        .text_color(c(MUTED))
-                                        .child(reason)
-                                        .test_support(),
-                                )
-                            })
-                            .when_some(fetch_error, |col, err| {
-                                col.child(
-                                    div()
-                                        .id(SharedString::from(format!("ctx-fetch-err-{id}")))
-                                        .text_size(px(11.5))
-                                        .text_color(c(MUTED))
-                                        .child(err)
-                                        .test_support(),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .when(teammate_can_get || teammate_fetching, |row| {
+                                            let gid = get_id.clone();
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("ctx-get-{gid}")))
+                                                    .px(px(8.))
+                                                    .py(px(1.))
+                                                    .rounded(px(5.))
+                                                    .border_1()
+                                                    .border_color(c(LINE))
+                                                    .bg(c(RAISED))
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(c(TEXT))
+                                                    .when(!teammate_fetching, |el| el.cursor_pointer().hover(|s| s.border_color(c(TEXT))))
+                                                    .when(teammate_fetching, |el| el.opacity(0.5))
+                                                    .child(if teammate_fetching { "Getting…" } else { "Get" })
+                                                    .when(!teammate_fetching, |el| {
+                                                        el.on_click(cx.listener(move |s, _, _, cx| s.get_shared_context(gid.clone(), cx)))
+                                                    })
+                                                    .test_support(),
+                                            )
+                                        })
+                                        .when(can_share && !is_shared, |row| {
+                                            let sid = share_id.clone();
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("ctx-share-{sid}")))
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded(px(5.))
+                                                    .border_1()
+                                                    .border_color(c(LINE))
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(c(TEXT))
+                                                    .when(!sharing_busy, |el| el.cursor_pointer().hover(|s| s.bg(c(RAISED))))
+                                                    .when(sharing_busy, |el| el.opacity(0.5))
+                                                    .child(if sharing_busy { "Sharing…" } else { "Share with team" })
+                                                    .when(!sharing_busy, |el| {
+                                                        el.on_click(cx.listener(move |s, _, _, cx| s.share_context(sid.clone(), cx)))
+                                                    })
+                                                    .test_support(),
+                                            )
+                                        })
+                                        .when(can_share && is_shared, |row| {
+                                            let sid = share_id.clone();
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("ctx-unshare-{sid}")))
+                                                    .text_size(px(11.5))
+                                                    .text_color(c(MUTED))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(c(TEXT)))
+                                                    .child("Stop sharing")
+                                                    .on_click(cx.listener(move |s, _, _, cx| s.unshare_context(sid.clone(), cx)))
+                                                    .test_support(),
+                                            )
+                                        })
+                                        .when(can_send, |row| {
+                                            let cid = send_card_id.clone().unwrap_or_default();
+                                            let iid = send_item_id.clone();
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("ctx-send-{iid}")))
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded(px(5.))
+                                                    .border_1()
+                                                    .border_color(c(LINE))
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(c(TEXT))
+                                                    .when(!sending, |el| el.cursor_pointer().hover(|s| s.bg(c(RAISED))))
+                                                    .when(sending, |el| el.opacity(0.5))
+                                                    .child(if sending { "Sending…" } else { "Send to agent" })
+                                                    .when(!sending, |el| {
+                                                        el.on_click(cx.listener(move |s, _, _, cx| s.send_context_to_agent(cid.clone(), iid.clone(), cx)))
+                                                    })
+                                                    .test_support(),
+                                            )
+                                        })
+                                        .when(can_refresh, |row| {
+                                            let rid = refresh_id.clone();
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("ctx-refresh-{rid}")))
+                                                    .text_size(px(11.5))
+                                                    .text_color(c(MUTED))
+                                                    .when(!refreshing, |el| el.cursor_pointer().hover(|s| s.text_color(c(TEXT))))
+                                                    .when(refreshing, |el| el.opacity(0.5))
+                                                    .child(if is_agent_reading {
+                                                        "Reading…"
+                                                    } else if refreshing {
+                                                        "Refreshing…"
+                                                    } else {
+                                                        "Refresh"
+                                                    })
+                                                    .when(!refreshing, |el| {
+                                                        el.on_click(cx.listener(move |s, _, _, cx| s.refresh_context(rid.clone(), cx)))
+                                                    })
+                                                    .test_support(),
+                                            )
+                                        })
+                                        .when(can_remove, |row| {
+                                            let rid = del_id.clone();
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!("ctx-del-{rid}")))
+                                                    .text_size(px(11.5))
+                                                    .text_color(c(MUTED))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.text_color(c(TEXT)))
+                                                    .child("Remove")
+                                                    .on_click(cx.listener(move |s, _, _, cx| s.remove_context(rid.clone(), cx)))
+                                                    .test_support(),
+                                            )
+                                        }),
                                 )
                             }),
                     ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(3.))
-                    .child(div().text_size(px(11.5)).text_color(c(MUTED)).child(meta))
-                    .when(has_actions, |col| {
-                        col.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .when(teammate_can_get || teammate_fetching, |row| {
-                                    let gid = get_id.clone();
-                                    row.child(
-                                        div()
-                                            .id(SharedString::from(format!("ctx-get-{gid}")))
-                                            .px(px(8.))
-                                            .py(px(1.))
-                                            .rounded(px(5.))
-                                            .border_1()
-                                            .border_color(c(LINE))
-                                            .bg(c(RAISED))
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(c(TEXT))
-                                            .when(!teammate_fetching, |el| el.cursor_pointer().hover(|s| s.border_color(c(TEXT))))
-                                            .when(teammate_fetching, |el| el.opacity(0.5))
-                                            .child(if teammate_fetching { "Getting…" } else { "Get" })
-                                            .when(!teammate_fetching, |el| {
-                                                el.on_click(cx.listener(move |s, _, _, cx| s.get_shared_context(gid.clone(), cx)))
-                                            })
-                                            .test_support(),
-                                    )
-                                })
-                                .when(can_share && !is_shared, |row| {
-                                    let sid = share_id.clone();
-                                    row.child(
-                                        div()
-                                            .id(SharedString::from(format!("ctx-share-{sid}")))
-                                            .px(px(6.))
-                                            .py(px(1.))
-                                            .rounded(px(5.))
-                                            .border_1()
-                                            .border_color(c(LINE))
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(c(TEXT))
-                                            .when(!sharing_busy, |el| el.cursor_pointer().hover(|s| s.bg(c(RAISED))))
-                                            .when(sharing_busy, |el| el.opacity(0.5))
-                                            .child(if sharing_busy { "Sharing…" } else { "Share with team" })
-                                            .when(!sharing_busy, |el| {
-                                                el.on_click(cx.listener(move |s, _, _, cx| s.share_context(sid.clone(), cx)))
-                                            })
-                                            .test_support(),
-                                    )
-                                })
-                                .when(can_share && is_shared, |row| {
-                                    let sid = share_id.clone();
-                                    row.child(
-                                        div()
-                                            .id(SharedString::from(format!("ctx-unshare-{sid}")))
-                                            .text_size(px(11.5))
-                                            .text_color(c(MUTED))
-                                            .cursor_pointer()
-                                            .hover(|s| s.text_color(c(TEXT)))
-                                            .child("Stop sharing")
-                                            .on_click(cx.listener(move |s, _, _, cx| s.unshare_context(sid.clone(), cx)))
-                                            .test_support(),
-                                    )
-                                })
-                                .when(can_send, |row| {
-                                    let cid = send_card_id.clone().unwrap_or_default();
-                                    let iid = send_item_id.clone();
-                                    row.child(
-                                        div()
-                                            .id(SharedString::from(format!("ctx-send-{iid}")))
-                                            .px(px(6.))
-                                            .py(px(1.))
-                                            .rounded(px(5.))
-                                            .border_1()
-                                            .border_color(c(LINE))
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(c(TEXT))
-                                            .when(!sending, |el| el.cursor_pointer().hover(|s| s.bg(c(RAISED))))
-                                            .when(sending, |el| el.opacity(0.5))
-                                            .child(if sending { "Sending…" } else { "Send to agent" })
-                                            .when(!sending, |el| {
-                                                el.on_click(cx.listener(move |s, _, _, cx| s.send_context_to_agent(cid.clone(), iid.clone(), cx)))
-                                            })
-                                            .test_support(),
-                                    )
-                                })
-                                .when(can_refresh, |row| {
-                                    let rid = refresh_id.clone();
-                                    row.child(
-                                        div()
-                                            .id(SharedString::from(format!("ctx-refresh-{rid}")))
-                                            .text_size(px(11.5))
-                                            .text_color(c(MUTED))
-                                            .when(!refreshing, |el| el.cursor_pointer().hover(|s| s.text_color(c(TEXT))))
-                                            .when(refreshing, |el| el.opacity(0.5))
-                                            .child(if refreshing { "Refreshing…" } else { "Refresh" })
-                                            .when(!refreshing, |el| {
-                                                el.on_click(cx.listener(move |s, _, _, cx| s.refresh_context(rid.clone(), cx)))
-                                            })
-                                            .test_support(),
-                                    )
-                                })
-                                .when(can_remove, |row| {
-                                    let rid = del_id.clone();
-                                    row.child(
-                                        div()
-                                            .id(SharedString::from(format!("ctx-del-{rid}")))
-                                            .text_size(px(11.5))
-                                            .text_color(c(MUTED))
-                                            .cursor_pointer()
-                                            .hover(|s| s.text_color(c(TEXT)))
-                                            .child("Remove")
-                                            .on_click(cx.listener(move |s, _, _, cx| s.remove_context(rid.clone(), cx)))
-                                            .test_support(),
-                                    )
-                                }),
-                        )
-                    }),
-            )
+            .when_some(local_preview.filter(|_| !is_agent_reading), |col, preview| {
+                col.child(
+                    div()
+                        .id(SharedString::from(format!("ctx-preview-{id}")))
+                        .pl(px(30.))
+                        .text_size(px(11.5))
+                        .text_color(c(TEXT))
+                        .opacity(0.75)
+                        .truncate()
+                        .child(preview)
+                        .test_support(),
+                )
+            })
+            .when_some(agent_note, |col, note| {
+                col.child(
+                    div()
+                        .id(SharedString::from(format!("ctx-agent-note-{id}")))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .bg(c(GROUND))
+                        .border_1()
+                        .border_color(c(LINE))
+                        .text_size(px(11.5))
+                        .text_color(c(MUTED))
+                        .child(note.message)
+                        .test_support(),
+                )
+            })
             .test_support()
             .into_any_element()
     }
@@ -3473,15 +3887,15 @@ impl CollabCore {
                         .child("Connect")
                         .into_any_element(),
                 ),
-                McpSupport::LinkOnly { reason: Some(_) } => Some(
+                McpSupport::AgentMcp if source != ContextSource::Link => Some(
                     div()
                         .flex_none()
                         .text_size(px(11.))
                         .text_color(c(MUTED))
-                        .child("Link")
+                        .child(if self.can_send_to_agent() { "Via agent" } else { "Link" })
                         .into_any_element(),
                 ),
-                McpSupport::LinkOnly { reason: None } => None,
+                McpSupport::AgentMcp => None,
             };
             card_el = card_el.child(
                 div()
@@ -4121,6 +4535,7 @@ impl CollabCore {
             _ => None,
         };
         let will_fetch = detected.is_some_and(|s| self.is_source_connected(s));
+        let agent_hint = (!will_fetch).then(|| self.agent_hint_for_form(&form)).flatten();
         let default_title = if valid_url && blank(&self.inputs.context_title, cx) {
             let d = default_title_for_url(&raw_url);
             (!d.is_empty()).then_some(d)
@@ -4231,7 +4646,17 @@ impl CollabCore {
                         d.child(div().text_size(px(11.5)).text_color(c(MUTED)).child("Title and content will be fetched automatically."))
                     })
                     .when(!will_fetch, |d| {
-                        d.when_some(default_title, |d, dt| {
+                        d.when_some(agent_hint, |d, hint| {
+                            d.child(
+                                div()
+                                    .id("ctx-agent-hint")
+                                    .text_size(px(11.5))
+                                    .text_color(c(MUTED))
+                                    .child(hint)
+                                    .test_support(),
+                            )
+                        })
+                        .when_some(default_title, |d, dt| {
                             d.child(div().text_size(px(11.5)).text_color(c(MUTED)).child(format!("Defaults to: {dt}")))
                         })
                     })

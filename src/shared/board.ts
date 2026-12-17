@@ -29,6 +29,8 @@ export type PullRequest = {
   title: string | null;
   state: "open" | "merged" | "closed";
   review: "approved" | "changes-requested" | "review-required" | null;
+  /** Changed file paths. Absent on old data: read as []. */
+  files?: string[];
 };
 
 /** What the owner's bridge last read from their local T3 Code. Only the owner's app writes this. */
@@ -38,6 +40,8 @@ export type ThreadFacts = {
   pullRequests: PullRequest[];
   latest: { text: string; at: string } | null;
   seenAt: string;
+  /** Files this branch changed against its base, read from local git. Work with no pull request still shows here. */
+  files?: string[];
 };
 
 type Placed = { id: CardId; x: number; y: number; updatedAt: string };
@@ -51,7 +55,129 @@ export type ThreadCard = Placed & {
   /** Null until the owner launches or attaches a T3 Code thread. */
   t3: { environmentId: string; threadId: string } | null;
   facts: ThreadFacts | null;
-  closed: { as: "done" | "dropped"; reason: string | null; by: MemberId; at: string } | null;
+  closed: { as: "done" | "dropped"; reason: string | null; summary?: string | null; by: MemberId; at: string } | null;
+  /** Who builds it. Absent on old data: read as null. */
+  assigneeId?: MemberId | null;
+  /** Meaningful on a root card. Absent on old data: read as null. */
+  spec?: { text: string; version: number; by: MemberId; at: string } | null;
+  /** Absent on old data: read as empty lists. sources hold a map id or "mapId/itemId". */
+  scope?: CardScope;
+};
+
+export type CardScope = { regions: string[]; sources: string[]; endpoints: string[] };
+
+export type Ingested = { by: MemberId; model: string; at: string };
+
+export type MapItem = {
+  id: string;
+  parentId: string | null;
+  title: string;
+  url: string;
+  kind: "page" | "frame" | "attachment";
+  summary: string;
+  editedAt: string;
+  contracts: string[];
+  contentId: string | null;
+  hash: string | null;
+  duplicateOf: string | null;
+  ingested: Ingested;
+};
+
+export type ContextMap = {
+  id: string;
+  by: MemberId;
+  source: "notion" | "gdoc" | "figma" | "file";
+  title: string;
+  url: string;
+  refreshedAt: string | null;
+  version: string | null;
+  canonicalOf: string | null;
+  items: Record<string, MapItem>;
+};
+
+export type Region = {
+  id: string;
+  mapId: string;
+  frameId: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  label: string;
+  cardId: CardId | null;
+  endpoints: string[];
+  by: MemberId;
+};
+
+export type Notice = {
+  id: string;
+  to: CardId;
+  kind: "heads-up" | "must-review" | "report" | "bounce" | "reversed";
+  text: string;
+  from: { source: string; itemId: string | null; decisionId: string | null; cardId: CardId | null; prs: string[] };
+  state: "new" | "pulled" | "skipped";
+  by: MemberId | "room";
+  at: string;
+};
+
+export type ProposalTarget = { kind: "region" | "page" | "contract"; id: string };
+
+export type Proposal = {
+  id: string;
+  from: CardId | null;
+  to: CardId;
+  by: MemberId | "room";
+  change: string;
+  reason: string;
+  target: ProposalTarget;
+  added: string[];
+  removed: string[];
+  state: "bounced" | "open" | "approved" | "rejected";
+  check: string | null;
+  replies: { by: MemberId; text: string; at: string }[];
+  at: string;
+};
+
+export type Decision = {
+  id: string;
+  proposalId: string | null;
+  ledgerId: string | null;
+  by: MemberId;
+  text: string;
+  why: string;
+  outcome: "approved" | "rejected" | "logged" | "confirmed";
+  target: { kind: string; id: string } | null;
+  possiblyReversedBy: string | null;
+  at: string;
+};
+
+export type Proof = {
+  quote: string;
+  author: string;
+  at: string;
+  url: string;
+  source: "figma" | "notion" | "email" | "file" | "manual";
+  attachment: { url: string; text: string; summary: string } | null;
+  frameId: string | null;
+  crop: string | null;
+};
+
+export type LedgerFlag = "orphaned" | "conflict" | "mismatch" | "ambiguous" | "no-owner" | "duplicate" | "reversed" | "partial";
+
+export type LedgerItem = {
+  id: string;
+  ask: Proof;
+  state: "open" | "answered" | "superseded" | "confirmed";
+  flags: LedgerFlag[];
+  candidates: string[];
+  ownerId: MemberId | null;
+  raisedBy: string;
+  answer: (Proof & { why: string; sure: boolean }) | null;
+  regionId: string | null;
+  scope: CardId[];
+  closedInSource: boolean;
+  decisionId: string | null;
+  ingested: Ingested;
 };
 
 export type ContextCard = Placed & {
@@ -88,7 +214,7 @@ export type DirectLookup =
   | { kind: "custom"; server: string }
   | { kind: "none" };
 
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 export type ContextSource = "notion" | "google-drive" | "figma" | "slack" | "github" | "link";
 
@@ -181,18 +307,30 @@ export type HistoryEvent =
 export type HistoryEntry = { id: number; at: string; by: MemberId; cardId: CardId; event: HistoryEvent };
 
 export const HISTORY_CAP = 500;
+/** When a notice.add goes over this, the oldest pulled or skipped notices are dropped first. */
+export const NOTICE_CAP = 2000;
 
 export type Board = {
   id: string;
   name: string;
   sharingMode: SharingMode;
   directLookup?: DirectLookup;
+  /** Set by the room only. */
+  ownerId: MemberId | null;
+  /** The T3 Code project of this board. */
+  project: { id: string; title: string } | null;
   members: Record<MemberId, Member>;
   cards: Record<CardId, Card>;
   wires: Record<string, Wire>;
   asks: Record<string, Ask>;
   contexts: Record<string, ContextItem>;
   history: HistoryEntry[];
+  maps: Record<string, ContextMap>;
+  regions: Record<string, Region>;
+  notices: Record<string, Notice>;
+  proposals: Record<string, Proposal>;
+  decisions: Record<string, Decision>;
+  ledger: Record<string, LedgerItem>;
 };
 
 // Patches merge top-level fields, so a teammate dragging a card (x, y) never clobbers
@@ -211,7 +349,27 @@ export type Op =
   | { op: "context.add"; item: ContextItem }
   | { op: "context.patch"; id: string; patch: ContextLinkPatch }
   | { op: "context.share"; id: string; shared: boolean; sharedSize?: number; sharedHash?: string }
-  | { op: "context.del"; id: string };
+  | { op: "context.del"; id: string }
+  | { op: "board.project"; project: { id: string; title: string } | null }
+  | { op: "board.owner"; to: MemberId }
+  /** items only on first add; on an existing map the stored items stay. */
+  | { op: "map.put"; map: Omit<ContextMap, "items"> & { items?: Record<string, MapItem> } }
+  | { op: "map.items"; mapId: string; upsert: MapItem[]; remove: string[]; refreshedAt?: string | null; version?: string | null }
+  | { op: "map.del"; id: string }
+  | { op: "region.put"; region: Region }
+  | { op: "region.del"; id: string }
+  | { op: "notice.add"; notice: Notice }
+  | { op: "notice.state"; id: string; state: "pulled" | "skipped" }
+  /** A client omits state, check, added, removed and replies; the room fills state and check before it applies the op. */
+  | { op: "proposal.add"; proposal: Omit<Proposal, "state" | "check" | "added" | "removed" | "replies"> & Partial<Pick<Proposal, "state" | "check" | "added" | "removed" | "replies">> }
+  /** A client sends {id, text}; the room adds by and at before it applies the op. */
+  | { op: "proposal.reply"; id: string; text: string; by?: MemberId; at?: string }
+  | { op: "proposal.resolve"; id: string; outcome: "approved" | "rejected"; why: string }
+  /** Adds a decision. From the room only, an existing id is replaced (to set possiblyReversedBy). */
+  | { op: "decision.add"; decision: Decision }
+  | { op: "ledger.put"; items: LedgerItem[]; remove: string[] }
+  | { op: "ledger.confirm"; id: string; accept: boolean }
+  | { op: "ledger.owner"; id: string; ownerId: MemberId | null };
 
 /** Ephemeral signalling messages for Direct mode peer introduction. Never carries content or persists. */
 export type PeerSignal =
@@ -228,7 +386,10 @@ export type ClientMessage =
 
 export type ServerMessage =
   | { t: "snapshot"; board: Board; online: MemberId[]; expiry?: BoardExpiry }
-  | { t: "op"; op: Op; by: MemberId }
+  /** by is "room" for ops the room makes itself. */
+  | { t: "op"; op: Op; by: MemberId | "room" }
+  /** Sent to the sender only, when the room refuses an op. */
+  | { t: "refused"; op: string; id: string | null; reason: string }
   | { t: "presence"; online: MemberId[] }
   | { t: "history"; entry: HistoryEntry }
   | { t: "signal"; from: MemberId; transferId: string; itemId: string; signal: PeerSignal }
@@ -354,7 +515,152 @@ export function applyOp(board: Board, op: Op): Board {
       const { [op.id]: _gone, ...rest } = contexts;
       return { ...board, contexts: rest };
     }
+    case "board.project":
+      return { ...board, project: op.project };
+    case "board.owner":
+      if (!has(board.members, op.to) || board.ownerId === op.to) return board;
+      return { ...board, ownerId: op.to };
+    case "map.put": {
+      const prev = has(board.maps, op.map.id) ? board.maps[op.map.id] : undefined;
+      const map: ContextMap = { ...op.map, items: prev ? prev.items : (op.map.items ?? {}) };
+      return { ...board, maps: { ...board.maps, [map.id]: map } };
+    }
+    case "map.items": {
+      if (!has(board.maps, op.mapId)) return board;
+      const prev = board.maps[op.mapId];
+      const items = { ...prev.items };
+      for (const id of op.remove) delete items[id];
+      for (const item of op.upsert) items[item.id] = item;
+      const map: ContextMap = {
+        ...prev,
+        items,
+        refreshedAt: op.refreshedAt !== undefined ? op.refreshedAt : prev.refreshedAt,
+        version: op.version !== undefined ? op.version : prev.version,
+      };
+      return { ...board, maps: { ...board.maps, [op.mapId]: map } };
+    }
+    case "map.del": {
+      if (!has(board.maps, op.id)) return board;
+      const { [op.id]: _gone, ...maps } = board.maps;
+      return { ...board, maps };
+    }
+    case "region.put":
+      return { ...board, regions: { ...board.regions, [op.region.id]: op.region } };
+    case "region.del": {
+      if (!has(board.regions, op.id)) return board;
+      const { [op.id]: _gone, ...regions } = board.regions;
+      return { ...board, regions };
+    }
+    case "notice.add": {
+      if (has(board.notices, op.notice.id)) return board;
+      const notices = { ...board.notices, [op.notice.id]: op.notice };
+      const over = Object.keys(notices).length - NOTICE_CAP;
+      if (over > 0) {
+        const old = Object.values(notices)
+          .filter((n) => n.state !== "new")
+          .sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+          .slice(0, over);
+        for (const n of old) delete notices[n.id];
+      }
+      return { ...board, notices };
+    }
+    case "notice.state": {
+      if (!has(board.notices, op.id)) return board;
+      const prev = board.notices[op.id];
+      if (prev.state === op.state) return board;
+      return { ...board, notices: { ...board.notices, [op.id]: { ...prev, state: op.state } } };
+    }
+    case "proposal.add": {
+      if (has(board.proposals, op.proposal.id)) return board;
+      const p = op.proposal;
+      const proposal: Proposal = {
+        ...p,
+        added: p.added ?? [],
+        removed: p.removed ?? [],
+        state: p.state ?? "open",
+        check: p.check ?? null,
+        replies: p.replies ?? [],
+      };
+      return { ...board, proposals: { ...board.proposals, [p.id]: proposal } };
+    }
+    case "proposal.reply": {
+      if (!has(board.proposals, op.id) || op.by === undefined || op.at === undefined) return board;
+      const prev = board.proposals[op.id];
+      const replies = [...prev.replies, { by: op.by, text: op.text, at: op.at }];
+      return { ...board, proposals: { ...board.proposals, [op.id]: { ...prev, replies } } };
+    }
+    case "proposal.resolve": {
+      if (!has(board.proposals, op.id)) return board;
+      const prev = board.proposals[op.id];
+      if (prev.state !== "open") return board;
+      return { ...board, proposals: { ...board.proposals, [op.id]: { ...prev, state: op.outcome } } };
+    }
+    case "decision.add":
+      return { ...board, decisions: { ...board.decisions, [op.decision.id]: op.decision } };
+    case "ledger.put": {
+      const ledger = { ...board.ledger };
+      for (const id of op.remove) delete ledger[id];
+      for (const item of op.items) ledger[item.id] = item;
+      return { ...board, ledger };
+    }
+    case "ledger.confirm": {
+      if (!has(board.ledger, op.id)) return board;
+      const prev = board.ledger[op.id];
+      if (prev.answer === null) return board;
+      const next: LedgerItem = op.accept ? { ...prev, state: "confirmed" } : { ...prev, answer: null, state: "open" };
+      return { ...board, ledger: { ...board.ledger, [op.id]: next } };
+    }
+    case "ledger.owner": {
+      if (!has(board.ledger, op.id)) return board;
+      return { ...board, ledger: { ...board.ledger, [op.id]: { ...board.ledger[op.id], ownerId: op.ownerId } } };
+    }
   }
+}
+
+/** A card's scope, with the default for old data. */
+export const scopeOf = (card: ThreadCard): CardScope => card.scope ?? { regions: [], sources: [], endpoints: [] };
+
+/** Done and total over the direct children of a card that are not dropped. */
+export function rollupOf(board: Board, cardId: CardId): { done: number; total: number } {
+  let done = 0;
+  let total = 0;
+  for (const c of Object.values(board.cards)) {
+    if (c.kind !== "thread" || c.parentId !== cardId || c.closed?.as === "dropped") continue;
+    total++;
+    if (c.closed?.as === "done") done++;
+  }
+  return { done, total };
+}
+
+/** Pairs of open thread cards that changed the same file, in the branch itself or in an open pull request. Cards in id order, files sorted. */
+export function collisionsOf(board: Board): { a: CardId; b: CardId; files: string[] }[] {
+  const open: { id: CardId; files: Set<string> }[] = [];
+  for (const c of Object.values(board.cards)) {
+    if (c.kind !== "thread" || c.closed !== null) continue;
+    const files = new Set<string>(c.facts?.files ?? []);
+    for (const pr of c.facts?.pullRequests ?? []) if (pr.state === "open") for (const f of pr.files ?? []) files.add(f);
+    if (files.size > 0) open.push({ id: c.id, files });
+  }
+  open.sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  const out: { a: CardId; b: CardId; files: string[] }[] = [];
+  for (let i = 0; i < open.length; i++) {
+    for (let j = i + 1; j < open.length; j++) {
+      const files = [...open[i].files].filter((f) => open[j].files.has(f)).sort();
+      if (files.length > 0) out.push({ a: open[i].id, b: open[j].id, files });
+    }
+  }
+  return out;
+}
+
+/** Ledger items still open for a card: state open, or answered but not sure. */
+export function openItemsFor(board: Board, cardId: CardId): LedgerItem[] {
+  const card = has(board.cards, cardId) ? board.cards[cardId] : undefined;
+  const regions = card && card.kind === "thread" ? scopeOf(card).regions : [];
+  return Object.values(board.ledger).filter(
+    (l) =>
+      (l.state === "open" || (l.state === "answered" && l.answer !== null && !l.answer.sure)) &&
+      (l.scope.includes(cardId) || (l.regionId !== null && regions.includes(l.regionId))),
+  );
 }
 
 /** Appends a room-written entry, keeping only the newest HISTORY_CAP. */

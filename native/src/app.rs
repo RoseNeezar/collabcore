@@ -2,6 +2,7 @@
 use crate::board::*;
 use crate::context_adapter::{
     AdapterError, ContextSearchHit, MAX_AGENT_TEXT_CHARS, McpSupport, NormalizedContext, adapter_for, cap_text,
+    text_preview,
 };
 use crate::mcp::{self, McpError, McpSession};
 use crate::room::{self, AccountUsage, CreateRoomError, RoomEvent, RoomLink, ServiceConfig};
@@ -31,7 +32,7 @@ pub const CARD_W: f32 = 224.;
 const FIT_TOP: f32 = 78.;
 const FIT_BOTTOM: f32 = 72.;
 const FIT_SIDE: f32 = 24.;
-const CARD_H: f32 = 160.;
+pub const CARD_H: f32 = 160.;
 
 const LINK_EXPIRED: &str = "That link has expired or was already used. Create a new one in T3 Code.";
 const NO_AUTO_LINK: &str = "Could not create a link automatically. Paste one from T3 Code.";
@@ -88,6 +89,9 @@ pub enum BoardView {
     Map,
     Lanes,
     Context,
+    Decisions,
+    Screens,
+    Questions,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +104,19 @@ pub enum ContextMenuTarget {
 pub struct ContextMenu {
     pub target: ContextMenuTarget,
     pub from_strip: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentContextNote {
+    pub kind: &'static str,
+    pub message: String,
+    pub connector: Option<String>,
+    pub agent: Option<String>,
+}
+
+enum AgentFetchPlan {
+    CardThread { thread_id: String },
+    ChosenModel(t3::AgentTarget),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,6 +202,22 @@ pub struct Inputs {
     pub context_search: Entity<InputState>,
     pub direct_lookup_server: Entity<InputState>,
     pub room_url: Entity<InputState>,
+    pub summary: Entity<InputState>,
+    pub spec: Entity<TextareaState>,
+    pub map_url: Entity<InputState>,
+    pub proposal_change: Entity<InputState>,
+    pub proposal_reason: Entity<InputState>,
+    pub proposal_target: Entity<InputState>,
+    pub reply: Entity<InputState>,
+    pub why: Entity<InputState>,
+    pub decision_text: Entity<InputState>,
+    pub decision_why: Entity<InputState>,
+    pub endpoint: Entity<InputState>,
+    pub imp_search: Entity<InputState>,
+    pub region_label: Entity<InputState>,
+    pub q_note: Entity<InputState>,
+    pub q_decision: Entity<InputState>,
+    pub region_endpoint: Entity<InputState>,
 }
 
 pub struct CollabCore {
@@ -214,10 +247,10 @@ pub struct CollabCore {
     pub room_error: Option<String>,
     pub update_required: bool,
     pub pending_ops: Vec<Op>,
-    t3: Arc<T3>,
+    pub(crate) t3: Arc<T3>,
     pub connection: Connection,
     connect_cancel: Arc<AtomicBool>,
-    poll_wake: UnboundedSender<()>,
+    pub(crate) poll_wake: UnboundedSender<()>,
     watch_stop: Arc<AtomicBool>,
     watching: bool,
     pub threads: Vec<MyThread>,
@@ -252,6 +285,8 @@ pub struct CollabCore {
     pub history_all: bool,
     pub busy: bool,
     pub copied: bool,
+    /// What the app copied when COLLABCORE_NO_CLIPBOARD keeps it off the system clipboard (e2e runs).
+    pub last_copied: Option<String>,
     pub toast: Option<(String, u64)>,
     toast_seq: u64,
     pub last_open_url: Option<String>,
@@ -265,11 +300,15 @@ pub struct CollabCore {
     pub local_files: LocalFiles,
     pub fetched_hashes: FetchedHashes,
     pub local_text_ids: HashSet<String>,
+    pub local_text_previews: HashMap<String, String>,
+    pub agent_fetching_context: HashMap<String, String>,
+    agent_fetch_cancels: HashMap<String, Arc<AtomicBool>>,
+    pub context_agent_notes: HashMap<String, AgentContextNote>,
     pub create_sharing_mode: SharingMode,
     pub create_direct_lookup: DirectLookupChoice,
     pub board_sharing_picker: Option<SharingMode>,
     pub upgrade_direct_lookup: DirectLookupChoice,
-    transport: Option<Arc<dyn ContentTransport>>,
+    pub(crate) transport: Option<Arc<dyn ContentTransport>>,
     pub sharing_context: HashSet<String>,
     pub fetching_context: HashSet<String>,
     pub context_fetch_errors: HashMap<String, String>,
@@ -281,6 +320,25 @@ pub struct CollabCore {
     pub t3_mcp_servers: Vec<T3McpServer>,
     pub last_launch_message: Option<String>,
     pub last_send_context_message: Option<String>,
+    /// The last `refused` reply from the room: op, id, reason.
+    pub last_refused: Option<Value>,
+    /// What the last Pull sent into a thread.
+    pub last_pull_message: Option<String>,
+    pub pulling: HashSet<String>,
+    /// The card whose delete waits for a confirm click.
+    pub deleting: Option<String>,
+    /// The card whose Mark done waits for its summary.
+    pub finishing: Option<String>,
+    pub editing_spec: bool,
+    pub assigning: bool,
+    /// Assignee picked in the new-thread dialog.
+    pub dialog_assignee: Option<String>,
+    pub board_project_open: bool,
+    pub maps: crate::maps::MapsUi,
+    pub props: crate::proposals::ProposalsUi,
+    pub imp: crate::import::ImportUi,
+    pub screens: crate::screens::ScreensUi,
+    pub questions: crate::ledger::QuestionsUi,
 }
 
 fn input(window: &mut Window, cx: &mut Context<CollabCore>, placeholder: &str) -> Entity<InputState> {
@@ -312,6 +370,22 @@ impl CollabCore {
             context_search: input(window, cx, "Search..."),
             direct_lookup_server: input(window, cx, "lookup.example.com:3478"),
             room_url: input(window, cx, "https://collabcore-room.your-team.workers.dev"),
+            summary: input(window, cx, "What got done"),
+            spec: textarea(window, cx, "What every branch must follow"),
+            map_url: input(window, cx, "Paste a Notion page, Google Drive folder or Figma file link"),
+            proposal_change: input(window, cx, "e.g. Add a currency field to POST /quotes"),
+            proposal_reason: input(window, cx, "What it fixes or makes possible"),
+            proposal_target: input(window, cx, "e.g. DELETE /quotes/{id}"),
+            reply: input(window, cx, "Your reply"),
+            why: input(window, cx, "Why"),
+            decision_text: input(window, cx, "e.g. Amounts stay in cents"),
+            decision_why: input(window, cx, "e.g. Agreed in the Tuesday planning meeting"),
+            endpoint: input(window, cx, "e.g. POST /quotes"),
+            imp_search: input(window, cx, "Search chats"),
+            region_label: input(window, cx, "e.g. Quotation"),
+            q_note: input(window, cx, "Anything to add (optional)"),
+            q_decision: input(window, cx, "e.g. The summary layout is final. Agreed on the Tuesday call."),
+            region_endpoint: input(window, cx, "e.g. POST /quotes"),
         };
         let mut subs = Vec::new();
         for state in [
@@ -329,6 +403,18 @@ impl CollabCore {
             &inputs.context_search,
             &inputs.direct_lookup_server,
             &inputs.room_url,
+            &inputs.summary,
+            &inputs.proposal_change,
+            &inputs.proposal_reason,
+            &inputs.proposal_target,
+            &inputs.reply,
+            &inputs.why,
+            &inputs.decision_text,
+            &inputs.decision_why,
+            &inputs.endpoint,
+            &inputs.imp_search,
+            &inputs.q_note,
+            &inputs.q_decision,
         ] {
             subs.push(cx.subscribe_in(state, window, |this: &mut Self, state, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -337,7 +423,7 @@ impl CollabCore {
                 cx.notify();
             }));
         }
-        for state in [&inputs.goal, &inputs.edit_goal] {
+        for state in [&inputs.goal, &inputs.edit_goal, &inputs.spec] {
             subs.push(cx.subscribe(state, |_, _, _: &InputEvent, cx| cx.notify()));
         }
         let settings: AppSettings = store::read(&cfg.data_dir, "settings.json");
@@ -348,16 +434,20 @@ impl CollabCore {
         let local_files: LocalFiles = store::read(&cfg.data_dir, "context-files.json");
         let fetched_hashes: FetchedHashes = store::read(&cfg.data_dir, "fetched-context.json");
         let context_auth: ContextAuthMap = store::read(&cfg.data_dir, "context-auth.json");
-        let local_text_ids: HashSet<String> = std::fs::read_dir(cfg.data_dir.join("context-cache"))
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let name = e.file_name().to_str()?.to_string();
-                name.strip_suffix(".md").map(String::from)
-            })
-            .collect();
+        let mut local_text_ids = HashSet::new();
+        let mut local_text_previews = HashMap::new();
+        if let Ok(entries) = std::fs::read_dir(cfg.data_dir.join("context-cache")) {
+            for entry in entries.flatten() {
+                if let Some(id) = entry.file_name().to_str().and_then(|n| n.strip_suffix(".md")).map(String::from) {
+                    if let Ok(text) = std::fs::read_to_string(entry.path())
+                        && let Some(prev) = text_preview(&text)
+                    {
+                        local_text_previews.insert(id.clone(), prev);
+                    }
+                    local_text_ids.insert(id);
+                }
+            }
+        }
         let t3 = Arc::new(T3::new(cfg.t3_origin.clone(), cfg.data_dir.clone()));
         let (poll_wake, wake_rx) = futures::channel::mpsc::unbounded();
         let room_settings_custom = settings.custom_room_url.is_some();
@@ -425,6 +515,7 @@ impl CollabCore {
             history_all: false,
             busy: false,
             copied: false,
+            last_copied: None,
             toast: None,
             toast_seq: 0,
             last_open_url: None,
@@ -438,6 +529,10 @@ impl CollabCore {
             local_files,
             fetched_hashes,
             local_text_ids,
+            local_text_previews,
+            agent_fetching_context: HashMap::new(),
+            agent_fetch_cancels: HashMap::new(),
+            context_agent_notes: HashMap::new(),
             create_sharing_mode: SharingMode::None,
             create_direct_lookup: DirectLookupChoice::Default,
             board_sharing_picker: None,
@@ -454,7 +549,25 @@ impl CollabCore {
             t3_mcp_servers: vec![],
             last_launch_message: None,
             last_send_context_message: None,
+            last_refused: None,
+            last_pull_message: None,
+            pulling: HashSet::new(),
+            deleting: None,
+            finishing: None,
+            editing_spec: false,
+            assigning: false,
+            dialog_assignee: None,
+            board_project_open: false,
+            maps: crate::maps::MapsUi::default(),
+            props: crate::proposals::ProposalsUi::default(),
+            imp: crate::import::ImportUi::default(),
+            screens: crate::screens::ScreensUi::default(),
+            questions: Default::default(),
         };
+        app.imp = crate::import::ImportUi::load(&app.cfg.data_dir);
+        app.maps.pull = crate::pull_server::start(&app.cfg.data_dir);
+        app.start_proposal_inbox(cx);
+        app.maps.models = store::read(&app.cfg.data_dir, "map-models.json");
         if app.me.is_some()
             && let Some(r) = rooms.current()
         {
@@ -813,6 +926,20 @@ impl CollabCore {
         self.board.as_ref()?.members.get(id)
     }
 
+    pub fn is_board_owner(&self) -> bool {
+        let me = self.my_id();
+        !me.is_empty() && self.board.as_ref().and_then(|b| b.owner_id.as_deref()) == Some(me)
+    }
+
+    /// Title, goal, assignee, spec and delete: the creator or the board owner.
+    pub fn can_plan(&self, card: &ThreadCard) -> bool {
+        card.owner_id == self.my_id() || self.is_board_owner()
+    }
+
+    pub fn drives(&self, card: &ThreadCard) -> bool {
+        card.driver() == self.my_id()
+    }
+
     pub fn share_link(&self) -> Option<String> {
         self.room.as_ref().map(room::share_link)
     }
@@ -858,6 +985,10 @@ impl CollabCore {
             self.search_context_picker(cx);
         } else if id == self.inputs.room_url.entity_id() {
             self.save_room_settings(cx);
+        } else if id == self.inputs.summary.entity_id()
+            && let Some(card) = self.finishing.clone()
+        {
+            self.finish_card(card, cx);
         }
     }
 
@@ -882,7 +1013,7 @@ impl CollabCore {
         cx.notify();
     }
 
-    fn save_room(&mut self, r: SavedRoom, cx: &mut Context<Self>) {
+    pub(crate) fn save_room(&mut self, r: SavedRoom, cx: &mut Context<Self>) {
         let mut rooms: Rooms = store::read_rooms(&self.cfg.data_dir);
         rooms.rooms.retain(|x| x.id != r.id);
         rooms.rooms.push(r.clone());
@@ -1091,6 +1222,10 @@ impl CollabCore {
             Op::ContextAdd { item } => !board.contexts.contains_key(item.id()),
             Op::ContextPatch { id, .. } | Op::ContextShare { id, .. } | Op::ContextDel { id } => board.contexts.contains_key(id),
             Op::BoardRename { .. } | Op::BoardSharing { .. } | Op::MemberPut { .. } => true,
+            Op::NoticeAdd { notice } => !board.notices.contains_key(&notice.id),
+            Op::NoticeState { id, .. } => board.notices.contains_key(id),
+            Op::Unknown => false,
+            _ => true,
         }
     }
 
@@ -1176,6 +1311,12 @@ impl CollabCore {
                             hashes_changed = true;
                         }
                         self.local_text_ids.remove(&cid);
+                        self.local_text_previews.remove(&cid);
+                        self.agent_fetching_context.remove(&cid);
+                        if let Some(cancel) = self.agent_fetch_cancels.remove(&cid) {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                        self.context_agent_notes.remove(&cid);
                         self.context_fetch_errors.remove(&cid);
                         store::remove_context_text(&self.cfg.data_dir, &cid);
                         self.pending_send_context.retain(|(_, item_id)| item_id != &cid);
@@ -1240,6 +1381,18 @@ impl CollabCore {
                 }
                 self.toast(message, cx);
             }
+            RoomEvent::Message(ServerMessage::Refused { op, id, reason }) => {
+                eprintln!("room: refused {op}: {reason}");
+                self.last_refused = Some(json!({ "op": op, "id": id, "reason": reason }));
+                if op.starts_with("map.") {
+                    self.maps.errors.insert(id.clone().unwrap_or_default(), format!("The board refused the map: {reason}"));
+                }
+                if op.starts_with("ledger.") {
+                    self.questions.refused = Some(reason.clone());
+                }
+                self.toast(format!("The board refused that: {reason}"), cx);
+            }
+            RoomEvent::Message(ServerMessage::Unknown) => {}
             RoomEvent::Closed(reason) => {
                 eprintln!("room: disconnected: {reason}");
                 self.live = false;
@@ -1265,6 +1418,8 @@ impl CollabCore {
                 self.pending_ops.clear();
             }
         }
+        self.sync_pull();
+        self.sync_questions(cx);
         cx.notify();
     }
 
@@ -1300,7 +1455,7 @@ impl CollabCore {
         }
     }
 
-    fn patch(&mut self, id: &str, patch: Value, cx: &mut Context<Self>) {
+    pub(crate) fn patch(&mut self, id: &str, patch: Value, cx: &mut Context<Self>) {
         let Value::Object(patch) = patch else { return };
         self.send(Op::CardPatch { id: id.into(), patch }, cx);
     }
@@ -1398,6 +1553,7 @@ impl CollabCore {
     }
 
     fn poll_done(&mut self, bridge: Bridge, r: PollResult, cx: &mut Context<Self>) {
+        let (listed, list_ms, gone) = (r.threads.is_some(), bridge.list_ms, bridge.gone.clone());
         self.bridge = Some(bridge);
         if !self.connection.connecting() {
             self.connection = self.from_status(r.status);
@@ -1420,6 +1576,7 @@ impl CollabCore {
             }
             self.patch(&id, json!({ "facts": facts }), cx);
         }
+        self.import_after_poll(listed, list_ms, gone, cx);
         cx.notify();
     }
 
@@ -1685,7 +1842,10 @@ impl CollabCore {
 
     pub fn copy_link(&mut self, cx: &mut Context<Self>) {
         let Some(link) = self.share_link() else { return };
-        cx.write_to_clipboard(ClipboardItem::new_string(link));
+        if std::env::var_os("COLLABCORE_NO_CLIPBOARD").is_none() {
+            cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+        }
+        self.last_copied = Some(link);
         self.copied = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1701,6 +1861,7 @@ impl CollabCore {
 
     pub fn open_dialog(&mut self, parent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.dialog = Some(parent);
+        self.dialog_assignee = None;
         self.inputs.title.update(cx, |s, cx| s.set_value("", window, cx));
         self.inputs.goal.update(cx, |s, cx| s.set_value("", window, cx));
         self.inputs.title.update(cx, |s, cx| s.focus(window, cx));
@@ -1751,6 +1912,9 @@ impl CollabCore {
             t3: None,
             facts: None,
             closed: None,
+            assignee_id: self.dialog_assignee.clone().filter(|a| a.as_str() != self.my_id()),
+            spec: None,
+            scope: CardScope::default(),
         };
         let id = card.id.clone();
         if self.send(Op::CardAdd { card: card.to_json() }, cx) {
@@ -1765,6 +1929,10 @@ impl CollabCore {
         self.selected = id.clone();
         self.dropping = false;
         self.asking = None;
+        self.deleting = None;
+        self.finishing = None;
+        self.editing_spec = false;
+        self.assigning = false;
         self.history_all = false;
         self.editing = false;
         self.picker = None;
@@ -1823,14 +1991,14 @@ impl CollabCore {
         cx.notify();
     }
 
-    /// Entry point from the Add context menu: MCP first (picker if connected, one-step connect if not),
-    /// falling back to the link form with a plain one-line reason when remote MCP is unavailable.
+    /// Entry point from the Add context menu: direct MCP when supported (e.g. Notion picker),
+    /// otherwise opens the clean paste-a-link form whose URL will be read through the card's agent.
     pub fn choose_context_source(&mut self, source: ContextSource, target: ContextMenuTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         let adapter = adapter_for(source);
         match adapter.mcp_support() {
-            McpSupport::LinkOnly { reason } => {
-                self.open_context_form(source, target, reason.map(String::from), None, None, Some(window), cx);
+            McpSupport::AgentMcp => {
+                self.open_context_form(source, target, None, None, None, Some(window), cx);
             }
             McpSupport::Supported { can_search, .. } => {
                 if self.is_source_connected(source) {
@@ -2276,12 +2444,14 @@ impl CollabCore {
         self.validate_link_scope(&doc.url, &scope)?;
         let id = uuid::Uuid::new_v4().to_string();
         let mut wrote_text = false;
+        let mut preview: Option<String> = None;
         if let Some(text) = &doc.text {
             if !text.trim().is_empty() {
                 if let Err(e) = store::write_context_text(&self.cfg.data_dir, &id, text) {
                     return Err(format!("Couldn't save context locally: {e}"));
                 }
                 wrote_text = true;
+                preview = text_preview(text);
             }
         }
         let source = ContextSource::from_url(&doc.url);
@@ -2306,6 +2476,9 @@ impl CollabCore {
         }
         if wrote_text {
             self.local_text_ids.insert(id.clone());
+            if let Some(p) = preview {
+                self.local_text_previews.insert(id.clone(), p);
+            }
         }
         self.mark_newly_added_context(&id, &scope);
         Ok(id)
@@ -2396,64 +2569,157 @@ impl CollabCore {
             }
         }
 
-        let user_title = if raw_title.is_empty() { None } else { Some(raw_title.as_str()) };
-        let doc = adapter.normalize_link(&url, user_title);
-        match self.attach_normalized_context(doc, scope, cx) {
-            Ok(_) => self.context_form = None,
+        let user_title = if raw_title.is_empty() { None } else { Some(raw_title.clone()) };
+        let doc = adapter.normalize_link(&url, user_title.as_deref());
+        match self.attach_normalized_context(doc, scope.clone(), cx) {
+            Ok(item_id) => {
+                self.context_form = None;
+                self.start_agent_context_fetch(item_id, url, scope, user_title, false, cx);
+            }
             Err(err) => self.toast(err, cx),
         }
         cx.notify();
     }
 
-    /// Refreshes an owner's MCP-backed context item: updates private local text and patches room metadata.
-    pub fn refresh_context(&mut self, item_id: String, cx: &mut Context<Self>) {
-        if self.refreshing_context.contains(&item_id) {
-            return;
+    pub fn agent_hint_for_form(&self, form: &ContextForm) -> Option<String> {
+        if !self.can_send_to_agent() {
+            return None;
         }
-        let Some(ContextItem::Link { url, title, source, added_by, scope, .. }) =
-            self.board.as_ref().and_then(|b| b.contexts.get(&item_id)).cloned()
-        else {
-            return;
-        };
-        if added_by != self.my_id() {
-            return;
+        if let Some(cid) = form.thread_id.as_deref()
+            && self.card(cid).and_then(|c| c.t3).is_some()
+        {
+            return Some("Your card's agent will read this link using its connected apps.".into());
         }
-        let adapter = adapter_for(source);
-        let McpSupport::Supported { endpoint, .. } = adapter.mcp_support() else {
-            return self.toast(format!("{} is link-only right now", adapter.display_name()), cx);
+        if let Some(m) = self.model.as_ref() {
+            let name = t3::agent_display_name(&m.instance_id);
+            return Some(format!("{name} will read this link using its connected apps."));
+        }
+        None
+    }
+
+    fn resolve_agent_fetch_plan(&self, scope: &ContextScope, allow_fallback_model: bool) -> Option<AgentFetchPlan> {
+        if !self.can_send_to_agent() {
+            return None;
+        }
+        let chosen = |m: &Model| {
+            AgentFetchPlan::ChosenModel(t3::AgentTarget {
+                provider_instance_id: m.instance_id.clone(),
+                model: m.model.clone(),
+                project_id: self.chosen_project().map(|p| p.id),
+                display_name: t3::agent_display_name(&m.instance_id),
+            })
         };
-        let Some(auth) = self.context_auth.get(adapter.key()).cloned() else {
-            return self.toast(format!("Connect {} to refresh this item", adapter.display_name()), cx);
+        match scope {
+            ContextScope::Thread { card_id } => {
+                if let Some(t3_ref) = self.card(card_id).and_then(|c| c.t3) {
+                    return Some(AgentFetchPlan::CardThread { thread_id: t3_ref.thread_id });
+                }
+                if let Some(m) = self.model.as_ref() {
+                    return Some(chosen(m));
+                }
+                if allow_fallback_model
+                    && let Some(m) = self.chosen_model()
+                {
+                    return Some(chosen(&m));
+                }
+                None
+            }
+            ContextScope::Board => {
+                if let Some(sel) = self.selected.as_deref()
+                    && let Some(card) = self.card(sel)
+                    && card.owner_id == self.my_id()
+                    && let Some(t3_ref) = card.t3
+                {
+                    return Some(AgentFetchPlan::CardThread { thread_id: t3_ref.thread_id });
+                }
+                if let Some(m) = self.model.as_ref() {
+                    return Some(chosen(m));
+                }
+                if allow_fallback_model
+                    && let Some(m) = self.chosen_model()
+                {
+                    return Some(chosen(&m));
+                }
+                None
+            }
+        }
+    }
+
+    fn start_agent_context_fetch(
+        &mut self,
+        item_id: String,
+        url: String,
+        scope: ContextScope,
+        custom_title: Option<String>,
+        allow_fallback_model: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = self.agent_fetch_cancels.remove(&item_id) {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let Some(plan) = self.resolve_agent_fetch_plan(&scope, allow_fallback_model) else {
+            self.refreshing_context.remove(&item_id);
+            if self.can_send_to_agent() && allow_fallback_model {
+                self.toast("Pick a model or start a thread to read this link with your agent", cx);
+            }
+            return;
         };
-        self.refreshing_context.insert(item_id.clone());
+        let initial_label = match &plan {
+            AgentFetchPlan::CardThread { .. } => "agent".to_string(),
+            AgentFetchPlan::ChosenModel(t) => t.display_name.clone(),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.agent_fetch_cancels.insert(item_id.clone(), cancel.clone());
+        self.agent_fetching_context.insert(item_id.clone(), initial_label);
+        self.context_agent_notes.remove(&item_id);
         cx.notify();
-        let key = adapter.key().to_string();
-        let display = adapter.display_name().to_string();
+
+        let t3 = self.t3.clone();
+        let req_key = format!("collabcore:fetch:{item_id}:{}", Utc::now().timestamp_millis());
+        let fallback_title = custom_title.clone();
+        let url_clone = url.clone();
         let task = cx.background_executor().spawn(async move {
-            let mut session = McpSession::new(endpoint, auth);
-            let res = adapter.fetch(&mut session, &url, Some(&title));
-            let updated = if session.auth_updated { Some(session.auth) } else { None };
-            (res, updated)
+            let target = match plan {
+                AgentFetchPlan::CardThread { thread_id } => t3::thread_agent_target(&t3, &thread_id)?,
+                AgentFetchPlan::ChosenModel(t) => t,
+            };
+            t3::fetch_context_via_agent(&t3, &target, &url_clone, fallback_title.as_deref(), &req_key, &cancel)
         });
+
         cx.spawn(async move |this, cx| {
-            let (res, updated) = task.await;
+            let res = task.await;
             let _ = this.update(cx, |s, cx| {
+                s.agent_fetching_context.remove(&item_id);
+                s.agent_fetch_cancels.remove(&item_id);
                 s.refreshing_context.remove(&item_id);
-                if let Some(auth) = updated {
-                    s.context_auth.insert(key.clone(), auth);
-                    let _ = store::write(&s.cfg.data_dir, "context-auth.json", &s.context_auth);
+                let still_exists = s
+                    .board
+                    .as_ref()
+                    .and_then(|b| b.contexts.get(&item_id))
+                    .is_some();
+                if !still_exists {
+                    cx.notify();
+                    return;
                 }
                 match res {
-                    Ok(doc) => {
+                    Ok(t3::AgentFetchOutcome::Cancelled) => {}
+                    Ok(t3::AgentFetchOutcome::Fetched { mut doc, agent_name, .. }) => {
+                        if let Some(t) = custom_title.filter(|t| !t.trim().is_empty()) {
+                            doc.title = t;
+                        }
                         let mut updated_bytes: Option<Vec<u8>> = None;
                         if let Some(text) = &doc.text {
                             if !text.trim().is_empty() {
                                 if store::write_context_text(&s.cfg.data_dir, &item_id, text).is_ok() {
                                     s.local_text_ids.insert(item_id.clone());
+                                    if let Some(p) = text_preview(text) {
+                                        s.local_text_previews.insert(item_id.clone(), p);
+                                    }
                                     updated_bytes = Some(text.as_bytes().to_vec());
                                 }
                             }
                         }
+                        s.context_agent_notes.remove(&item_id);
                         let patch = ContextLinkPatch {
                             title: Some(doc.title),
                             doc_kind: Some(doc.doc_kind),
@@ -2470,17 +2736,175 @@ impl CollabCore {
                             if was_shared && updated_bytes.is_some() {
                                 s.share_context(item_id.clone(), cx);
                             }
-                            s.toast(format!("Refreshed from {display}"), cx);
+                            s.toast(format!("Read with {agent_name}"), cx);
                         }
                     }
+                    Ok(t3::AgentFetchOutcome::NoConnector { connector_name, agent_name }) => {
+                        let message = if connector_name.contains('.') {
+                            format!(
+                                "{agent_name} doesn't have a connector for {connector_name} turned on. Turn it on in {agent_name}'s connectors, then click Refresh."
+                            )
+                        } else {
+                            format!(
+                                "{agent_name} doesn't have a {connector_name} connector turned on. Turn on {connector_name} in {agent_name}'s connectors, then click Refresh."
+                            )
+                        };
+                        s.context_agent_notes.insert(
+                            item_id.clone(),
+                            AgentContextNote {
+                                kind: "no-connector",
+                                message,
+                                connector: Some(connector_name.clone()),
+                                agent: Some(agent_name.clone()),
+                            },
+                        );
+                        s.toast(format!("{agent_name} doesn't have a {connector_name} connector turned on"), cx);
+                    }
+                    Ok(t3::AgentFetchOutcome::AuthRequired { connector_name, agent_name }) => {
+                        let message = format!(
+                            "{connector_name} in {agent_name} needs sign-in. Reconnect {connector_name} in {agent_name}, then click Refresh."
+                        );
+                        s.context_agent_notes.insert(
+                            item_id.clone(),
+                            AgentContextNote {
+                                kind: "auth-required",
+                                message,
+                                connector: Some(connector_name.clone()),
+                                agent: Some(agent_name.clone()),
+                            },
+                        );
+                        s.toast(format!("Sign in to {connector_name} in {agent_name}, then refresh"), cx);
+                    }
+                    Ok(t3::AgentFetchOutcome::ApprovalNeeded { agent_name }) => {
+                        let message = format!(
+                            "{agent_name} paused for permission to read this link. Reconnect T3 Code with Full access, then click Refresh."
+                        );
+                        s.context_agent_notes.insert(
+                            item_id.clone(),
+                            AgentContextNote {
+                                kind: "approval-needed",
+                                message,
+                                connector: None,
+                                agent: Some(agent_name.clone()),
+                            },
+                        );
+                        s.toast(format!("{agent_name} needs Full access in T3 Code to read links"), cx);
+                    }
+                    Ok(t3::AgentFetchOutcome::Failed { agent_name, reason }) => {
+                        let message = format!("{agent_name} couldn't read this link ({reason}). The link was kept.");
+                        s.context_agent_notes.insert(
+                            item_id.clone(),
+                            AgentContextNote {
+                                kind: "failed",
+                                message,
+                                connector: None,
+                                agent: Some(agent_name.clone()),
+                            },
+                        );
+                        s.toast(format!("Couldn't read link with {agent_name}"), cx);
+                    }
                     Err(e) => {
-                        s.toast(format!("Couldn't refresh from {display}: {e}"), cx);
+                        let message = format!("Couldn't read this link with your agent ({e}). The link was kept.");
+                        s.context_agent_notes.insert(
+                            item_id.clone(),
+                            AgentContextNote { kind: "failed", message, connector: None, agent: None },
+                        );
+                        s.toast(format!("Couldn't read link: {e}"), cx);
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Refreshes an owner's context item: uses direct remote MCP when connected (e.g. Notion),
+    /// otherwise reads through the card's T3 Code agent.
+    pub fn refresh_context(&mut self, item_id: String, cx: &mut Context<Self>) {
+        if self.refreshing_context.contains(&item_id) || self.agent_fetching_context.contains_key(&item_id) {
+            return;
+        }
+        let Some(ContextItem::Link { url, title, source, added_by, scope, .. }) =
+            self.board.as_ref().and_then(|b| b.contexts.get(&item_id)).cloned()
+        else {
+            return;
+        };
+        if added_by != self.my_id() {
+            return;
+        }
+        let adapter = adapter_for(source);
+        if self.is_source_connected(source)
+            && let McpSupport::Supported { endpoint, .. } = adapter.mcp_support()
+            && let Some(auth) = self.context_auth.get(adapter.key()).cloned()
+        {
+            self.refreshing_context.insert(item_id.clone());
+            cx.notify();
+            let key = adapter.key().to_string();
+            let display = adapter.display_name().to_string();
+            let task = cx.background_executor().spawn(async move {
+                let mut session = McpSession::new(endpoint, auth);
+                let res = adapter.fetch(&mut session, &url, Some(&title));
+                let updated = if session.auth_updated { Some(session.auth) } else { None };
+                (res, updated)
+            });
+            cx.spawn(async move |this, cx| {
+                let (res, updated) = task.await;
+                let _ = this.update(cx, |s, cx| {
+                    s.refreshing_context.remove(&item_id);
+                    if let Some(auth) = updated {
+                        s.context_auth.insert(key.clone(), auth);
+                        let _ = store::write(&s.cfg.data_dir, "context-auth.json", &s.context_auth);
+                    }
+                    match res {
+                        Ok(doc) => {
+                            let mut updated_bytes: Option<Vec<u8>> = None;
+                            if let Some(text) = &doc.text {
+                                if !text.trim().is_empty() {
+                                    if store::write_context_text(&s.cfg.data_dir, &item_id, text).is_ok() {
+                                        s.local_text_ids.insert(item_id.clone());
+                                        if let Some(p) = text_preview(text) {
+                                            s.local_text_previews.insert(item_id.clone(), p);
+                                        }
+                                        updated_bytes = Some(text.as_bytes().to_vec());
+                                    }
+                                }
+                            }
+                            s.context_agent_notes.remove(&item_id);
+                            let patch = ContextLinkPatch {
+                                title: Some(doc.title),
+                                doc_kind: Some(doc.doc_kind),
+                                via: Some(ContextVia::Mcp),
+                                fetched_at: doc.fetched_at,
+                            };
+                            let was_shared = s
+                                .board
+                                .as_ref()
+                                .and_then(|b| b.contexts.get(&item_id))
+                                .is_some_and(ContextItem::is_shared);
+                            if s.send(Op::ContextPatch { id: item_id.clone(), patch }, cx) {
+                                s.mark_newly_added_context(&item_id, &scope);
+                                if was_shared && updated_bytes.is_some() {
+                                    s.share_context(item_id.clone(), cx);
+                                }
+                                s.toast(format!("Refreshed from {display}"), cx);
+                            }
+                        }
+                        Err(e) => {
+                            s.toast(format!("Couldn't refresh from {display}: {e}"), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        if self.can_send_to_agent() {
+            self.refreshing_context.insert(item_id.clone());
+            self.start_agent_context_fetch(item_id, url, scope, None, true, cx);
+        } else {
+            self.toast("Connect T3 Code to read this link with your agent", cx);
+        }
     }
 
     fn mark_newly_added_context(&mut self, item_id: &str, scope: &ContextScope) {
@@ -2585,6 +3009,12 @@ impl CollabCore {
                 let _ = store::write(&self.cfg.data_dir, "fetched-context.json", &self.fetched_hashes);
             }
             self.local_text_ids.remove(&id);
+            self.local_text_previews.remove(&id);
+            self.agent_fetching_context.remove(&id);
+            if let Some(cancel) = self.agent_fetch_cancels.remove(&id) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.context_agent_notes.remove(&id);
             self.context_fetch_errors.remove(&id);
             store::remove_context_text(&self.cfg.data_dir, &id);
             self.pending_send_context.retain(|(_, item_id)| item_id != &id);
@@ -2812,6 +3242,11 @@ impl CollabCore {
                             let _ = store::write(&s.cfg.data_dir, "context-files.json", &s.local_files);
                         } else {
                             s.local_text_ids.insert(item_id.clone());
+                            if let Some(text) = store::read_context_text(&s.cfg.data_dir, &item_id)
+                                && let Some(p) = text_preview(&text)
+                            {
+                                s.local_text_previews.insert(item_id.clone(), p);
+                            }
                         }
                         s.fetched_hashes.insert(item_id.clone(), expected_hash);
                         let _ = store::write(&s.cfg.data_dir, "fetched-context.json", &s.fetched_hashes);
@@ -2839,8 +3274,8 @@ impl CollabCore {
             return;
         }
         let Some(card) = self.card(&card_id) else { return };
-        let Some(t3_ref) = card.t3 else { return };
-        if card.owner_id != self.my_id() {
+        let Some(t3_ref) = card.t3.clone() else { return };
+        if !self.drives(&card) {
             return;
         }
         let Some(item) = self.board.as_ref().and_then(|b| b.contexts.get(&item_id)).cloned() else { return };
@@ -2914,9 +3349,163 @@ impl CollabCore {
         if reason.as_ref().is_some_and(|r| r.chars().count() > MAX_REASON) {
             return self.toast(format!("Keep the reason under {MAX_REASON} characters"), cx);
         }
-        let closed = Closed { as_: how, reason, by: self.my_id().into(), at: t3::now_iso() };
+        let closed = Closed { as_: how, reason, summary: None, by: self.my_id().into(), at: t3::now_iso() };
         self.dropping = false;
         self.patch(&id, json!({ "closed": closed, "updatedAt": closed.at }), cx);
+    }
+
+    /// Mark done asks for a short summary, prefilled from the agent's latest line.
+    pub fn start_finish(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let latest = self.card(&id).and_then(|c| c.facts).and_then(|f| f.latest).map(|l| l.text).unwrap_or_default();
+        self.finishing = Some(id);
+        self.props.results.clear();
+        self.dropping = false;
+        self.asking = None;
+        self.inputs.summary.update(cx, |s, cx| {
+            s.set_value(latest, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Closes the card as done with its summary, and reports the summary and PR links to the parent card's inbox.
+    pub fn finish_card(&mut self, id: String, cx: &mut Context<Self>) {
+        let summary = self.inputs.summary.read(cx).value().trim().to_string();
+        if summary.chars().count() > MAX_TEXT {
+            return self.toast(format!("Keep the summary under {MAX_TEXT} characters"), cx);
+        }
+        let Some(card) = self.card(&id) else { return };
+        let closed = Closed { as_: CloseAs::Done, reason: None, summary: Some(summary.clone()).filter(|s| !s.is_empty()), by: self.my_id().into(), at: t3::now_iso() };
+        self.finishing = None;
+        self.patch(&id, json!({ "closed": closed, "updatedAt": closed.at }), cx);
+        let Some(parent) = card.parent_id.clone().filter(|p| self.card(p).is_some()) else { return };
+        let prs: Vec<String> = card.facts.iter().flat_map(|f| &f.pull_requests).filter(|p| p.state != PrState::Closed).map(|p| p.url.clone()).collect();
+        let mut text = if summary.is_empty() { format!("{} is done.", card.title) } else { format!("{} is done: {summary}", card.title) };
+        if !prs.is_empty() {
+            text.push_str(&format!("\nPull requests: {}", prs.join(" ")));
+        }
+        for (title, url) in self.picked_results(&card.id) {
+            text.push_str(&format!("\nResult: {title}{}", url.map(|u| format!(" {u}")).unwrap_or_default()));
+        }
+        self.props.results.clear();
+        let notice = Notice {
+            id: uuid::Uuid::new_v4().to_string(),
+            to: parent,
+            kind: NoticeKind::Report,
+            text: text.chars().take(MAX_TEXT).collect(),
+            from: NoticeFrom { source: "thread".into(), item_id: None, decision_id: None, card_id: Some(card.id), prs },
+            state: NoticeState::New,
+            by: self.my_id().into(),
+            at: t3::now_iso(),
+        };
+        self.send(Op::NoticeAdd { notice }, cx);
+    }
+
+    /// Pull sends a notice into the card's own T3 thread, then marks it pulled. Nothing reaches a thread without this click.
+    pub fn pull_notice(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(n) = self.board.as_ref().and_then(|b| b.notices.get(&id)).cloned() else { return };
+        let Some(card) = self.card(&n.to) else { return };
+        if !self.drives(&card) {
+            return self.toast("Only the person building this thread can pull it in", cx);
+        }
+        let Some(t3_ref) = card.t3.clone() else {
+            return self.toast("This card has no T3 Code thread yet. Launch or attach one, then pull.", cx);
+        };
+        if !self.can_send_to_agent() {
+            return self.toast("Connect T3 Code first", cx);
+        }
+        if !self.pulling.insert(id.clone()) {
+            return;
+        }
+        let mut message = format!("{} from the board:\n{}", notice_label(n.kind), n.text);
+        let source = self.board.as_ref().map(|b| crate::proposals::notice_source(b, &n)).unwrap_or_default();
+        if !source.is_empty() {
+            message.push_str(&format!("\nFrom: {source}"));
+        }
+        self.last_pull_message = Some(message.clone());
+        cx.notify();
+        let t3 = self.t3.clone();
+        let req_id = format!("collabcore:notice:{id}");
+        let task = cx.background_executor().spawn(async move { t3::send_message(&t3, &t3_ref.thread_id, &message, &req_id) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.pulling.remove(&id);
+                match res {
+                    Ok(()) => {
+                        s.send(Op::NoticeState { id, state: NoticeState::Pulled }, cx);
+                        s.toast("Sent to your agent", cx);
+                    }
+                    Err(e) => s.toast(e.to_string(), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn skip_notice(&mut self, id: String, cx: &mut Context<Self>) {
+        self.send(Op::NoticeState { id, state: NoticeState::Skipped }, cx);
+    }
+
+    pub fn delete_card(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(card) = self.card(&id) else { return };
+        self.deleting = None;
+        if !self.can_plan(&card) {
+            return self.toast("Only the creator or the board owner can delete this card", cx);
+        }
+        self.send(Op::CardDel { id }, cx);
+        cx.notify();
+    }
+
+    pub fn set_assignee(&mut self, id: String, assignee: Option<String>, cx: &mut Context<Self>) {
+        self.assigning = false;
+        let Some(card) = self.card(&id) else { return };
+        if !self.can_plan(&card) || card.t3.is_some() {
+            return;
+        }
+        let assignee = assignee.filter(|a| a != &card.owner_id);
+        self.patch(&id, json!({ "assigneeId": assignee, "updatedAt": t3::now_iso() }), cx);
+    }
+
+    pub fn start_spec_edit(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.card(&id).and_then(|c| c.spec).map(|s| s.text).unwrap_or_default();
+        self.editing_spec = true;
+        self.inputs.spec.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Each save of the shared spec adds one to its version.
+    pub fn save_spec(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(card) = self.card(&id) else { return };
+        let text = self.inputs.spec.read(cx).value().trim().to_string();
+        if !self.can_plan(&card) {
+            return;
+        }
+        if text.chars().count() > MAX_TEXT {
+            return self.toast(format!("Keep the spec under {MAX_TEXT} characters"), cx);
+        }
+        let spec = Spec { text, version: card.spec.map_or(1, |s| s.version + 1), by: self.my_id().into(), at: t3::now_iso() };
+        self.editing_spec = false;
+        self.patch(&id, json!({ "spec": spec, "updatedAt": spec.at }), cx);
+    }
+
+    pub fn set_board_project(&mut self, project: Option<Project>, cx: &mut Context<Self>) {
+        self.board_project_open = false;
+        if !self.is_board_owner() {
+            return;
+        }
+        self.send(Op::BoardProject { project: project.map(|p| BoardProject { id: p.id, title: p.name }) }, cx);
+        cx.notify();
+    }
+
+    /// My T3 Code threads that fit the board's project (all when the board has none).
+    pub fn attachable_threads(&self) -> Vec<MyThread> {
+        let project = self.board.as_ref().and_then(|b| b.project.as_ref()).map(|p| p.id.clone());
+        self.threads.iter().filter(|t| project.is_none() || t.project_id == project).cloned().collect()
     }
 
     pub fn open_ask(&mut self, to: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -2961,7 +3550,7 @@ impl CollabCore {
 
     pub fn attach(&mut self, thread: MyThread, cx: &mut Context<Self>) {
         let Some(card) = self.selected.clone().and_then(|id| self.card(&id)) else { return };
-        if card.owner_id != self.my_id() || card.t3.is_some() {
+        if !self.drives(&card) || card.t3.is_some() {
             return;
         }
         let t3 = T3Ref { environment_id: thread.environment_id, thread_id: thread.thread_id };
@@ -2972,7 +3561,7 @@ impl CollabCore {
     pub fn launch(&mut self, cx: &mut Context<Self>) {
         let Some(card) = self.selected.clone().and_then(|id| self.card(&id)) else { return };
         let (Some(project), Some(model)) = (self.chosen_project(), self.chosen_model()) else { return };
-        if card.owner_id != self.my_id() || card.t3.is_some() || self.busy {
+        if !self.drives(&card) || card.t3.is_some() || self.busy {
             return;
         }
         let message = self
@@ -3006,6 +3595,9 @@ impl CollabCore {
     }
 
     pub fn chosen_project(&self) -> Option<Project> {
+        if let Some(p) = self.board.as_ref().and_then(|b| b.project.as_ref()) {
+            return Some(self.projects.iter().find(|x| x.id == p.id).cloned().unwrap_or(Project { id: p.id.clone(), name: p.title.clone() }));
+        }
         let by_id = self.project.as_ref().and_then(|id| self.projects.iter().find(|p| &p.id == id));
         by_id.or(self.projects.first()).cloned()
     }
@@ -3015,7 +3607,7 @@ impl CollabCore {
         picked.or(self.models.first()).cloned()
     }
 
-    fn open_external(&mut self, url: &str, cx: &mut Context<Self>) {
+    pub(crate) fn open_external(&mut self, url: &str, cx: &mut Context<Self>) {
         self.last_open_url = Some(url.to_string());
         if std::env::var_os("COLLABCORE_NO_OPEN_URL").is_none() {
             cx.open_url(url);
@@ -3120,6 +3712,18 @@ impl CollabCore {
                     "id": c.id, "title": c.title, "goal": c.goal, "owner": name_of(&c.owner_id), "status": status_of(c).label(),
                     "progress": progress_of(c), "latest": c.facts.as_ref().and_then(|f| f.latest.as_ref()).map(|l| l.text.clone()),
                     "x": c.x, "y": c.y, "parentId": c.parent_id, "link": c.t3.as_ref().map(thread_link), "threadId": c.t3.as_ref().map(|t| t.thread_id.clone()),
+                    "assignee": c.assignee_id.as_deref().and_then(name_of), "driver": name_of(c.driver()),
+                    "spec": c.spec.as_ref().map(|s| json!({ "text": s.text, "version": s.version })),
+                    "summary": c.closed.as_ref().and_then(|x| x.summary.clone()),
+                    "rollup": self.rollup_line(&c.id),
+                    "collisions": self.collisions_for(&c.id).into_iter().map(|(t, f)| json!({ "with": t, "files": f })).collect::<Vec<_>>(),
+                    "notices": self.inbox_of(&c.id).iter().map(|n| json!({ "id": n.id, "kind": n.kind, "text": n.text, "state": n.state, "source": self.board.as_ref().map(|b| crate::proposals::notice_source(b, n)) })).collect::<Vec<_>>(),
+                    "newNotices": self.new_notices(&c.id),
+                    "mustReview": self.must_review(&c.id),
+                    "files": c.facts.as_ref().map(|f| f.files.clone()).unwrap_or_default(),
+                    "endpoints": c.scope.endpoints,
+                    "sources": c.scope.sources,
+                    "t3Gone": c.t3.as_ref().and_then(|t| self.imp.gone.get(&t.thread_id)),
                 })
             })
             .collect();
@@ -3160,6 +3764,14 @@ impl CollabCore {
                         "shared": shared, "sharedSize": shared_size, "sharedHash": shared_hash,
                         "fetchState": fetch_state, "fetchReason": fetch_reason, "fetchError": fetch_error,
                         "hasLocalText": store::read_context_text(&self.cfg.data_dir, id).is_some(),
+                        "localTextPreview": self.local_text_previews.get(id),
+                        "agentFetching": self.agent_fetching_context.contains_key(id),
+                        "agentNote": self.context_agent_notes.get(id).map(|n| json!({
+                            "kind": n.kind,
+                            "message": n.message,
+                            "connector": n.connector,
+                            "agent": n.agent,
+                        })),
                         "addedBy": name_of(added_by), "at": at,
                         "scope": if matches!(scope, ContextScope::Board) { "board" } else { "thread" },
                         "cardId": c.thread_card_id(),
@@ -3199,6 +3811,7 @@ impl CollabCore {
                 "source": f.source,
                 "fallbackReason": f.fallback_reason,
                 "resolving": f.resolving,
+                "willAgentFetch": self.agent_hint_for_form(f).is_some(),
             })
         });
         let context_picker = self.context_picker.as_ref().map(|p| {
@@ -3232,14 +3845,14 @@ impl CollabCore {
             "online": self.online.iter().filter_map(|id| name_of(id)).collect::<Vec<_>>(),
             "cards": cards, "selected": self.selected, "dialog": self.dialog.is_some(), "copied": self.copied,
             "toast": self.toast.as_ref().map(|t| t.0.clone()), "shareLink": self.share_link(), "lastOpenUrl": self.last_open_url,
-            "clipboard": cx.read_from_clipboard().and_then(|c| c.text()), "threads": self.threads.len(), "models": self.models.len(),
+            "clipboard": if std::env::var_os("COLLABCORE_NO_CLIPBOARD").is_some() { self.last_copied.clone() } else { cx.read_from_clipboard().and_then(|c| c.text()) }, "threads": self.threads.len(), "models": self.models.len(),
             "projects": self.projects.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), "zoom": self.zoom, "pan": [self.pan.x, self.pan.y],
             "canvas": [f32::from(canvas.origin.x), f32::from(canvas.origin.y), f32::from(canvas.size.width), f32::from(canvas.size.height)],
             "connectError": match &self.connection { Connection::NeedsLink { error } => error.clone(), _ => None },
             "webview": self.thread_view.as_ref().map(|v| v.state()),
             "modelKeys": self.models.iter().map(|m| format!("{}/{}", m.instance_id, m.model)).collect::<Vec<_>>(),
             "chosenProject": self.chosen_project().map(|p| p.name), "chosenModel": self.chosen_model().map(|m| format!("{}/{}", m.instance_id, m.model)),
-            "view": match self.view { BoardView::ForYou => "for-you", BoardView::Map => "map", BoardView::Lanes => "lanes", BoardView::Context => "context" },
+            "view": match self.view { BoardView::ForYou => "for-you", BoardView::Map => "map", BoardView::Lanes => "lanes", BoardView::Context => "context", BoardView::Decisions => "decisions", BoardView::Screens => "screens", BoardView::Questions => "questions" },
             "contexts": contexts,
             "contextMenu": self.context_menu.is_some(),
             "lastLaunchMessage": self.last_launch_message,
@@ -3270,6 +3883,29 @@ impl CollabCore {
             obj.insert("connectedSources".into(), json!(connected_sources));
             obj.insert("t3McpServers".into(), json!(t3_mcp_servers));
             obj.insert("lastSendContextMessage".into(), json!(self.last_send_context_message));
+            obj.insert("lastPullMessage".into(), json!(self.last_pull_message));
+            obj.insert("lastRefused".into(), json!(self.last_refused));
+            obj.insert("contextMaps".into(), self.maps_state());
+            obj.insert("screens".into(), self.screens_state());
+            obj.insert("questions".into(), self.questions_state());
+            obj.insert("proposals".into(), json!(self.board.as_ref().map(|b| b.proposals.values().collect::<Vec<_>>())));
+            obj.insert("allNotices".into(), json!(self.board.as_ref().map(|b| b.notices.values().collect::<Vec<_>>())));
+            if let Value::Object(extra) = self.proposals_state() {
+                obj.extend(extra);
+            }
+            obj.insert("boardOwner".into(), json!(self.board.as_ref().and_then(|b| b.owner_id.as_deref()).and_then(name_of)));
+            obj.insert("boardProject".into(), json!(self.board.as_ref().and_then(|b| b.project.as_ref()).map(|p| p.title.clone())));
+            obj.insert(
+                "launchProjects".into(),
+                json!(match self.board.as_ref().and_then(|b| b.project.as_ref()) {
+                    Some(p) => vec![p.title.clone()],
+                    None => self.projects.iter().map(|p| p.name.clone()).collect(),
+                }),
+            );
+            obj.insert("attachThreads".into(), json!(self.attachable_threads().len()));
+            obj.insert("finishing".into(), json!(self.finishing));
+            obj.insert("summaryDraft".into(), json!(self.inputs.summary.read(cx).value().to_string()));
+            obj.insert("deleting".into(), json!(self.deleting));
             obj.insert("sharingMode".into(), json!(self.board.as_ref().map(|b| b.sharing_mode.as_str())));
             obj.insert("directLookup".into(), json!(self.board.as_ref().and_then(|b| b.direct_lookup.clone())));
             obj.insert("hasSharingKey".into(), json!(self.room.as_ref().is_some_and(|r| r.sharing_key.is_some())));
@@ -3309,6 +3945,7 @@ impl CollabCore {
                 json!(self.saved_rooms.iter().map(|r| json!({ "id": r.id, "name": r.name, "service": r.service })).collect::<Vec<_>>()),
             );
             obj.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+            obj.insert("import".into(), self.import_state(cx));
             obj.insert(
                 "lastDirectTransfer".into(),
                 json!(self.transport.as_ref().and_then(|t| t.last_direct_transfer())),
@@ -3359,15 +3996,6 @@ pub fn format_context_entry(
 ) -> String {
     match item {
         ContextItem::Link { id, title, url, source, doc_kind, via, fetched_at, .. } => {
-            let adapter = adapter_for(*source);
-            if let Some(srv) = t3_mcp_servers.iter().find(|s| adapter.matches_t3_server(&s.name, s.url.as_deref())) {
-                return format!(
-                    "- {title} ({}) — you have the {} MCP server (\"{}\"), read {url} with it",
-                    source.label(),
-                    source.label(),
-                    srv.name
-                );
-            }
             if *via == Some(ContextVia::Mcp) {
                 if let Some(text) = store::read_context_text(data_dir, id).filter(|t| !t.trim().is_empty()) {
                     let kind_label = doc_kind.as_deref().unwrap_or("item");
@@ -3378,6 +4006,15 @@ pub fn format_context_entry(
                     let body = cap_text(&text, MAX_AGENT_TEXT_CHARS);
                     return format!("- {title} ({} {kind_label}{fetched}): {url}\n{body}", source.label());
                 }
+            }
+            let adapter = adapter_for(*source);
+            if let Some(srv) = t3_mcp_servers.iter().find(|s| adapter.matches_t3_server(&s.name, s.url.as_deref())) {
+                return format!(
+                    "- {title} ({}) — you have the {} MCP server (\"{}\"), read {url} with it",
+                    source.label(),
+                    source.label(),
+                    srv.name
+                );
             }
             format!("- {title} ({}): {url}", source.label())
         }
@@ -3412,6 +4049,10 @@ pub fn launch_message(
         lines.push(format!("This is part of: {}{}", p.title, if goal.is_empty() { String::new() } else { format!(": {goal}") }));
         parent = p.parent_id.clone();
     }
+    let root = seen.last().and_then(|id| board.cards.get(id)).and_then(ThreadCard::from_json);
+    if let Some(spec) = root.and_then(|r| r.spec).filter(|s| !s.text.trim().is_empty()) {
+        lines.push(format!("Shared spec v{} (every branch follows it):\n{}", spec.version, spec.text.trim()));
+    }
     let contexts = board.contexts_for_thread(&card.id);
     if !contexts.is_empty() {
         lines.push("Context:".to_string());
@@ -3419,7 +4060,19 @@ pub fn launch_message(
             lines.push(format_context_entry(item, data_dir, local_files, t3_mcp_servers));
         }
     }
+    lines.extend(crate::maps::launch_lines(board, &card.id));
+    lines.extend(crate::screens::launch_lines(board, &card.id));
     lines.join("\n")
+}
+
+pub fn notice_label(kind: NoticeKind) -> &'static str {
+    match kind {
+        NoticeKind::HeadsUp => "Heads-up",
+        NoticeKind::MustReview => "Must review",
+        NoticeKind::Report => "Report",
+        NoticeKind::Bounce => "Bounced",
+        NoticeKind::Reversed => "Reversed",
+    }
 }
 
 /// The pairing code from a link T3 Code made (`…/pair#token=CODE`), or the code on its own.

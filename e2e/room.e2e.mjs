@@ -6,7 +6,7 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { PROTOCOL_VERSION, applyOp } from "../src/shared/board.ts";
+import { PROTOCOL_VERSION, applyOp, collisionsOf, openItemsFor, rollupOf } from "../src/shared/board.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.env.ROOM_PORT ?? 8787);
@@ -870,6 +870,287 @@ async function main() {
   const allLogs = logs.join("");
   check("9j service logs never contain room secrets", !allLogs.includes(secret) && !allLogs.includes(prodRoom.secret));
 
+  // 9v. Contract v3: roles, refused replies, gatekeeper effects, maps, ledger, history cap, derived values
+  const v3 = await (
+    await fetch(`${BASE}/rooms`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "V3 board", sharingMode: "stored" }) })
+  ).json();
+  const own = { id: "v3-own", name: "Olive", color: "#111111" };
+  const cre = { id: "v3-cre", name: "Cara", color: "#222222" };
+  const asg = { id: "v3-asg", name: "Asa", color: "#333333" };
+  const oth = { id: "v3-oth", name: "Otto", color: "#444444" };
+  const VO = await join(v3.id, v3.secret, own);
+  const VC = await join(v3.id, v3.secret, cre);
+  const VA = await join(v3.id, v3.secret, asg);
+  const VX = await join(v3.id, v3.secret, oth);
+  openSockets.push(VO, VC, VA, VX);
+  check(
+    "9v-a first hello becomes board owner; v3 board fields in the snapshot",
+    VO.snapshot.board.ownerId === own.id && VC.snapshot.board.ownerId === own.id && VC.snapshot.board.project === null &&
+      ["maps", "regions", "notices", "proposals", "decisions", "ledger"].every((k) => JSON.stringify(VC.snapshot.board[k]) === "{}"),
+    JSON.stringify({ ownerId: VC.snapshot.board.ownerId, project: VC.snapshot.board.project }),
+  );
+  const op = (c, o) => c.send({ t: "op", op: o });
+  const echo = (c, pred, what) => c.waitFor((m) => m.t === "op" && pred(m.op, m.by), what);
+  const refusedOn = (c, name, id) => c.waitFor((m) => m.t === "refused" && m.op === name && m.id === id, `refused ${name} ${id}`);
+  const settle = async (c, cardId) => {
+    const y = Math.random();
+    op(c, { op: "card.patch", id: cardId, patch: { y } });
+    await echo(c, (o) => o.op === "card.patch" && o.id === cardId && o.patch.y === y, "settle echo");
+  };
+  const emptyScope = { regions: [], sources: [], endpoints: [] };
+  const tcard = (id, ownerId, parentId, extra = {}) => ({
+    id, kind: "thread", x: 0, y: 0, updatedAt: "2026-12-15T00:00:00Z", ownerId, parentId, title: id, goal: "", t3: null, facts: null, closed: null,
+    assigneeId: null, spec: null, scope: emptyScope, ...extra,
+  });
+  op(VC, { op: "card.add", card: tcard("v3-root", cre.id, null) });
+  op(VC, { op: "card.add", card: tcard("v3-fe", cre.id, "v3-root", { assigneeId: asg.id, scope: { regions: [], sources: ["m1/p1"], endpoints: ["POST /quotes"] } }) });
+  op(VC, { op: "card.add", card: tcard("v3-be", cre.id, "v3-root", { scope: { regions: [], sources: [], endpoints: ["POST /quotes"] } }) });
+  op(VC, { op: "card.add", card: tcard("v3-other", cre.id, "v3-root", { scope: { regions: [], sources: ["m1/p2"], endpoints: ["GET /users"] } }) });
+  op(VX, { op: "card.add", card: tcard("v3-x", oth.id, null) });
+  await echo(VO, (o) => o.op === "card.add" && o.card.id === "v3-other", "v3 cards");
+  await echo(VO, (o) => o.op === "card.add" && o.card.id === "v3-x", "v3-x card");
+
+  // Ownership: a member who is not creator, assignee or board owner.
+  const v3facts = (prs) => ({ run: "running", pendingRequests: 0, pullRequests: prs, latest: null, seenAt: "2026-12-15T00:00:01Z" });
+  op(VX, { op: "card.patch", id: "v3-fe", patch: { facts: v3facts([]) } });
+  op(VX, { op: "card.del", id: "v3-fe" });
+  const xPatch = await refusedOn(VX, "card.patch", "v3-fe");
+  const xDel = await refusedOn(VX, "card.del", "v3-fe");
+  check(
+    "9v-b non-driver facts patch and delete are refused with a reason to the sender",
+    typeof xPatch.reason === "string" && xPatch.reason.length > 0 && typeof xDel.reason === "string" && xDel.reason.length > 0 &&
+      !VO.messages.some((m) => m.t === "refused"),
+    JSON.stringify([xPatch, xDel]),
+  );
+  op(VA, { op: "card.patch", id: "v3-fe", patch: { facts: v3facts([]) } });
+  await echo(VA, (o, by) => o.op === "card.patch" && o.id === "v3-fe" && o.patch.facts && by === asg.id, "assignee facts");
+  op(VA, { op: "card.patch", id: "v3-fe", patch: { title: "renamed by assignee" } });
+  const aTitle = await refusedOn(VA, "card.patch", "v3-fe");
+  op(VO, { op: "card.del", id: "v3-x" });
+  await echo(VO, (o, by) => o.op === "card.del" && o.id === "v3-x" && by === own.id, "owner delete");
+  check(
+    "9v-c assignee facts patch accepted, assignee title patch refused, board owner deletes another member's card",
+    boardOf(VX).cards["v3-fe"].facts?.run === "running" && !!aTitle.reason && !boardOf(VX).cards["v3-x"] && boardOf(VX).cards["v3-fe"].title === "v3-fe",
+    JSON.stringify(aTitle),
+  );
+
+  // board.project: board owner only.
+  op(VX, { op: "board.project", project: { id: "proj-x", title: "Nope" } });
+  const xProj = await refusedOn(VX, "board.project", null);
+  op(VO, { op: "board.project", project: { id: "proj-1", title: "Quotes app" } });
+  await echo(VX, (o, by) => o.op === "board.project" && by === own.id, "project set");
+  check("9v-d only the board owner sets board.project", !!xProj.reason && boardOf(VX).project?.id === "proj-1", JSON.stringify(boardOf(VX).project));
+
+  // Proposals: out of scope bounces, clean is open, duplicate bounces.
+  const prop = (id, target, change) => ({ id, from: "v3-fe", to: "v3-root", by: asg.id, change, reason: "the form needs it", target, at: "2026-12-15T00:00:02Z" });
+  op(VA, { op: "proposal.add", proposal: prop("pr-out", { kind: "region", id: "r-unknown" }, "Move the button") });
+  op(VA, { op: "proposal.add", proposal: prop("pr-ok", { kind: "contract", id: "POST /quotes" }, "Add field  amount") });
+  op(VA, { op: "proposal.add", proposal: prop("pr-dup", { kind: "contract", id: "POST /quotes" }, "add field amount") });
+  await echo(VO, (o) => o.op === "proposal.add" && o.proposal.id === "pr-dup", "three proposals");
+  await settle(VA, "v3-fe");
+  const pb = boardOf(VO);
+  const bounces = Object.values(pb.notices).filter((n) => n.kind === "bounce" && n.to === "v3-fe");
+  check(
+    "9v-e out-of-scope proposal is bounced with the reason, a bounce notice lands on the sender's card",
+    pb.proposals["pr-out"]?.state === "bounced" && /scope/.test(pb.proposals["pr-out"].check ?? "") &&
+      bounces.some((n) => n.from.itemId === "pr-out" && n.by === "room") &&
+      VO.messages.some((m) => m.t === "op" && m.by === "room" && m.op.op === "notice.add" && m.op.notice.from.itemId === "pr-out"),
+    JSON.stringify({ p: pb.proposals["pr-out"], bounces }),
+  );
+  check(
+    "9v-f clean proposal is open, duplicate is bounced",
+    pb.proposals["pr-ok"]?.state === "open" && pb.proposals["pr-ok"].check === null &&
+      pb.proposals["pr-dup"]?.state === "bounced" && /duplicate/.test(pb.proposals["pr-dup"].check ?? "") &&
+      bounces.some((n) => n.from.itemId === "pr-dup"),
+    JSON.stringify([pb.proposals["pr-ok"], pb.proposals["pr-dup"]]),
+  );
+
+  // Approve the contract proposal: Decision plus must-review on fe and be, nothing on other.
+  op(VX, { op: "proposal.resolve", id: "pr-ok", outcome: "approved", why: "not mine" });
+  const xRes = await refusedOn(VX, "proposal.resolve", "pr-ok");
+  op(VC, { op: "proposal.resolve", id: "pr-ok", outcome: "approved", why: "the quote needs an amount" });
+  const decMsg = await echo(VO, (o, by) => o.op === "decision.add" && o.decision.proposalId === "pr-ok" && by === "room", "decision");
+  await settle(VC, "v3-root");
+  const ab = boardOf(VO);
+  const mustReview = Object.values(ab.notices).filter((n) => n.kind === "must-review");
+  const dec = decMsg.op.decision;
+  check(
+    "9v-g approving a contract proposal adds a Decision (who, why) and must-review on front-end and back-end cards only",
+    !!xRes.reason && ab.proposals["pr-ok"].state === "approved" && dec.by === cre.id && dec.why === "the quote needs an amount" && dec.outcome === "approved" &&
+      mustReview.length === 2 && mustReview.some((n) => n.to === "v3-fe") && mustReview.some((n) => n.to === "v3-be") &&
+      !mustReview.some((n) => n.to === "v3-other" || n.to === "v3-root") && mustReview.every((n) => n.from.decisionId === dec.id),
+    JSON.stringify({ dec, mustReview }),
+  );
+
+  // Notice state: only the target card's driver or creator.
+  const feNotice = mustReview.find((n) => n.to === "v3-fe");
+  const beNotice = mustReview.find((n) => n.to === "v3-be");
+  op(VX, { op: "notice.state", id: beNotice.id, state: "pulled" });
+  const xNs = await refusedOn(VX, "notice.state", beNotice.id);
+  op(VA, { op: "notice.state", id: feNotice.id, state: "pulled" });
+  await echo(VA, (o) => o.op === "notice.state" && o.id === feNotice.id, "assignee pulls");
+  check("9v-h notice state changes only by the card's driver or creator", !!xNs.reason && boardOf(VA).notices[feNotice.id].state === "pulled", JSON.stringify(xNs));
+
+  // Maps: heads-up on a plain edit, room proposal on a contract change, malformed item refused.
+  const mi = (id, extra = {}) => ({
+    id, parentId: null, title: `Page ${id}`, url: `https://www.notion.so/${id}`, kind: "page", summary: "One line.", editedAt: "2026-12-01",
+    contracts: ["POST /quotes", "POST /quotes > amount"], contentId: null, hash: null, duplicateOf: null,
+    ingested: { by: cre.id, model: "test-model", at: "2026-12-15T00:00:00Z" }, ...extra,
+  });
+  op(VC, {
+    op: "map.put",
+    map: { id: "m1", by: cre.id, source: "notion", title: "Spec", url: "https://www.notion.so/spec", refreshedAt: null, version: null, canonicalOf: null,
+      items: { p1: mi("p1", { contentId: "raw-p1" }), p2: mi("p2") } },
+  });
+  await echo(VO, (o) => o.op === "map.put" && o.map.id === "m1", "map.put");
+  op(VC, { op: "map.items", mapId: "m1", upsert: [mi("p1", { contentId: "raw-p1", editedAt: "2026-12-02", summary: "Edited." })], remove: [], refreshedAt: "2026-12-15T01:00:00Z", version: null });
+  await echo(VO, (o) => o.op === "map.items" && o.upsert[0]?.editedAt === "2026-12-02", "map.items edit");
+  await settle(VC, "v3-root");
+  const hb = boardOf(VO);
+  const heads = Object.values(hb.notices).filter((n) => n.kind === "heads-up" && n.from.itemId === "p1");
+  check(
+    "9v-i re-upsert with a new editedAt and the same contracts: heads-up only to cards whose scope covers the item",
+    heads.length === 1 && heads[0].to === "v3-fe" && hb.maps.m1.items.p1.summary === "Edited." && hb.maps.m1.refreshedAt === "2026-12-15T01:00:00Z" &&
+      !Object.values(hb.proposals).some((p) => p.by === "room"),
+    JSON.stringify(heads),
+  );
+  op(VC, { op: "map.items", mapId: "m1", upsert: [mi("p1", { contentId: "raw-p1", editedAt: "2026-12-03", contracts: ["POST /quotes", "POST /quotes > currency"] })], remove: [] });
+  const roomProp = await echo(VO, (o, by) => o.op === "proposal.add" && by === "room", "room proposal");
+  const rp = roomProp.op.proposal;
+  check(
+    "9v-j changed contracts set: open room-made proposal with added and removed",
+    rp.by === "room" && rp.from === null && rp.to === "v3-root" && rp.state === "open" && rp.target.kind === "contract" && rp.target.id === "m1/p1" &&
+      JSON.stringify(rp.added) === '["POST /quotes > currency"]' && JSON.stringify(rp.removed) === '["POST /quotes > amount"]',
+    JSON.stringify(rp),
+  );
+  op(VC, { op: "map.items", mapId: "m1", upsert: [mi("p3", { kind: "blob" })], remove: [] });
+  const badItem = await refusedOn(VC, "map.items", "m1");
+  op(VX, { op: "map.items", mapId: "m1", upsert: [mi("p4", { ingested: { by: oth.id, model: "m", at: "x" } })], remove: [] });
+  const notAdder = await refusedOn(VX, "map.items", "m1");
+  check(
+    "9v-k malformed MapItem refused with a reason naming the field; non-adder map.items refused",
+    /kind/.test(badItem.reason) && !boardOf(VO).maps.m1.items.p3 && !!notAdder.reason,
+    JSON.stringify([badItem, notAdder]),
+  );
+
+  // Content route: the map adder may upload a content id a MapItem names; members may read it.
+  const contentUrl = `${BASE}/rooms/${v3.id}/content/raw-p1`;
+  const putAs = (member) =>
+    fetch(contentUrl, { method: "PUT", headers: { Authorization: `Bearer ${v3.secret}`, "X-Member-Id": member, "Content-Type": "application/octet-stream" }, body: "encrypted-bytes" });
+  const putOther = await putAs(oth.id);
+  const putAdder = await putAs(cre.id);
+  const getOther = await fetch(contentUrl, { headers: { Authorization: `Bearer ${v3.secret}`, "X-Member-Id": oth.id } });
+  const unnamed = await fetch(`${BASE}/rooms/${v3.id}/content/raw-nope`, {
+    method: "PUT", headers: { Authorization: `Bearer ${v3.secret}`, "X-Member-Id": cre.id }, body: "x",
+  });
+  check(
+    "9v-l map adder uploads a MapItem content id, others may read but not write, unnamed ids are 404",
+    putOther.status === 403 && putAdder.status === 204 && getOther.status === 200 && (await getOther.text()) === "encrypted-bytes" && unnamed.status === 404,
+    `${putOther.status} ${putAdder.status} ${getOther.status} ${unnamed.status}`,
+  );
+
+  // Ledger: validation, confirm accept and reject, reversed decision.
+  const proof = (quote) => ({ quote, author: "Dana", at: "2026-12-10", url: "https://www.figma.com/file/abc", source: "figma", attachment: null, frameId: null, crop: null });
+  const li = (id, extra = {}) => ({
+    id, ask: proof(`Question ${id}`), state: "open", flags: [], candidates: [], ownerId: null, raisedBy: "Dana", answer: null, regionId: null,
+    scope: ["v3-fe"], closedInSource: false, decisionId: null, ingested: { by: oth.id, model: "test-model", at: "2026-12-15T00:00:00Z" }, ...extra,
+  });
+  const answer = (sure) => ({ ...proof("Yes, do it"), why: "Dana said yes", sure });
+  op(VX, { op: "ledger.put", items: [li("L-bad", { state: "bogus" })], remove: [] });
+  const badLedger = await refusedOn(VX, "ledger.put", null);
+  op(VX, { op: "ledger.put", items: [li("L1"), li("L2", { state: "answered", answer: answer(false) }), li("L3", { state: "answered", answer: answer(true) })], remove: [] });
+  await echo(VO, (o) => o.op === "ledger.put" && o.items.length === 3, "ledger.put");
+  const openFe = openItemsFor(boardOf(VO), "v3-fe").map((l) => l.id).sort();
+  op(VC, { op: "ledger.confirm", id: "L2", accept: true });
+  const confDec = await echo(VO, (o, by) => o.op === "decision.add" && o.decision.ledgerId === "L2" && by === "room", "confirm decision");
+  op(VC, { op: "ledger.confirm", id: "L3", accept: false });
+  await echo(VO, (o) => o.op === "ledger.confirm" && o.id === "L3", "reject");
+  const lb = boardOf(VO);
+  check("9v-m ledger.put refuses a malformed item with the field name", /items\[0\]: bad state/.test(badLedger.reason) && !lb.ledger["L-bad"], JSON.stringify(badLedger));
+  check(
+    "9v-n ledger.confirm accept gives confirmed plus a Decision; reject returns to open without the answer",
+    lb.ledger.L2.state === "confirmed" && confDec.op.decision.outcome === "confirmed" && confDec.op.decision.by === cre.id &&
+      lb.ledger.L3.state === "open" && lb.ledger.L3.answer === null,
+    JSON.stringify({ L2: lb.ledger.L2.state, L3: lb.ledger.L3, dec: confDec.op.decision }),
+  );
+  check("9v-o openItemsFor lists open and unsure-answered items for the card", JSON.stringify(openFe) === '["L1","L2"]', JSON.stringify(openFe));
+  op(VX, { op: "ledger.put", items: [li("L4", { state: "answered", answer: answer(true), flags: ["reversed"], decisionId: dec.id })], remove: [] });
+  const revDec = await echo(VO, (o, by) => o.op === "decision.add" && o.decision.id === dec.id && o.decision.possiblyReversedBy !== null && by === "room", "reversed decision");
+  await settle(VC, "v3-root");
+  const reversed = Object.values(boardOf(VO).notices).filter((n) => n.kind === "reversed");
+  check(
+    "9v-p a reversing ledger item marks the decision and notifies only cards that pulled it",
+    revDec.op.decision.possiblyReversedBy === "L4" && boardOf(VO).decisions[dec.id].possiblyReversedBy === "L4" && reversed.length === 1 && reversed[0].to === "v3-fe",
+    JSON.stringify(reversed),
+  );
+
+  // Derived values on a board built through real ops.
+  const pr = (number, state, files) => ({ number, url: `https://github.com/o/r/pull/${number}`, title: null, state, review: null, files });
+  op(VA, { op: "card.patch", id: "v3-fe", patch: { facts: v3facts([pr(1, "open", ["src/api/quotes.ts", "src/ui/form.tsx"])]) } });
+  op(VC, { op: "card.patch", id: "v3-be", patch: { facts: v3facts([pr(2, "open", ["src/api/quotes.ts", "src/db.ts"])]) } });
+  await echo(VO, (o) => o.op === "card.patch" && o.id === "v3-be" && o.patch.facts, "be facts");
+  await settle(VA, "v3-fe");
+  const col1 = collisionsOf(boardOf(VO));
+  op(VC, { op: "card.patch", id: "v3-be", patch: { facts: v3facts([pr(2, "merged", ["src/api/quotes.ts", "src/db.ts"])]) } });
+  await echo(VO, (o) => o.op === "card.patch" && o.id === "v3-be" && o.patch.facts?.pullRequests[0].state === "merged", "be merged");
+  const col2 = collisionsOf(boardOf(VO));
+  check(
+    "9v-q collisionsOf finds two open cards sharing a file in open PRs, and clears when one merges",
+    JSON.stringify(col1) === JSON.stringify([{ a: "v3-be", b: "v3-fe", files: ["src/api/quotes.ts"] }]) && col2.length === 0,
+    JSON.stringify({ col1, col2 }),
+  );
+  // Work with no pull request: the branch's own changed files collide too.
+  op(VA, { op: "card.patch", id: "v3-fe", patch: { facts: { ...v3facts([]), files: ["docs/pricing.md", "src/ui/form.tsx"] } } });
+  op(VC, { op: "card.patch", id: "v3-be", patch: { facts: { ...v3facts([]), files: ["docs/pricing.md"] } } });
+  await echo(VO, (o) => o.op === "card.patch" && o.id === "v3-be" && Array.isArray(o.patch.facts?.files), "be branch files");
+  await settle(VA, "v3-fe");
+  const col3 = collisionsOf(boardOf(VO));
+  check(
+    "9v-q2 collisionsOf finds two branches with no pull request that changed the same file",
+    JSON.stringify(col3) === JSON.stringify([{ a: "v3-be", b: "v3-fe", files: ["docs/pricing.md"] }]),
+    JSON.stringify(col3),
+  );
+  op(VA, { op: "card.patch", id: "v3-fe", patch: { facts: v3facts([]) } });
+  op(VC, { op: "card.patch", id: "v3-be", patch: { facts: v3facts([]) } });
+  await echo(VO, (o) => o.op === "card.patch" && o.id === "v3-be" && o.patch.facts && !o.patch.facts.files, "be files cleared");
+  await settle(VA, "v3-fe");
+  const closed = (as) => ({ as, reason: null, summary: null, by: cre.id, at: "2026-12-15T00:00:03Z" });
+  op(VC, { op: "card.patch", id: "v3-other", patch: { closed: closed("done") } });
+  op(VC, { op: "card.patch", id: "v3-be", patch: { closed: closed("dropped") } });
+  await echo(VO, (o) => o.op === "card.patch" && o.id === "v3-be" && o.patch.closed, "be dropped");
+  const roll = rollupOf(boardOf(VO), "v3-root");
+  check("9v-r rollupOf counts done over children that are not dropped", roll.done === 1 && roll.total === 2, JSON.stringify(roll));
+
+  // History reaches the cap without closing the socket.
+  const H = await join(v3.id, v3.secret, cre);
+  openSockets.push(H);
+  op(H, { op: "card.add", card: tcard("v3-hist", cre.id, null) });
+  for (let i = 0; i < 52; i++) {
+    const prs = Array.from({ length: 10 }, (_, k) => pr(1000 + i * 10 + k, "open", []));
+    op(H, { op: "card.patch", id: "v3-hist", patch: { facts: v3facts(prs) } });
+    await echo(H, (o) => o.op === "card.patch" && o.id === "v3-hist" && o.patch.facts?.pullRequests[0].number === 1000 + i * 10, `history patch ${i}`);
+  }
+  await settle(H, "v3-hist");
+  const H2 = await join(v3.id, v3.secret, own);
+  openSockets.push(H2);
+  const hist = H2.snapshot.board.history;
+  check(
+    "9v-s history reaches the cap of 500 without closing the socket",
+    H.closed === null && hist.length === 500 && hist[hist.length - 1].id >= 520 && hist[0].id === hist[hist.length - 1].id - 499,
+    `closed=${JSON.stringify(H.closed)} len=${hist.length} first=${hist[0]?.id} last=${hist[hist.length - 1]?.id}`,
+  );
+  H.ws.close();
+  H2.ws.close();
+
+  // A v2 client is refused with "update required".
+  const v2 = connect(v3.id, v3.secret);
+  openSockets.push(v2);
+  await v2.opened;
+  v2.send({ t: "hello", member: oth, protocolVersion: 2 });
+  const v2Closed = await v2.waitClosed();
+  check("9v-t a v2 client is refused with update required", PROTOCOL_VERSION === 3 && v2Closed?.code === 4426 && v2Closed?.reason === "update required", JSON.stringify(v2Closed));
+  for (const c of [VO, VC, VA, VX]) c.ws.close();
+
   // 9k. Board creation flood rate limit (CREATE_ROOM_LIMITER: 20 per 60s per client address)
   const floodStatuses = [];
   for (let i = 0; i < 25; i++) {
@@ -988,6 +1269,19 @@ async function main() {
       JSON.stringify({ name: migrated.snapshot.board.name, c1: migrated.snapshot.board.cards["c1"]?.kind, expiry: migrated.snapshot.expiry }),
     );
     migrated.ws.close();
+
+    // 10c-v3. The v3 board reloads from storage after the restart with its new records intact.
+    const v3Back = await join(v3.id, v3.secret, own);
+    openSockets.push(v3Back);
+    const vb = v3Back.snapshot.board;
+    check(
+      "10c-v3 v3 board reloads owner, project, maps with items, proposals, decisions, notices and ledger; nothing falls into wires",
+      vb.ownerId === own.id && vb.project?.id === "proj-1" && vb.maps.m1?.items.p1?.editedAt === "2026-12-03" && Object.keys(vb.maps.m1.items).length === 2 &&
+        vb.proposals["pr-ok"]?.state === "approved" && vb.decisions[dec.id]?.possiblyReversedBy === "L4" && vb.ledger.L2?.state === "confirmed" &&
+        Object.keys(vb.notices).length > 0 && Object.keys(vb.wires).length === 0 && vb.cards["v3-fe"]?.assigneeId === asg.id,
+      JSON.stringify({ ownerId: vb.ownerId, project: vb.project, wires: vb.wires, items: Object.keys(vb.maps.m1?.items ?? {}) }),
+    );
+    v3Back.ws.close();
 
     // Switch to a clean hosted persistDir (free of 9k's IP flood rate-limit state) for hosted auth/limits/expiry tests.
     await stopWrangler();
