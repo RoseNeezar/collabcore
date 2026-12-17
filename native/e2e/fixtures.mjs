@@ -174,9 +174,11 @@ export function createNotionTree({ small = false } = {}) {
   const pages = new Map(); // id -> page
   const comments = []; // { id, pageId, author, createdTime, text, resolved }
 
-  function add({ slug, title, parentId, body, endpoints = null, editedAt }) {
+  // Attachment files the fake serves at <fileOrigin>/files/<name>. The fake sets fileOrigin once it listens.
+  const files = new Map(); // name -> { mime, bytes }
+  function add({ slug, title, parentId, body, endpoints = null, editedAt, kind = "page" }) {
     const id = notionId(slug);
-    const page = { id, slug, title, parentId, body, endpoints, editedAt: editedAt ?? new Date(NOTION_BASE_MS + seq * 60_000).toISOString(), deleted: false, order: seq++ };
+    const page = { id, slug, title, parentId, body, endpoints, kind, attachments: [], editedAt: editedAt ?? new Date(NOTION_BASE_MS + seq * 60_000).toISOString(), deleted: false, order: seq++ };
     pages.set(id, page);
     return page;
   }
@@ -223,7 +225,9 @@ export function createNotionTree({ small = false } = {}) {
     return out;
   }
 
-  return {
+  const tree = {
+    fileOrigin: "http://127.0.0.1",
+    files,
     rootId: root.id,
     rootUrl: notionUrl(root.title, root.id),
     /** Ids of the two near-duplicate pages. */
@@ -237,19 +241,44 @@ export function createNotionTree({ small = false } = {}) {
     childrenOf: (id) => childrenOf(id).map((p) => p.id),
     descendantIds: (id) => descendantsOf(id).map((p) => p.id),
     urlOf: (id) => notionUrl(pages.get(id).title, id),
-    /** The text that notion-fetch returns: heading, body, endpoint sections, then one <page url="...">Title</page> line per live child. */
+    /**
+     * The page text inside notion-fetch's `text`, after its first line ("Here is the result of "fetch" for the Page with URL
+     * ... as of ...:"), in Notion-flavored Markdown: the page wrapped in <page url>, its title in <properties>, then <content>
+     * with the body, endpoint sections, <image source>/<pdf source> attachments, and one <page url="...">Title</page> per
+     * live sub-page or <database url="..." inline="false">Title</database> per child database.
+     * A database renders as <database url> with a <data-source url="collection://..."> block.
+     */
     render(id) {
       const p = need(id);
-      const parts = [`# ${p.title}`, "", p.body];
+      const url = notionUrl(p.title, p.id);
+      if (p.kind === "database") {
+        return [`<database url="${url}" inline="false">`, "<properties>", JSON.stringify({ title: p.title }), "</properties>", `<data-source url="collection://${p.id}">`, p.body, "</data-source>", "</database>"].join("\n");
+      }
+      const parts = [`<page url="${url}">`, "<properties>", JSON.stringify({ title: p.title }), "</properties>", "<content>", p.body];
       for (const e of p.endpoints || []) {
-        parts.push("", `## ${e.method} ${e.path}`, `Request fields: ${e.request.join(", ") || "none"}`, `Response fields: ${e.response.join(", ") || "none"}`);
+        parts.push(`## ${e.method} ${e.path}`, `Request fields: ${e.request.join(", ") || "none"}`, `Response fields: ${e.response.join(", ") || "none"}`);
       }
-      const kids = childrenOf(id);
-      if (kids.length) {
-        parts.push("");
-        for (const k of kids) parts.push(`<page url="${notionUrl(k.title, k.id)}">${k.title}</page>`);
+      for (const a of p.attachments) parts.push(`<${a.kind} source="${tree.fileOrigin}/files/${a.name}">${a.caption}</${a.kind}>`);
+      for (const k of childrenOf(id)) {
+        const ku = notionUrl(k.title, k.id);
+        parts.push(k.kind === "database" ? `<database url="${ku}" inline="false">${k.title}</database>` : `<page url="${ku}">${k.title}</page>`);
       }
+      parts.push("</content>", "</page>");
       return parts.join("\n");
+    },
+    /** Add an image or PDF file to a page. `kind` is "image" or "pdf". The page's edit time moves. */
+    addAttachment(pageId, { kind, name, caption, bytes }) {
+      const p = need(pageId);
+      files.set(name, { mime: kind === "pdf" ? "application/pdf" : "image/png", bytes });
+      p.attachments.push({ kind, name, caption });
+      p.editedAt = clock();
+    },
+    /** Add a child database (fetched as a node; its rows are not modelled). The parent's edit time moves. */
+    addDatabase(parentId, title, body) {
+      const parent = need(parentId);
+      const page = add({ slug: `db-${seq}-${title}`, title, parentId, body, kind: "database", editedAt: clock() });
+      parent.editedAt = clock();
+      return page.id;
     },
     /** Sorted contract names of a page. Empty for a page with no endpoints. */
     contractsOf: (id) => contractNames(need(id).endpoints),
@@ -315,6 +344,78 @@ export function createNotionTree({ small = false } = {}) {
       const c = { id: `cmt${String(++commentSeq).padStart(3, "0")}`, pageId, author, createdTime: clock(), text, resolved };
       comments.push(c);
       return c.id;
+    },
+  };
+  return tree;
+}
+
+/** A one-page PDF whose text layer holds `lines` (Helvetica, real text a PDF reader extracts). */
+export function makePdf(lines) {
+  const esc = (s) => s.replace(/[\\()]/g, (c) => `\\${c}`);
+  const stream = `BT /F1 18 Tf 72 720 Td 24 TL ${lines.map((l) => `(${esc(l)}) Tj T*`).join(" ")} ET`;
+  const objs = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let out = "%PDF-1.4\n";
+  const offsets = [];
+  objs.forEach((o, i) => {
+    offsets.push(Buffer.byteLength(out));
+    out += `${i + 1} 0 obj\n${o}\nendobj\n`;
+  });
+  const xref = Buffer.byteLength(out);
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("")}`;
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, "latin1");
+}
+
+// ---------- Google Drive folder ----------
+
+const DRIVE_BASE_MS = Date.parse("2026-12-02T10:00:00.000Z");
+const FOLDER = "application/vnd.google-apps.folder";
+const GDOC = "application/vnd.google-apps.document";
+
+/**
+ * A Drive folder tree for the fake Google Drive MCP: a root folder, one sub-folder, and Google Docs with markdown text.
+ * File ids look like Drive ids (33 characters). A spreadsheet sits in the root to show that the map skips non-Docs.
+ */
+export function createDriveTree() {
+  let tick = 0;
+  const clock = () => new Date(DRIVE_BASE_MS + 7 * 24 * 3600_000 + tick++ * 60_000).toISOString();
+  const files = new Map(); // id -> { id, title, mimeType, parentId, content, modifiedTime, trashed }
+  let seq = 0;
+  const idOf = (slug) => `1${createHash("sha1").update(`collabcore-drive:${slug}`).digest("base64url").slice(0, 32)}`;
+  const add = (slug, title, mimeType, parentId, content = "") => {
+    const id = idOf(slug);
+    files.set(id, { id, title, mimeType, parentId, content, modifiedTime: new Date(DRIVE_BASE_MS + seq++ * 60_000).toISOString(), trashed: false });
+    return id;
+  };
+  const root = add("root", "Mobile app specs", FOLDER, null);
+  const onboarding = add("onboarding", "Onboarding", FOLDER, root);
+  add("overview", "App overview", GDOC, root, "# App overview\n\nThe mobile app sells car cover in three steps. UNIQUE_DRIVE_OVERVIEW_V1\n");
+  add("sheet", "Pricing sheet", "application/vnd.google-apps.spreadsheet", root, "a,b\n1,2\n");
+  add("signup", "Sign-up flow", GDOC, onboarding, "# Sign-up flow\n\nA new user signs up with email and a one-time code. UNIQUE_DRIVE_SIGNUP_V1\n\n## POST /signup\nRequest fields: email\nResponse fields: userId\n");
+  add("kyc", "Identity check", GDOC, onboarding, "# Identity check\n\nThe app checks a driving licence photo before the first quote. UNIQUE_DRIVE_KYC_V1\n");
+  const live = () => [...files.values()].filter((f) => !f.trashed);
+  const link = (f) => (f.mimeType === FOLDER ? `https://drive.google.com/drive/folders/${f.id}` : f.mimeType === GDOC ? `https://docs.google.com/document/d/${f.id}/edit` : `https://docs.google.com/spreadsheets/d/${f.id}/edit`);
+  return {
+    rootId: root,
+    rootUrl: `https://drive.google.com/drive/folders/${root}`,
+    FOLDER,
+    GDOC,
+    get: (id) => files.get(id) ?? null,
+    link,
+    /** Live files in creation order: { id, title, mimeType, parentId, modifiedTime, url }. */
+    list: () => live().map((f) => ({ id: f.id, title: f.title, mimeType: f.mimeType, parentId: f.parentId, modifiedTime: f.modifiedTime, url: link(f) })),
+    childrenOf: (id) => live().filter((f) => f.parentId === id),
+    /** Replace a Doc's text. Its modifiedTime moves. */
+    editDoc(id, content) {
+      const f = files.get(id);
+      f.content = content;
+      f.modifiedTime = clock();
     },
   };
 }

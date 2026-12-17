@@ -985,10 +985,21 @@ pub struct AgentJob<'a> {
 }
 
 /// Uploads one PNG to T3 Code and returns the attachment entry for a launch or a send.
+/// The name's extension picks the type: `.pdf` goes as a file, `.jpg`/`.jpeg`/`.gif` as those images, anything else as PNG.
 pub fn upload_image(t3: &T3, name: &str, bytes: &[u8]) -> Result<Value, T3Error> {
+    let lower = name.to_lowercase();
+    let (kind, mime) = if lower.ends_with(".pdf") {
+        ("file", "application/pdf")
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        ("image", "image/jpeg")
+    } else if lower.ends_with(".gif") {
+        ("image", "image/gif")
+    } else {
+        ("image", "image/png")
+    };
     let prep = t3.call(
         "t3_attachment_prepare_upload",
-        json!({ "upload": { "type": "image", "name": name, "mimeType": "image/png", "sizeBytes": bytes.len() } }),
+        json!({ "upload": { "type": kind, "name": name, "mimeType": mime, "sizeBytes": bytes.len() } }),
     )?;
     let id = prep["attachmentId"].as_str().ok_or_else(|| T3Error::Failed("T3 Code gave no attachment id".into()))?;
     let url = prep["uploadUrl"]
@@ -996,11 +1007,11 @@ pub fn upload_image(t3: &T3, name: &str, bytes: &[u8]) -> Result<Value, T3Error>
         .map(String::from)
         .or_else(|| prep["relativeUrl"].as_str().map(|r| format!("{}{}", t3.origin, r)))
         .ok_or_else(|| T3Error::Failed("T3 Code gave no upload address".into()))?;
-    let res = t3.agent.post(&url).header("Content-Type", "image/png").send(bytes).map_err(|e| T3Error::Failed(format!("Image upload failed: {e}")))?;
+    let res = t3.agent.post(&url).header("Content-Type", mime).send(bytes).map_err(|e| T3Error::Failed(format!("Image upload failed: {e}")))?;
     if !res.status().is_success() {
         return Err(T3Error::Failed(format!("Image upload failed (HTTP {})", res.status().as_u16())));
     }
-    Ok(json!({ "type": "image", "id": id, "name": name, "mimeType": "image/png", "sizeBytes": bytes.len() }))
+    Ok(json!({ "type": kind, "id": id, "name": name, "mimeType": mime, "sizeBytes": bytes.len() }))
 }
 
 /// Sends images with a message into an existing thread, as real attachments.

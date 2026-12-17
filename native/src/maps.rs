@@ -16,8 +16,13 @@ use std::time::Duration;
 
 pub(crate) const LIST_TREE_MD: &str = include_str!("../../skills/collabcore-ingest/jobs/list-tree.md");
 const READ_ITEMS_MD: &str = include_str!("../../skills/collabcore-ingest/jobs/read-items.md");
+pub(crate) const SKILL_MD: &str = include_str!("../../skills/collabcore-ingest/SKILL.md");
+pub(crate) const SCHEMA_MD: &str = include_str!("../../skills/collabcore-ingest/schema.md");
 
 const MAX_ITEMS: usize = 400;
+/// At most this many attachments are read per page, and per summary job (T3 Code takes 8 per message).
+const MAX_ATTACHMENTS: usize = 8;
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 const CHUNK: usize = 60;
 const BATCH: usize = 8;
 const PARALLEL: usize = 3;
@@ -57,6 +62,27 @@ pub struct MapsUi {
     pub models: BTreeMap<String, Model>,
     pub pull: Option<crate::pull_server::PullServer>,
     pub registered: bool,
+    /// Map id -> (pages kept, pages seen) when the last read stopped at the item cap. Local to the adder.
+    pub cut: BTreeMap<String, (usize, usize)>,
+}
+
+/// The item cap. The test build can lower it (`COLLABCORE_TEST_MAX_ITEMS`) so a check need not read 400 pages.
+pub fn max_items() -> usize {
+    #[cfg(feature = "automation")]
+    if let Some(n) = std::env::var("COLLABCORE_TEST_MAX_ITEMS").ok().and_then(|v| v.parse().ok()) {
+        return n;
+    }
+    MAX_ITEMS
+}
+
+/// The shipped ingest skill (SKILL.md and schema.md) around one filled-in job prompt. Every helper thread gets this.
+pub(crate) fn skill_job(job: &str, prompt: &str) -> String {
+    let skill = SKILL_MD.splitn(3, "---").nth(2).unwrap_or(SKILL_MD).trim();
+    format!(
+        "You run one job of the CollabCore ingest skill. The skill and its record schema come first. The job `{job}` follows them: \
+         it is the job file's `## Prompt`, and the app has already filled in its values.\n\n{skill}\n\n---\n\n{}\n\n---\n\n## Job: {job}\n\n{prompt}",
+        SCHEMA_MD.trim()
+    )
 }
 
 /// One page of a source tree, as a crawl sees it.
@@ -69,6 +95,26 @@ pub struct Page {
     pub edited_at: String,
     /// Raw text when the crawl read it.
     pub text: Option<String>,
+    /// Images and PDFs of the page that the crawl downloaded.
+    pub attachments: Vec<Attachment>,
+}
+
+/// One image or PDF of a page, downloaded by plain code for the read-items job.
+#[derive(Clone, Debug)]
+pub struct Attachment {
+    /// Where the file came from (the tag's source link).
+    pub source: String,
+    /// "image" or "pdf".
+    pub kind: &'static str,
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// What a crawl found: the pages it kept, and how many it saw when it stopped at the cap.
+pub struct Crawl {
+    pub pages: Vec<Page>,
+    pub cut: Option<(usize, usize)>,
 }
 
 #[derive(Debug)]
@@ -115,8 +161,11 @@ fn job_source(s: MapSource) -> &'static str {
 }
 
 /// The prompt (between "## Prompt" and "## Output schema") and the last json block of a job file.
+/// The prompt comes inside the shipped skill (SKILL.md and schema.md), so every helper thread follows the same skill.
 pub(crate) fn job_parts(md: &str) -> (String, Value) {
-    let prompt = md.split("## Prompt").nth(1).and_then(|r| r.split("## Output schema").next()).unwrap_or("").trim().to_string();
+    let name = md.lines().next().and_then(|l| l.strip_prefix("# Job:")).unwrap_or("job").trim();
+    let prompt = md.split("## Prompt").nth(1).and_then(|r| r.split("## Output schema").next()).unwrap_or("").trim();
+    let prompt = skill_job(name, prompt);
     let schema_text = md.rsplit("```json").next().and_then(|r| r.split("```").next()).unwrap_or("{}");
     (prompt, serde_json::from_str(schema_text).unwrap_or_else(|_| json!({})))
 }
@@ -157,43 +206,198 @@ fn notion_id(url: &str) -> Option<String> {
     (hex.len() >= 32).then(|| hex.chars().take(32).collect::<String>().chars().rev().collect())
 }
 
-/// `<page url="...">Title</page>` lines of a Notion page text.
-fn child_links(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for part in text.split("<page url=\"").skip(1) {
-        if let Some(end) = part.find('"') {
-            out.push(part[..end].to_string());
-        }
-    }
-    out
+/// Value of `attr="..."` in one tag, without the `{{ }}` that Notion puts around some links.
+fn tag_attr(tag: &str, attr: &str) -> Option<String> {
+    let start = tag.find(&format!(" {attr}=\""))? + attr.len() + 3;
+    let end = tag[start..].find('"')? + start;
+    let v = tag[start..end].trim();
+    Some(v.strip_prefix("{{").and_then(|v| v.strip_suffix("}}")).unwrap_or(v).to_string())
 }
 
-/// Walks a Notion tree with the app's own MCP connection. Every page keeps its raw text and edit time.
-pub fn crawl_notion(mcp: &mut McpSession, root_url: &str) -> Result<Vec<Page>, McpError> {
+/// Opening tags `<name ...>` in a text, in order.
+fn tags<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+    let open = format!("<{name} ");
+    text.match_indices(&open).filter_map(|(i, _)| text[i..].find('>').map(|e| &text[i..i + e])).collect()
+}
+
+/// Sub-pages and child databases of a Notion page text, in Notion-flavored Markdown:
+/// `<page url="...">Title</page>` and `<database url="..." ...>Title</database>`. The fetch result wraps the page
+/// itself in a `<page url="...">` tag too; the crawl skips it because its id is already seen.
+fn child_links(text: &str) -> Vec<String> {
+    let mut out: Vec<(usize, String)> = ["page", "database"]
+        .iter()
+        .flat_map(|t| tags(text, t))
+        .filter_map(|tag| Some((tag.as_ptr() as usize, tag_attr(tag, "url")?)))
+        .collect();
+    out.sort();
+    out.into_iter().map(|(_, u)| u).filter(|u| !u.starts_with("collection://")).collect()
+}
+
+/// Images and PDFs a page text links: `<image source>`, `<pdf source>`, `<file source>` (v1 uses `src`) and `![caption](url)`.
+fn attachment_links(text: &str) -> Vec<(&'static str, String, String)> {
+    let mut out: Vec<(usize, &'static str, String, String)> = Vec::new();
+    for t in ["image", "pdf", "file"] {
+        for tag in tags(text, t) {
+            let Some(src) = tag_attr(tag, "source").or_else(|| tag_attr(tag, "src")) else { continue };
+            let close = format!("</{t}>");
+            let after = &text[tag.as_ptr() as usize - text.as_ptr() as usize + tag.len() + 1..];
+            let caption = after.find(&close).map(|e| after[..e].trim().to_string()).filter(|c| !c.is_empty() && !c.contains('<')).unwrap_or_default();
+            let kind = if t == "image" { "image" } else if t == "pdf" || src.split(['?', '#']).next().unwrap_or("").to_lowercase().ends_with(".pdf") { "pdf" } else { continue };
+            out.push((tag.as_ptr() as usize, kind, src, caption));
+        }
+    }
+    for (i, _) in text.match_indices("![") {
+        let rest = &text[i + 2..];
+        let Some(mid) = rest.find("](") else { continue };
+        let Some(end) = rest[mid + 2..].find(')') else { continue };
+        out.push((text.as_ptr() as usize + i, "image", rest[mid + 2..mid + 2 + end].trim().to_string(), rest[..mid].trim().to_string()));
+    }
+    out.sort_by_key(|a| a.0);
+    let mut seen = BTreeSet::new();
+    out.into_iter().filter(|a| seen.insert(a.2.clone())).map(|(_, k, s, c)| (k, s, c)).take(MAX_ATTACHMENTS).collect()
+}
+
+/// Downloads the attachments a page links, by plain HTTP. A file that cannot be read is left out.
+fn download_attachments(text: &str) -> Vec<Attachment> {
+    let agent = t3::http();
+    attachment_links(text)
+        .into_iter()
+        .filter(|(_, src, _)| src.starts_with("https://") || src.starts_with("http://"))
+        .filter_map(|(kind, source, caption)| {
+            let mut res = agent.get(&source).call().ok().filter(|r| r.status().is_success())?;
+            let bytes = res.body_mut().with_config().limit(MAX_ATTACHMENT_BYTES as u64).read_to_vec().ok()?;
+            let path_name = source.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
+            let name = if caption.is_empty() { path_name.clone() } else { caption };
+            let mime = if kind == "pdf" {
+                "application/pdf".to_string()
+            } else {
+                let fmt = image::guess_format(&bytes).ok()?;
+                // T3 Code takes PNG, JPEG and GIF; anything else becomes PNG.
+                match fmt {
+                    image::ImageFormat::Png => "image/png".into(),
+                    image::ImageFormat::Jpeg => "image/jpeg".into(),
+                    image::ImageFormat::Gif => "image/gif".into(),
+                    _ => {
+                        let img = image::load_from_memory(&bytes).ok()?;
+                        let mut png = Vec::new();
+                        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+                        return Some(Attachment { source, kind, name: if name.is_empty() { "image.png".into() } else { name }, mime: "image/png".into(), bytes: png });
+                    }
+                }
+            };
+            Some(Attachment { source, kind, name: if name.is_empty() { format!("file.{}", if kind == "pdf" { "pdf" } else { "png" }) } else { name }, mime, bytes })
+        })
+        .collect()
+}
+
+/// Walks a Notion tree with the app's own MCP connection. Every page keeps its raw text, edit time and attachments.
+/// Stops at the item cap and says how many pages it had seen by then.
+pub fn crawl_notion(mcp: &mut McpSession, root_url: &str) -> Result<Crawl, McpError> {
     let tool = if mcp.has_tool("fetch") && !mcp.has_tool("notion-fetch") { "fetch" } else { "notion-fetch" };
+    let cap = max_items();
     let mut out: Vec<Page> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut queue = std::collections::VecDeque::from([(root_url.to_string(), None::<String>)]);
     while let Some((link, parent)) = queue.pop_front() {
-        if out.len() >= MAX_ITEMS {
-            break;
-        }
         let arg = notion_id(&link).unwrap_or_else(|| link.clone());
-        if !seen.insert(arg.clone()) {
+        if seen.contains(&arg) {
             continue;
         }
+        if out.len() >= cap {
+            // Pages seen = kept + the distinct links still waiting (their own sub-pages are not known yet).
+            let waiting: BTreeSet<String> = std::iter::once(arg).chain(queue.iter().map(|(l, _)| notion_id(l).unwrap_or_else(|| l.clone()))).filter(|a| !seen.contains(a)).collect();
+            return Ok(Crawl { pages: out, cut: Some((cap, cap + waiting.len())) });
+        }
+        seen.insert(arg.clone());
         let v = mcp.call_tool(tool, json!({ "id": arg }))?;
         let text = v["text"].as_str().map(String::from).unwrap_or_else(|| v.as_str().map(String::from).unwrap_or_else(|| v.to_string()));
-        let id = v["id"].as_str().map(String::from).unwrap_or(arg);
+        // The hosted Notion MCP opens the text with `Here is the result of "fetch" for the Page with URL ... as of <now>:`.
+        // That line changes on every fetch, so the stored copy starts after it.
+        let text = match text.split_once('\n') {
+            Some((first, rest)) if first.starts_with("Here is the result of") => rest.to_string(),
+            _ => text,
+        };
+        let id = v["id"].as_str().and_then(notion_id).or_else(|| v["url"].as_str().and_then(notion_id)).unwrap_or(arg);
         let url = v["url"].as_str().map(String::from).unwrap_or(link);
-        let edited_at = v["editedAt"].as_str().or(v["last_edited_time"].as_str()).unwrap_or("").to_string();
+        // With no edit time in the answer, the text's hash stands in, so a refresh still sees a changed page.
+        let edited_at = [&v["editedAt"], &v["last_edited_time"], &v["page_last_edited_at"], &v["metadata"]["last_edited_time"], &v["metadata"]["page_last_edited_at"]]
+            .iter()
+            .find_map(|x| x.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| format!("text-{}", &store::sha256_hex(text.as_bytes())[..16]));
         let title = v["title"].as_str().map(String::from).unwrap_or_else(|| text.lines().next().unwrap_or("Untitled").trim_start_matches('#').trim().to_string());
         for child in child_links(&text) {
             queue.push_back((child, Some(id.clone())));
         }
-        out.push(Page { id, parent_id: parent, title, url, edited_at, text: Some(text) });
+        let attachments = download_attachments(&text);
+        out.push(Page { id, parent_id: parent, title, url, edited_at, text: Some(text), attachments });
     }
-    Ok(out)
+    Ok(Crawl { pages: out, cut: None })
+}
+
+const DRIVE_FOLDER: &str = "application/vnd.google-apps.folder";
+const DRIVE_DOC: &str = "application/vnd.google-apps.document";
+
+/// One file of a Google Drive listing or metadata answer. The connector names fields like the Drive API
+/// (`name`, `webViewLink`, `modifiedTime`) or with its own words (`title`, `viewUrl`); both are read.
+fn drive_file(v: &Value) -> Option<(String, String, String, String, String)> {
+    let s = |keys: &[&str]| keys.iter().find_map(|k| v[*k].as_str()).unwrap_or("").to_string();
+    let id = s(&["id", "fileId"]);
+    (!id.is_empty()).then(|| (id, s(&["title", "name"]), s(&["mimeType"]), s(&["viewUrl", "webViewLink", "url"]), s(&["modifiedTime", "modifiedDate", "updatedTime"])))
+}
+
+fn drive_link(id: &str, mime: &str) -> String {
+    if mime == DRIVE_FOLDER { format!("https://drive.google.com/drive/folders/{id}") } else { format!("https://docs.google.com/document/d/{id}/edit") }
+}
+
+/// Walks a Google Drive folder (or one Doc) with the app's own Drive MCP connection, the same way as a Notion tree:
+/// folders are tree nodes, Docs are pages with their text read by `read_file_content`. Other file types are skipped.
+pub fn crawl_gdrive(mcp: &mut McpSession, root_url: &str) -> Result<Crawl, McpError> {
+    let cap = max_items();
+    let root_id = crate::context_adapter::GoogleDriveAdapter::extract_file_id(root_url);
+    let meta = mcp.call_tool("get_file_metadata", json!({ "fileId": root_id }))?;
+    let (id, title, mime, view, modified) = drive_file(&meta).unwrap_or((root_id.clone(), String::new(), String::new(), String::new(), String::new()));
+    let mime = if mime.is_empty() && root_url.contains("/folders/") { DRIVE_FOLDER.to_string() } else { mime };
+    let mut out: Vec<Page> = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(id, title, mime, view, modified, None::<String>)]);
+    let mut seen = BTreeSet::new();
+    while let Some((id, title, mime, view, modified, parent)) = queue.pop_front() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if out.len() >= cap {
+            return Ok(Crawl { pages: out, cut: Some((cap, cap + 1 + queue.len())) });
+        }
+        let url = if view.starts_with("https://") { view } else { drive_link(&id, &mime) };
+        let text = if mime == DRIVE_FOLDER {
+            let mut names = Vec::new();
+            let mut token: Option<String> = None;
+            loop {
+                let mut args = json!({ "query": format!("'{id}' in parents and trashed = false"), "pageSize": 100 });
+                if let Some(t) = &token {
+                    args["pageToken"] = json!(t);
+                }
+                let v = mcp.call_tool("search_files", args)?;
+                for f in v["files"].as_array().or(v["results"].as_array()).into_iter().flatten().filter_map(drive_file) {
+                    if f.2 == DRIVE_FOLDER || f.2 == DRIVE_DOC {
+                        names.push(f.1.clone());
+                        queue.push_back((f.0, f.1, f.2, f.3, f.4, Some(id.clone())));
+                    }
+                }
+                token = v["nextPageToken"].as_str().filter(|t| !t.is_empty()).map(String::from);
+                if token.is_none() {
+                    break;
+                }
+            }
+            format!("# {title}\n\nGoogle Drive folder. It holds: {}.", if names.is_empty() { "nothing yet".into() } else { names.join(", ") })
+        } else {
+            let v = mcp.call_tool("read_file_content", json!({ "fileId": id }))?;
+            ["content", "text", "markdown", "fileContent"].iter().find_map(|k| v[*k].as_str()).map(String::from).or_else(|| v.as_str().map(String::from)).unwrap_or_else(|| v.to_string())
+        };
+        let attachments = download_attachments(&text);
+        out.push(Page { id, parent_id: parent, title, url, edited_at: modified, text: Some(text), attachments });
+    }
+    Ok(Crawl { pages: out, cut: None })
 }
 
 pub(crate) fn status_error(obj: &Value, fallback_connector: &str) -> Option<MapError> {
@@ -241,15 +445,16 @@ impl JobRunner<'_> {
 }
 
 /// No direct connection: the agent lists the tree with its own connector.
-pub fn list_tree_via_agent(r: &JobRunner, source: MapSource, url: &str) -> Result<(String, Vec<Page>), MapError> {
+pub fn list_tree_via_agent(r: &JobRunner, source: MapSource, url: &str) -> Result<(String, Crawl), MapError> {
+    let cap = max_items();
     let (prompt, schema) = job_parts(LIST_TREE_MD);
-    let prompt = prompt.replace("{{SOURCE}}", job_source(source)).replace("{{URL}}", url).replace("{{MAX_ITEMS}}", &MAX_ITEMS.to_string());
+    let prompt = prompt.replace("{{SOURCE}}", job_source(source)).replace("{{URL}}", url).replace("{{MAX_ITEMS}}", &cap.to_string());
     let connector = source_word(source);
     let obj = job_error(r.run(&format!("List map: {connector}"), &prompt, &schema, 300, true, &[])?, connector)?;
     if let Some(e) = status_error(&obj, connector) {
         return Err(e);
     }
-    let pages = obj["items"]
+    let all: Vec<Page> = obj["items"]
         .as_array()
         .map(|a| {
             a.iter()
@@ -261,13 +466,17 @@ pub fn list_tree_via_agent(r: &JobRunner, source: MapSource, url: &str) -> Resul
                         url: i["url"].as_str().unwrap_or("").to_string(),
                         edited_at: i["editedAt"].as_str().unwrap_or("").to_string(),
                         text: None,
+                        attachments: vec![],
                     })
                 })
-                .take(MAX_ITEMS)
                 .collect()
         })
         .unwrap_or_default();
-    Ok((obj["title"].as_str().unwrap_or("").to_string(), pages))
+    // The agent stops at the cap and sets `truncated`; it may also send more than asked.
+    let seen = all.len();
+    let cut = (seen > cap || (obj["truncated"].as_bool() == Some(true) && seen >= cap)).then(|| (cap, seen.max(cap + 1)));
+    let pages = all.into_iter().take(cap).collect();
+    Ok((obj["title"].as_str().unwrap_or("").to_string(), Crawl { pages, cut }))
 }
 
 /// What the read-items job says about one page.
@@ -279,6 +488,16 @@ pub struct Reading {
     pub duplicate_of: Option<String>,
     /// Pages the agent named as near-duplicates of this one.
     pub hints: Vec<String>,
+    pub attachments: Vec<AttachmentReading>,
+}
+
+/// What the read-items job read in one image or PDF.
+#[derive(Clone, Debug, Default)]
+pub struct AttachmentReading {
+    pub url: String,
+    pub kind: String,
+    pub text: String,
+    pub summary: String,
 }
 
 pub(crate) fn clean_contracts(v: &Value) -> Vec<String> {
@@ -297,7 +516,18 @@ pub(crate) fn clean_contracts(v: &Value) -> Vec<String> {
 pub fn read_items(r: &JobRunner, source: MapSource, pages: &[Page]) -> (HashMap<String, Reading>, Option<MapError>) {
     let (prompt, schema) = job_parts(READ_ITEMS_MD);
     let connector = source_word(source);
-    let batches: Vec<&[Page]> = pages.chunks(BATCH).collect();
+    // At most BATCH pages and MAX_ATTACHMENTS attached files per job.
+    let mut batches: Vec<&[Page]> = Vec::new();
+    let mut start = 0;
+    while start < pages.len() {
+        let (mut end, mut files) = (start, 0);
+        while end < pages.len() && end - start < BATCH && (end == start || files + pages[end].attachments.len() <= MAX_ATTACHMENTS) {
+            files += pages[end].attachments.len();
+            end += 1;
+        }
+        batches.push(&pages[start..end]);
+        start = end;
+    }
     let next = AtomicUsize::new(0);
     let results: Mutex<(HashMap<String, Reading>, Option<MapError>)> = Mutex::new((HashMap::new(), None));
     std::thread::scope(|scope| {
@@ -306,9 +536,25 @@ pub fn read_items(r: &JobRunner, source: MapSource, pages: &[Page]) -> (HashMap<
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(batch) = batches.get(i) else { break };
+                    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
                     let items: Vec<Value> = batch
                         .iter()
-                        .map(|p| json!({ "id": p.id, "title": p.title, "url": p.url, "text": p.text.as_ref().map(|t| cut(t, INLINE_TEXT)) }))
+                        .map(|p| {
+                            let mut v = json!({ "id": p.id, "title": p.title, "url": p.url, "text": p.text.as_ref().map(|t| cut(t, INLINE_TEXT)) });
+                            if !p.attachments.is_empty() {
+                                let list: Vec<Value> = p
+                                    .attachments
+                                    .iter()
+                                    .map(|a| {
+                                        let ext = match a.mime.as_str() { "application/pdf" => "pdf", "image/jpeg" => "jpg", "image/gif" => "gif", _ => "png" };
+                                        files.push((format!("file-{}.{ext}", files.len() + 1), a.bytes.clone()));
+                                        json!({ "file": files.len(), "kind": a.kind, "name": a.name, "url": a.source })
+                                    })
+                                    .collect();
+                                v["attachments"] = json!(list);
+                            }
+                            v
+                        })
                         .collect();
                     let need_connector = batch.iter().any(|p| p.text.is_none());
                     let text = prompt
@@ -317,9 +563,9 @@ pub fn read_items(r: &JobRunner, source: MapSource, pages: &[Page]) -> (HashMap<
                         .replace("{{ITEMS_JSON}}", &serde_json::to_string_pretty(&items).unwrap_or_default());
                     let title = format!("Summarise map: {connector} {}/{}", i + 1, batches.len());
                     // One retry: a helper thread can fail for reasons that pass.
-                    let mut res = r.run(&title, &text, &schema, 300, need_connector, &[]).and_then(|o| job_error(o, connector));
+                    let mut res = r.run(&title, &text, &schema, 300, need_connector, &files).and_then(|o| job_error(o, connector));
                     if matches!(res, Err(MapError::Failed(_))) {
-                        res = r.run(&title, &text, &schema, 300, need_connector, &[]).and_then(|o| job_error(o, connector));
+                        res = r.run(&title, &text, &schema, 300, need_connector, &files).and_then(|o| job_error(o, connector));
                     }
                     let mut out = results.lock().unwrap();
                     let obj = match res {
@@ -354,6 +600,19 @@ pub fn read_items(r: &JobRunner, source: MapSource, pages: &[Page]) -> (HashMap<
                                 raw_text: it["rawText"].as_str().map(String::from),
                                 duplicate_of: None,
                                 hints,
+                                attachments: it["attachments"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .take(MAX_ATTACHMENTS)
+                                    .map(|a| AttachmentReading {
+                                        url: a["url"].as_str().unwrap_or("").to_string(),
+                                        kind: a["kind"].as_str().unwrap_or("image").to_string(),
+                                        text: cut(a["text"].as_str().unwrap_or(""), 4000),
+                                        summary: cut(a["summary"].as_str().unwrap_or(""), MAX_SUMMARY),
+                                    })
+                                    .filter(|a| !a.text.is_empty() || !a.summary.is_empty())
+                                    .collect(),
                             },
                         );
                     }
@@ -392,13 +651,28 @@ fn plain_duplicate(page: &Page, all: &[Page]) -> Option<String> {
     })
 }
 
-/// Pages that are new or have a new edit time, and ids that are gone.
+/// Pages that are new or have a new edit time, and ids that are gone. An attachment goes with its page:
+/// it is dropped when the page is gone or changed (a changed page's attachments are read again).
 pub fn diff(old: Option<&ContextMap>, pages: &[Page]) -> (Vec<Page>, Vec<String>) {
     let Some(old) = old else { return (pages.to_vec(), vec![]) };
-    let changed = pages.iter().filter(|p| old.items.get(&p.id).is_none_or(|i| i.edited_at != p.edited_at)).cloned().collect();
+    let changed: Vec<Page> = pages.iter().filter(|p| old.items.get(&p.id).is_none_or(|i| i.edited_at != p.edited_at)).cloned().collect();
     let live: BTreeSet<&str> = pages.iter().map(|p| p.id.as_str()).collect();
-    let removed = old.items.keys().filter(|k| !live.contains(k.as_str())).cloned().collect();
+    let redo: BTreeSet<&str> = changed.iter().map(|p| p.id.as_str()).collect();
+    let removed = old
+        .items
+        .values()
+        .filter(|i| match (i.kind, i.parent_id.as_deref()) {
+            (MapItemKind::Attachment, Some(parent)) => !live.contains(parent) || redo.contains(parent),
+            _ => !live.contains(i.id.as_str()),
+        })
+        .map(|i| i.id.clone())
+        .collect();
     (changed, removed)
+}
+
+/// Map item id of a page's attachment: stable for the same file link on the same page.
+fn attachment_id(page_id: &str, url: &str, n: usize) -> String {
+    format!("{page_id}-att-{}", &store::sha256_hex(format!("{url}#{n}").as_bytes())[..12])
 }
 
 pub(crate) fn safe_url(u: &str) -> String {
@@ -434,6 +708,8 @@ pub struct IngestResult {
     pub version: Option<String>,
     /// The source version did not move: nothing was read and nothing is sent.
     pub unchanged: bool,
+    /// (pages kept, pages seen) when the read stopped at the item cap.
+    pub cut: Option<(usize, usize)>,
 }
 
 /// Crawl, compare, summarise what changed, and build the items to send. Blocking; run it off the UI thread.
@@ -442,13 +718,13 @@ pub fn run_ingest(mut job: IngestJob) -> Result<IngestResult, (MapError, Option<
     let runner = JobRunner { t3: &job.t3, target: &job.target, cancel: &cancel, started: job.started.clone(), threads: job.threads.clone() };
     let connector = source_word(job.source);
     let mut auth = None;
-    let (title, pages) = if let Some(mcp) = job.direct.as_mut() {
-        let res = crawl_notion(mcp, &job.url);
+    let (title, Crawl { pages, cut: cut_at }) = if let Some(mcp) = job.direct.as_mut() {
+        let res = if job.source == MapSource::Gdoc { crawl_gdrive(mcp, &job.url) } else { crawl_notion(mcp, &job.url) };
         if mcp.auth_updated {
             auth = Some(mcp.auth.clone());
         }
         match res {
-            Ok(p) => (p.first().map(|p| p.title.clone()).unwrap_or_default(), p),
+            Ok(c) => (c.pages.first().map(|p| p.title.clone()).unwrap_or_default(), c),
             Err(McpError::NeedsAuth) => return Err((MapError::NeedsSignIn(connector.into()), auth)),
             Err(e) => return Err((MapError::Failed(format!("Couldn't read {connector}: {e}")), auth)),
         }
@@ -458,7 +734,7 @@ pub fn run_ingest(mut job: IngestJob) -> Result<IngestResult, (MapError, Option<
     if pages.is_empty() {
         return Err((MapError::Failed("The link has no pages.".into()), auth));
     }
-    let (mut changed, remove) = diff(job.existing.as_ref(), &pages);
+    let (mut changed, mut remove) = diff(job.existing.as_ref(), &pages);
     // Siblings share a batch, so the agent can compare near-duplicate pages.
     changed.sort_by(|a, b| (a.parent_id.as_deref(), a.title.to_lowercase()).cmp(&(b.parent_id.as_deref(), b.title.to_lowercase())));
     let (readings, err) = if changed.is_empty() { (HashMap::new(), None) } else { read_items(&runner, job.source, &changed) };
@@ -498,8 +774,40 @@ pub fn run_ingest(mut job: IngestJob) -> Result<IngestResult, (MapError, Option<
             duplicate_of: r.duplicate_of.clone().or_else(|| plain_duplicate(p, &pages)),
             ingested: Ingested { by: job.me.clone(), model: cut(&job.target.model, 100), at: now.clone() },
         });
+        // Each image or PDF the agent read becomes its own item under the page: searchable text, summary, link, provenance.
+        for (n, a) in r.attachments.iter().enumerate() {
+            let file = p.attachments.iter().find(|f| !a.url.is_empty() && f.source == a.url).or_else(|| p.attachments.get(n));
+            let source = file.map(|f| f.source.clone()).unwrap_or_else(|| a.url.clone());
+            let id = attachment_id(&p.id, &source, n);
+            let kind_word = if a.kind == "pdf" || file.is_some_and(|f| f.kind == "pdf") { "PDF" } else { "Image" };
+            let name = file.map(|f| f.name.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| kind_word.to_string());
+            let text = format!("{kind_word} \"{name}\" on the page \"{}\".\n\n{}", p.title, a.text);
+            let _ = store::write_context_text(&job.data_dir, &cache_key(&job.map_id, &id), &text);
+            let cid = content_id(&job.map_id, &id);
+            if job.stored {
+                raws.push((cid.clone(), text.clone().into_bytes()));
+            }
+            let link = safe_url(&source);
+            upsert.push(MapItem {
+                id,
+                parent_id: Some(p.id.clone()),
+                title: cut(&format!("{kind_word}: {name}"), MAX_TITLE),
+                url: if link.is_empty() { safe_url(&p.url) } else { link },
+                kind: MapItemKind::Attachment,
+                summary: if a.summary.is_empty() { cut(&a.text, MAX_SUMMARY) } else { a.summary.clone() },
+                edited_at: cut(&p.edited_at, 200),
+                contracts: vec![],
+                content_id: job.stored.then_some(cid),
+                hash: Some(store::sha256_hex(text.as_bytes())),
+                duplicate_of: None,
+                ingested: Ingested { by: job.me.clone(), model: cut(&job.target.model, 100), at: now.clone() },
+            });
+        }
     }
-    Ok(IngestResult { title: cut(&title, MAX_TITLE), upsert, remove, raws, auth, error: err.map(|e| e.plain()), pages: pages.len(), version: None, unchanged: false })
+    // A re-read attachment keeps its id: send it as an update, not as a removal.
+    let sent: BTreeSet<&str> = upsert.iter().map(|i| i.id.as_str()).collect();
+    remove.retain(|id| !sent.contains(id.as_str()));
+    Ok(IngestResult { title: cut(&title, MAX_TITLE), upsert, remove, raws, auth, error: err.map(|e| e.plain()), pages: pages.len(), version: None, unchanged: false, cut: cut_at })
 }
 
 /// Uploads raw copies once the room has the items that name them (it answers 404 until then).
@@ -645,7 +953,11 @@ impl CollabCore {
         self.maps.form_open = !self.maps.form_open;
         self.maps.model_open = false;
         if self.maps.form_open {
-            self.inputs.map_url.update(cx, |s, cx| s.focus(window, cx));
+            // A new form starts empty, not with the last map's link.
+            self.inputs.map_url.update(cx, |s, cx| {
+                s.set_value(String::new(), window, cx);
+                s.focus(window, cx);
+            });
         }
         cx.notify();
     }
@@ -686,6 +998,7 @@ impl CollabCore {
     fn start_ingest(&mut self, map_id: String, url: String, source: MapSource, existing: Option<ContextMap>, model: Model, cx: &mut Context<Self>) {
         let adapter = match source {
             MapSource::Notion => Some(adapter_for(ContextSource::Notion)),
+            MapSource::Gdoc => Some(adapter_for(ContextSource::GoogleDrive)),
             MapSource::Figma => Some(adapter_for(ContextSource::Figma)),
             _ => None,
         };
@@ -745,6 +1058,13 @@ impl CollabCore {
 
     fn send_map_result(&mut self, map_id: &str, url: &str, source: MapSource, is_new: bool, r: IngestResult, cx: &mut Context<Self>) {
         self.maps.crawled.insert(map_id.into(), r.pages);
+        if r.cut.is_some() || self.maps.cut.contains_key(map_id) {
+            match r.cut {
+                Some(c) => self.maps.cut.insert(map_id.into(), c),
+                None => self.maps.cut.remove(map_id),
+            };
+            let _ = store::write(&self.cfg.data_dir, "map-cut.json", &self.maps.cut);
+        }
         if let Some(e) = &r.error {
             self.maps.errors.insert(map_id.into(), format!("Some pages were not summarised: {e} Refresh to try them again."));
         }
@@ -888,7 +1208,7 @@ impl CollabCore {
                     s.maps.registered = on;
                     s.toast(if on { "This project's threads can now read this board" } else { "Threads no longer read this board" }, cx);
                 }
-                Err(e) => s.toast(format!("T3 Code said no: {e:?}"), cx),
+                Err(e) => s.toast(format!("T3 Code said no: {e}"), cx),
             });
         })
         .detach();
@@ -941,6 +1261,9 @@ impl CollabCore {
             "uploads": self.maps.uploads.load(Ordering::Relaxed),
             "uploadErrors": *self.maps.upload_errors.lock().unwrap(),
             "pullServer": self.maps.pull.as_ref().map(|p| json!({ "url": p.url(), "token": p.token })),
+            "pullCalls": self.maps.pull.as_ref().map(|p| p.data.lock().unwrap().calls.clone()).unwrap_or_default(),
+            "cut": self.maps.cut,
+            "registered": self.maps.registered,
         })
     }
 }

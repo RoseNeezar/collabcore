@@ -568,6 +568,7 @@ impl CollabCore {
         app.maps.pull = crate::pull_server::start(&app.cfg.data_dir);
         app.start_proposal_inbox(cx);
         app.maps.models = store::read(&app.cfg.data_dir, "map-models.json");
+        app.maps.cut = store::read(&app.cfg.data_dir, "map-cut.json");
         if app.me.is_some()
             && let Some(r) = rooms.current()
         {

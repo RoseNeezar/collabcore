@@ -9,7 +9,7 @@ How the app reads this file: the prompt is the text after the level-2 heading Pr
 You are reading pages for a CollabCore board. For each item you write a short summary, list its contract names, and read its attachments.
 
 Source: {{SOURCE}}
-Items (JSON array). Each item has `id`, `title`, `url`, and `text`. When `text` is a string, the app already has the raw text and you must not read the page again. When `text` is null, read the page through your connector.
+Items (JSON array). Each item has `id`, `title`, `url`, and `text`. When `text` is a string, the app already has the raw text and you must not read the page again. When `text` is null, read the page through your connector. An item can also have `attachments`: files of the page that the app already downloaded and attached to this message. Each entry has `file` (the 1-based position of the file among this message's attached files), `kind` ("image" or "pdf"), `name` and `url`.
 
 {{ITEMS_JSON}}
 
@@ -27,7 +27,7 @@ Rules:
    - A change to the set of names is a contract change. A wording change is not. So write the same name the same way every time.
 7. `rawText`: when the input `text` was null, return the page text you read, as plain markdown, cut at {{MAX_TEXT_CHARS}} characters. When the input `text` was a string, return null.
 8. `duplicateHints`: compare the items in this batch with each other. When two pages look like the same document (same purpose, nearly the same content, for example two "final spec" pages), add one entry on each of the two items: `otherId` (the other item's `id`) and `why` (one short sentence). Return an empty list when there is none. Do not decide which page is canonical.
-9. `attachments`: for each image, screenshot or PDF on the page, read it and return one entry:
+9. `attachments`: for each image, screenshot or PDF on the page, read it and return one entry. When the input item lists `attachments`, read exactly those attached files, one output entry for each, in the same order, and copy each input `url`:
    - `url`: the https link to the file, or "" when you have none.
    - `kind`: "image" or "pdf".
    - `text`: all text you can read in it, at most 4000 characters, exact. Do not guess unreadable words. Write "[unreadable]" in their place.
