@@ -2176,6 +2176,7 @@ try {
     const paRooms = JSON.parse(readFileSync(path.join(dataPA, "rooms.json"), "utf8"));
     paRooms.rooms[0].service = proxyFrag.url;
     writeFileSync(path.join(dataFrag, "identity.json"), readFileSync(path.join(dataPA, "identity.json")));
+    copyFileSync(path.join(dataPA, "member-secret"), path.join(dataFrag, "member-secret"));
     writeFileSync(path.join(dataFrag, "rooms.json"), JSON.stringify(paRooms));
     const Frag = new App("Frag", dataFrag, { COLLABCORE_ROOM_URL: proxyFrag.url, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
     apps.push(Frag);
@@ -2191,6 +2192,7 @@ try {
     const reachRoom = { ...paRooms.rooms[0], service: roomUrl };
     const deadRoom = { id: "dead-room-1", secret: reachRoom.secret, name: "Unreachable Board", service: `http://127.0.0.1:${deadT3}` };
     writeFileSync(path.join(dataUnreach, "identity.json"), readFileSync(path.join(dataPA, "identity.json")));
+    copyFileSync(path.join(dataPA, "member-secret"), path.join(dataUnreach, "member-secret"));
     writeFileSync(path.join(dataUnreach, "rooms.json"), JSON.stringify({ current: deadRoom.id, rooms: [deadRoom, reachRoom] }));
     const Unreach = new App("Unreach", dataUnreach, { COLLABCORE_ROOM_URL: `http://127.0.0.1:${deadT3}`, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
     apps.push(Unreach);
@@ -2210,6 +2212,7 @@ try {
     extraDirs.push(dataCorrupt);
     mkdirSync(dataCorrupt, { recursive: true });
     writeFileSync(path.join(dataCorrupt, "identity.json"), readFileSync(path.join(dataPA, "identity.json")));
+    copyFileSync(path.join(dataPA, "member-secret"), path.join(dataCorrupt, "member-secret"));
     writeFileSync(
       path.join(dataCorrupt, "rooms.json"),
       `{"current":"${reachRoom.id}","rooms":[${JSON.stringify(reachRoom)},{"id":"half-written","name":"Trunc`,
@@ -2396,6 +2399,7 @@ try {
     extraDirs.push(dataV99);
     mkdirSync(dataV99, { recursive: true });
     writeFileSync(path.join(dataV99, "identity.json"), readFileSync(path.join(dataPA, "identity.json")));
+    copyFileSync(path.join(dataPA, "member-secret"), path.join(dataV99, "member-secret"));
     writeFileSync(
       path.join(dataV99, "rooms.json"),
       JSON.stringify({
@@ -2520,6 +2524,7 @@ try {
     extraDirs.push(dataGh);
     mkdirSync(dataGh, { recursive: true });
     writeFileSync(path.join(dataGh, "identity.json"), readFileSync(path.join(dataPA, "identity.json")));
+    copyFileSync(path.join(dataPA, "member-secret"), path.join(dataGh, "member-secret"));
     writeFileSync(
       path.join(dataGh, "rooms.json"),
       JSON.stringify({
