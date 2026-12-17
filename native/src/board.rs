@@ -1063,6 +1063,9 @@ pub enum Op {
     BoardProject { project: Option<BoardProject> },
     #[serde(rename = "board.owner")]
     BoardOwner { to: String },
+    /// Board owner only: the room forgets which install holds this member id. Board state does not change.
+    #[serde(rename = "member.reset")]
+    MemberReset { id: String },
     #[serde(rename = "map.put")]
     MapPut { map: ContextMap },
     #[serde(rename = "map.items")]
@@ -1388,6 +1391,7 @@ pub fn apply_op(board: &mut Board, op: &Op) {
                 board.owner_id = Some(to.clone());
             }
         }
+        Op::MemberReset { .. } => {}
         Op::MapPut { map } => {
             let mut map = map.clone();
             if let Some(prev) = board.maps.get(&map.id) {

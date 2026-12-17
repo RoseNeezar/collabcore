@@ -1132,7 +1132,7 @@ impl CollabCore {
                         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(board_name))
                         .child(div().id("room-unreachable-msg").text_size(px(13.)).text_color(c(TEXT)).child(err.clone()).test_support())
                         .child(div().text_size(px(12.)).text_color(c(MUTED)).child(if self.member_refused {
-                            "Each install joins as its own member. Ask the person who shared the link whether someone copied your CollabCore data, or open another board."
+                            "Each install joins as its own member. If you lost your CollabCore data or moved to a new computer, the board owner can reset your identity in their members list. Then retry the board below."
                         } else {
                             "Check your connection. CollabCore will keep trying in the background, or you can open another board."
                         }))
@@ -1812,6 +1812,22 @@ impl CollabCore {
                     })
                     .child(div().flex_none().text_size(px(11.5)).text_color(c(MUTED)).child(self.presence(&m.id).short())),
             )
+            .when(self.is_board_owner() && m.id != self.my_id(), |d| {
+                let id = m.id.clone();
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("reset-identity-{}", m.id)))
+                        .pl(px(38.))
+                        .pr(px(10.))
+                        .text_size(px(11.5))
+                        .text_color(c(MUTED))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(c(TEXT)))
+                        .child("Reset identity")
+                        .on_click(cx.listener(move |s, _, _, cx| s.reset_member_identity(id.clone(), cx)))
+                        .test_support(),
+                )
+            })
             .children(threads.into_iter().map(|card| {
                 let status = status_of(&card);
                 let selected = self.selected.as_ref() == Some(&card.id);

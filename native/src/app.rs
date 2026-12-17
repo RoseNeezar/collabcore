@@ -1400,7 +1400,9 @@ impl CollabCore {
                 if op == "hello" {
                     self.live = false;
                     self.member_refused = true;
-                    self.room_error = Some("This board refused your app: another install already joined it with your member id.".into());
+                    self.room_error = Some(
+                        "This board refused your app: another install already joined it with your member id. Ask the board owner to reset your identity.".into(),
+                    );
                 }
                 self.toast(format!("The board refused that: {reason}"), cx);
             }
@@ -3569,6 +3571,17 @@ impl CollabCore {
         }
         self.send(Op::BoardProject { project: project.map(|p| BoardProject { id: p.id, title: p.name }) }, cx);
         cx.notify();
+    }
+
+    /// Board owner: forget which install holds this member id, so the member can join again from a new install.
+    pub fn reset_member_identity(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.is_board_owner() || id == self.my_id() {
+            return;
+        }
+        let name = self.board.as_ref().and_then(|b| b.members.get(&id)).map_or_else(|| id.clone(), |m| m.name.clone());
+        if self.send(Op::MemberReset { id }, cx) {
+            self.toast(format!("{name} can join again from a new install"), cx);
+        }
     }
 
     /// My T3 Code threads that fit the board's project (all when the board has none).

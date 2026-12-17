@@ -3271,8 +3271,9 @@ try {
       const listed = await mcp(pToken, "t3_thread_list", { allProjects: true, limit: 50 });
       const threads = listed?.result?.structuredContent?.threads;
       if (!Array.isArray(threads)) return `thread list: ${JSON.stringify(listed).slice(0, 200)}`;
-      const active = threads.filter((t) => /^(Summarise|List) map:/.test(String(t.title || "")));
-      return active.length ? `still listed: ${active.map((t) => t.id)}` : null;
+      // Only the helper threads this run launched: other runs' "Summarise map" threads are not ours to judge.
+      const active = threads.filter((t) => ids.includes(t.threadId));
+      return active.length ? `still listed: ${active.map((t) => `${t.threadId} (${t.title})`).join(", ")}` : null;
     };
     const jobThreads = p.contextMaps.jobThreads;
     check(jobThreads.length === p.contextMaps.jobsStarted && jobThreads.length >= 7, `phase 2: summaries ran in ${jobThreads.length} helper threads (batches of 8)`);
@@ -3915,8 +3916,10 @@ try {
 
     console.log("scenario 14: sync");
     const third = await launch(3);
-    i = await I.until((s) => imp(s).syncNew === 1, 30000, "one new chat");
-    check((await I.exists("imp-sync-line")) && (await I.exists("imp-sync")), 'import: the board shows "1 new chat in T3 Code" and Sync with T3 Code');
+    // Other runs' chats may land in "No project" too: judge only the chats this run created (by thread id and run tag).
+    const oursNew = (s) => imp(s).syncNewIds.filter((id) => id === third || ours.includes(id));
+    i = await I.until((s) => oursNew(s).join() === third, 30000, "the new chat counted");
+    check((await I.exists("imp-sync-line")) && (await I.exists("imp-sync")), `import: the board shows "${imp(i).syncNew} new chat(s) in T3 Code" (this run's new chat among them) and Sync with T3 Code`);
     await shot("sync-line.png");
     await I.click("imp-sync");
     await I.type("imp-search", tag);
@@ -3927,8 +3930,12 @@ try {
     );
     await I.click("imp-go");
     i = await I.until((s) => !imp(s).open && s.cards.length === 3 && s.cards.some((c) => c.threadId === third), 30000, "synced");
-    i = await I.until((s) => imp(s).syncNew === 0, 10000, "nothing new");
-    check(!(await I.exists("imp-sync-line")), "import: Sync brings in only the new chat, and the new-chats line goes away");
+    i = await I.until((s) => oursNew(s).length === 0, 10000, "this run's chats no longer new");
+    const others = imp(i).syncNew;
+    check(
+      others > 0 || !(await I.exists("imp-sync-line")),
+      `import: Sync brings in only the new chat; it is no longer counted as new${others > 0 ? ` (the line stays for ${others} chat(s) other runs made)` : ", and the new-chats line goes away"}`,
+    );
 
     console.log("scenario 14: an archived chat");
     const archived = await mcp(token, "t3_thread_organize", { threadId: ours[1], action: "archive" });
@@ -5033,6 +5040,34 @@ try {
     await A.click("drop-confirm");
     b = await B.until((s) => B.card(s, `Ada card ${TAG}`)?.status === "Dropped", 15000, "Ben sees the dropped card");
     check(!!benCard, "join: Ada drops her card on machine one and Ben sees it dropped on machine two");
+
+    console.log("scenario 18: a member who lost their member secret is refused until the board owner resets them");
+    const benId = b.me.id;
+    const roomId = b.savedRooms[0].id;
+    const benOldSecret = secretOf(dataB);
+    await B.stop();
+    rmSync(path.join(dataB, "member-secret"));
+    const B2 = new App("B18b", dataB, { COLLABCORE_ROOM_URL: roomUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
+    apps.push(B2);
+    B2.start();
+    let b2 = await B2.until((s) => s.memberRefused || s.screen === "pick", 20000, "Ben's new install starts");
+    if (!b2.memberRefused) await B2.click(`saved-board-${roomId}`);
+    b2 = await B2.until((s) => s.memberRefused, 20000, "Ben's new install is refused");
+    const askOwner = (await B2.exists("room-unreachable-msg")) && /Ask the board owner to reset your identity/.test(b2.roomError ?? "");
+    await B2.click(`saved-board-${roomId}`);
+    await sleep(2000);
+    b2 = await B2.state();
+    const stillRefused = b2.memberRefused && !b2.live;
+    await A.click(`reset-identity-${benId}`);
+    await B2.click(`saved-board-${roomId}`);
+    b2 = await B2.until((s) => s.screen === "board" && s.live, 20000, "Ben rejoins after the reset");
+    a = await A.until((s) => s.online.includes("Ben"), 10000, "Ada sees Ben back");
+    check(
+      askOwner && stillRefused && b2.me.id === benId && !b2.memberRefused && secretOf(dataB) !== benOldSecret && /^[A-Za-z0-9_-]{43}$/.test(secretOf(dataB)) &&
+        B2.card(b2, `Ben card ${TAG}`)?.owner === "Ben",
+      "identity reset: a member whose member secret is lost is refused and told to ask the board owner; a retry stays refused; after Ada's Reset identity the same member rejoins with a new secret",
+    );
+    await B2.stop();
   }
 
   // ---- Scenario 17 (handoff): PR files read with git from the PR's repo, collision notices in both inboxes, and the
