@@ -81,6 +81,11 @@ export type MapItem = {
   hash: string | null;
   duplicateOf: string | null;
   ingested: Ingested;
+  /** Frames: bounds [x, y, w, h] (fractions 0..1 of the frame) of the nodes that changed in this edit. Absent or null: not known. */
+  changed?: [number, number, number, number][] | null;
+  /** Frames on a Stored board: content id and sha-256 of the frame's node data (layers, spacing, colours), so any member can read it. */
+  nodeContentId?: string | null;
+  nodeHash?: string | null;
 };
 
 export type ContextMap = {
@@ -379,7 +384,8 @@ export type PeerSignal =
   | { kind: "reject"; reason: string };
 
 export type ClientMessage =
-  | { t: "hello"; member: Member; protocolVersion?: number }
+  /** secret: this install's member secret (43 base64url chars). With sign-in off the room binds the member id to its hash on first hello. */
+  | { t: "hello"; member: Member; protocolVersion?: number; secret?: string }
   | { t: "op"; op: Op }
   | { t: "signal"; to: MemberId; transferId: string; itemId: string; signal: PeerSignal }
   | { t: "touch" };
