@@ -40,13 +40,61 @@ export function proposalCheck(board: Board, p: Op & { op: "proposal.add" }): str
       scope.regions.some((r) => has(board.regions, r) && board.regions[r].endpoints.includes(id));
   }
   if (!inScope) return `out of scope: ${kind} ${id} is not in the scope of this card`;
-  const change = normalise(proposal.change);
-  const sameTarget = (t: { kind: string; id: string } | null) => t !== null && t.kind === kind && t.id === id;
-  const clash = Object.values(board.decisions).find((d) => d.outcome === "rejected" && sameTarget(d.target) && normalise(d.text) === change);
+  const change = words(proposal.change);
+  const near = (t: Target | null, text: string) => t !== null && targetsOverlap(board, t, proposal.target) && similarity(words(text), change) >= SAME_CHANGE;
+  const clash = Object.values(board.decisions).find((d) => d.outcome === "rejected" && near(d.target, d.text));
   if (clash) return `clash: the same change was rejected in decision ${clash.id}`;
-  const dup = Object.values(board.proposals).find((o) => o.state === "open" && sameTarget(o.target) && normalise(o.change) === change);
+  const dup = Object.values(board.proposals).find((o) => o.state === "open" && near(o.target, o.change));
   if (dup) return `duplicate: proposal ${dup.id} is already open`;
   return null;
+}
+
+type Target = { kind: string; id: string };
+
+/** Two change texts are the same change when their word sets overlap this much (Jaccard). */
+export const SAME_CHANGE = 0.6;
+
+const STOP_WORDS = new Set([
+  "a", "an", "the", "of", "to", "in", "on", "at", "for", "and", "or", "is", "are", "be", "it", "its", "this", "that", "with", "by", "as",
+  "make", "makes", "change", "set", "please", "should", "we", "so", "from", "into",
+]);
+
+/** Plain word stem: drops a common English ending so "rounded" and "round" match. */
+const stem = (w: string): string => {
+  for (const end of ["ing", "ed", "s"]) if (w.length > end.length + 3 && w.endsWith(end)) return w.slice(0, -end.length);
+  return w;
+};
+
+/** The set of content words of a change text. */
+const words = (s: string): Set<string> =>
+  new Set(normalise(s).split(/[^a-z0-9/]+/).filter((w) => w.length > 0 && !STOP_WORDS.has(w)).map(stem));
+
+/** Jaccard similarity of two word sets: 1 for the same set, 0 for no shared word. */
+const similarity = (a: Set<string>, b: Set<string>): number => {
+  if (a.size === 0 && b.size === 0) return 1;
+  let both = 0;
+  for (const w of a) if (b.has(w)) both++;
+  return both / (a.size + b.size - both);
+};
+
+const rectsOverlap = (a: [number, number, number, number], b: [number, number, number, number]): boolean =>
+  a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+
+/** The page ("mapId/frameId") a target sits on, for region and page targets. */
+const pageOf = (board: Board, t: Target): string | null =>
+  t.kind === "page" ? t.id : t.kind === "region" && has(board.regions, t.id) ? `${board.regions[t.id].mapId}/${board.regions[t.id].frameId}` : null;
+
+/** Two targets overlap when they are the same, two regions of one frame whose rectangles meet, a region and its frame,
+ * or a region and an endpoint it lists. */
+function targetsOverlap(board: Board, a: Target, b: Target): boolean {
+  if (a.kind === b.kind && a.id === b.id) return true;
+  const region = (t: Target) => (t.kind === "region" && has(board.regions, t.id) ? board.regions[t.id] : null);
+  const [ra, rb] = [region(a), region(b)];
+  if (ra && rb) return ra.mapId === rb.mapId && ra.frameId === rb.frameId && rectsOverlap([ra.x, ra.y, ra.w, ra.h], [rb.x, rb.y, rb.w, rb.h]);
+  if (ra && b.kind === "contract") return ra.endpoints.includes(b.id);
+  if (rb && a.kind === "contract") return rb.endpoints.includes(a.id);
+  if ((ra && b.kind === "page") || (rb && a.kind === "page")) return pageOf(board, a) === pageOf(board, b);
+  return false;
 }
 
 type Ctx = { at: string; newId: () => string };
@@ -176,10 +224,14 @@ function onMapItems(prev: Board, next: Board, op: Op & { op: "map.items" }, ctx:
         },
       });
     } else {
-      const to = new Set<CardId>(threads.filter((c) => coversPage(scopeOf(c).sources, map.id, item.id)).map((c) => c.id));
-      for (const r of Object.values(next.regions)) {
-        if (r.mapId === map.id && r.frameId === item.id && r.cardId !== null && threadCard(next, r.cardId)) to.add(r.cardId);
-      }
+      // With the changed nodes' bounds known, a card that has regions on this frame hears only when one of them meets a changed node.
+      // Without bounds (null or absent), every region's card hears, as before.
+      const changed = Array.isArray(item.changed) && item.changed.length > 0 ? item.changed : null;
+      const onFrame = Object.values(next.regions).filter((r) => r.mapId === map.id && r.frameId === item.id && r.cardId !== null && threadCard(next, r.cardId));
+      const withRegion = new Set(onFrame.map((r) => r.cardId as CardId));
+      const hit = new Set(onFrame.filter((r) => !changed || changed.some((b) => rectsOverlap([r.x, r.y, r.w, r.h], b))).map((r) => r.cardId as CardId));
+      const to = new Set<CardId>(threads.filter((c) => coversPage(scopeOf(c).sources, map.id, item.id) && (!withRegion.has(c.id) || hit.has(c.id))).map((c) => c.id));
+      for (const id of hit) to.add(id);
       for (const id of to) out.push(notice(ctx, id, "heads-up", `"${item.title}" changed in ${map.title}`, { source: map.id, itemId: item.id }));
     }
   }

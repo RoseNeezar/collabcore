@@ -796,6 +796,9 @@ impl CollabCore {
             hash: Some(hash),
             duplicate_of: None,
             ingested: Ingested { by: me, model: "by hand".into(), at: now.clone() },
+            changed: None,
+            node_content_id: None,
+            node_hash: None,
         };
         let op = Op::MapItems { map_id: map_id.clone(), upsert: vec![item], remove: vec![], refreshed_at: Some(Some(now)), version: None };
         if self.send(op.clone(), cx)

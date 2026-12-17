@@ -11,6 +11,8 @@ const MAX_CONTRACTS = 100;
 const MAX_CONTRACT = 160;
 const MAX_MODEL = 100;
 const MAX_LEDGER_LIST = 100;
+/** Most changed-node rectangles on one frame item. */
+const MAX_CHANGED = 100;
 
 /** Same shape as the item id of the content route. */
 export const CONTENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -66,8 +68,15 @@ function ingestedError(v: unknown, sender: string): string | null {
 /** Returns null for a good MapItem, else the bad field. `ingested.by` must be the sender. */
 export function mapItemError(v: unknown, sender: string): string | null {
   if (!isObject(v)) return "item";
-  const k = exactKeys(v, MAP_ITEM_KEYS);
+  const { changed, nodeContentId, nodeHash, ...required } = v;
+  const k = exactKeys(required, MAP_ITEM_KEYS);
   if (k) return k;
+  if (changed !== undefined && changed !== null) {
+    const isRect = (r: unknown) => Array.isArray(r) && r.length === 4 && r.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1);
+    if (v.kind !== "frame" || !Array.isArray(changed) || changed.length > MAX_CHANGED || !changed.every(isRect)) return "changed";
+  }
+  if (nodeContentId !== undefined && nodeContentId !== null && !(typeof nodeContentId === "string" && CONTENT_ID.test(nodeContentId))) return "nodeContentId";
+  if (nodeHash !== undefined && nodeHash !== null && !(typeof nodeHash === "string" && SHA256_HEX.test(nodeHash))) return "nodeHash";
   if (!isId(v.id)) return "id";
   if (!isOptId(v.parentId)) return "parentId";
   if (!isStr(v.title, MAX_TITLE)) return "title";

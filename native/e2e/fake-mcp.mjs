@@ -447,6 +447,10 @@ export async function startFakeMcpServer(opts = {}) {
           const fileKeyOk = !args.fileKey || args.fileKey === fig.fileKey;
           if (name === "whoami") return replyJson({ handle: "e2e-user", email: "e2e@example.com" });
           if (!fileKeyOk) return replyError("File not found");
+          if (name === "get_metadata" && args.nodeId) {
+            const id = fig.normId(args.nodeId);
+            return fig.hasFrame(id) ? replyText(fig.frameMetadataXml(id)) : replyError(`Node ${id} not found`);
+          }
           if (name === "get_metadata") return replyText(fig.metadataXml());
           if (name === "get_comments") return replyJson({ comments: fig.comments() });
           if (name === "get_design_context" || name === "get_screenshot") {

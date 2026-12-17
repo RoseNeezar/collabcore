@@ -378,7 +378,10 @@ function rawSession(roomPort, roomId, secret, member) {
   });
 }
 
-function sendRawWsOp(roomPort, roomId, secret, member, op) {
+/** The member secret an app keeps in its data folder; a raw socket that speaks as that app's member must send it. */
+const memberSecretOf = (app) => readFileSync(path.join(app.data, "member-secret"), "utf8").trim();
+
+function sendRawWsOp(roomPort, roomId, secret, member, op, memberSecret) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${roomPort}/rooms/${roomId}/ws`, {
       headers: { Authorization: `Bearer ${secret}` },
@@ -388,7 +391,7 @@ function sendRawWsOp(roomPort, roomId, secret, member, op) {
       reject(new Error("raw ws op timed out"));
     }, 10000);
     ws.addEventListener("open", () => {
-      ws.send(JSON.stringify({ t: "hello", member, protocolVersion: 3 }));
+      ws.send(JSON.stringify({ t: "hello", member, protocolVersion: 3, ...(memberSecret ? { secret: memberSecret } : {}) }));
     });
     ws.addEventListener("message", (ev) => {
       const m = JSON.parse(String(ev.data));
@@ -1671,7 +1674,7 @@ try {
     shared: true,
     sharedSize: tamperBytes.length,
     sharedHash: "0".repeat(64),
-  });
+  }, memberSecretOf(DA));
   await DB.click(`rail-${directCard.id}`);
   await DB.until((s) => s.contexts.find((c) => c.id === tamperRes.id)?.shared, 10000, "DB sees tampered item shared");
   await DB.click(`ctx-get-${tamperRes.id}`);
@@ -1743,7 +1746,7 @@ try {
   check(!!storedKey && storedKey.length === 43 && !(await SA.exists("board-sharing-enable")), "SA: Stored mode set once, key in link fragment, mode picker locked");
 
   // Attempt to change mode from stored -> direct via WS must be rejected
-  await sendRawWsOp(roomPort, storedRoomId, storedSecret, sa.me, { op: "board.sharing", mode: "direct" });
+  await sendRawWsOp(roomPort, storedRoomId, storedSecret, sa.me, { op: "board.sharing", mode: "direct" }, memberSecretOf(SA));
   sa = await SA.state();
   check(sa.sharingMode === "stored", "Room: mode cannot be changed once set");
 
@@ -1813,7 +1816,7 @@ try {
     `Stored mode: old invite link without key still joins and shows reason ("${sbOld.contexts.find((c) => c.id === storedNotion.id)?.fetchReason}")`,
   );
   // Non-owner cannot share or unshare someone else's item
-  await sendRawWsOp(roomPort, storedRoomId, storedSecret, sbOld.me, { op: "context.share", id: storedNotion.id, shared: false });
+  await sendRawWsOp(roomPort, storedRoomId, storedSecret, sbOld.me, { op: "context.share", id: storedNotion.id, shared: false }, memberSecretOf(SBOld));
   sa = await SA.state();
   check(sa.contexts.find((c) => c.id === storedNotion.id)?.shared === true, "Stored mode: non-owner cannot unshare Ava's item");
   await SBOld.stop();
@@ -2176,6 +2179,7 @@ try {
     const paRooms = JSON.parse(readFileSync(path.join(dataPA, "rooms.json"), "utf8"));
     paRooms.rooms[0].service = proxyFrag.url;
     writeFileSync(path.join(dataFrag, "identity.json"), readFileSync(path.join(dataPA, "identity.json")));
+    copyFileSync(path.join(dataPA, "member-secret"), path.join(dataFrag, "member-secret"));
     writeFileSync(path.join(dataFrag, "rooms.json"), JSON.stringify(paRooms));
     const Frag = new App("Frag", dataFrag, { COLLABCORE_ROOM_URL: proxyFrag.url, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
     apps.push(Frag);
@@ -2191,6 +2195,7 @@ try {
     const reachRoom = { ...paRooms.rooms[0], service: roomUrl };
     const deadRoom = { id: "dead-room-1", secret: reachRoom.secret, name: "Unreachable Board", service: `http://127.0.0.1:${deadT3}` };
     writeFileSync(path.join(dataUnreach, "identity.json"), readFileSync(path.join(dataPA, "identity.json")));
+    copyFileSync(path.join(dataPA, "member-secret"), path.join(dataUnreach, "member-secret"));
     writeFileSync(path.join(dataUnreach, "rooms.json"), JSON.stringify({ current: deadRoom.id, rooms: [deadRoom, reachRoom] }));
     const Unreach = new App("Unreach", dataUnreach, { COLLABCORE_ROOM_URL: `http://127.0.0.1:${deadT3}`, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
     apps.push(Unreach);
@@ -2210,6 +2215,7 @@ try {
     extraDirs.push(dataCorrupt);
     mkdirSync(dataCorrupt, { recursive: true });
     writeFileSync(path.join(dataCorrupt, "identity.json"), readFileSync(path.join(dataPA, "identity.json")));
+    copyFileSync(path.join(dataPA, "member-secret"), path.join(dataCorrupt, "member-secret"));
     writeFileSync(
       path.join(dataCorrupt, "rooms.json"),
       `{"current":"${reachRoom.id}","rooms":[${JSON.stringify(reachRoom)},{"id":"half-written","name":"Trunc`,
@@ -2396,6 +2402,7 @@ try {
     extraDirs.push(dataV99);
     mkdirSync(dataV99, { recursive: true });
     writeFileSync(path.join(dataV99, "identity.json"), readFileSync(path.join(dataPA, "identity.json")));
+    copyFileSync(path.join(dataPA, "member-secret"), path.join(dataV99, "member-secret"));
     writeFileSync(
       path.join(dataV99, "rooms.json"),
       JSON.stringify({
@@ -2520,6 +2527,7 @@ try {
     extraDirs.push(dataGh);
     mkdirSync(dataGh, { recursive: true });
     writeFileSync(path.join(dataGh, "identity.json"), readFileSync(path.join(dataPA, "identity.json")));
+    copyFileSync(path.join(dataPA, "member-secret"), path.join(dataGh, "member-secret"));
     writeFileSync(
       path.join(dataGh, "rooms.json"),
       JSON.stringify({
@@ -4074,6 +4082,7 @@ try {
     const root = await newCard(L, "Quote app", "Ship the quote app");
     const quote = await newCard(L, "Quotation", "Build the quotation box", { parent: root, assignee: maxId });
     const under = await newCard(L, "Underwriting", "Build the underwriting panel", { parent: root });
+    const header = await newCard(L, "Vehicle header", "Build the header of the vehicle step", { parent: root });
     await L.click("view-screens");
     await pickFrame(L, mapId, "1:10");
     const quoteRegion = await drawRegion(L, [0.08, 0.3, 0.92, 0.6]);
@@ -4087,6 +4096,11 @@ try {
     await L.click("region-scope-endpoints");
     l = await L.until((x) => quoteEndpoints.every((e) => cardOf(x, quote)?.endpoints.includes(e)), 10000, "endpoints in scope");
     check(true, "phase 4: linking a region puts the region and its frame in the branch scope, and its endpoints go to the scope on request");
+    // Lane 2: a second branch with a region on the same frame, at the top, away from the Continue button.
+    const headerRegion = await drawRegion(L, [0.05, 0.02, 0.95, 0.12]);
+    await editRegion(L, { label: "Header", card: header });
+    await L.click("region-save");
+    await L.until((x) => regionOf(x, headerRegion)?.cardId === header && cardOf(x, header)?.sources.includes(`${mapId}/1:10`), 10000, "header region saved");
     await pickFrame(L, mapId, "1:11");
     const underRegion = await drawRegion(L, [0.1, 0.45, 0.9, 0.8]);
     await editRegion(L, { label: "Underwriting", card: under, endpoints: ["POST /underwriting"] });
@@ -4127,6 +4141,13 @@ try {
     check(JSON.stringify(itemOf(l, "1:10").contracts) === JSON.stringify(fig.contractsOf("1:10")), "phase 4: the visual change kept the same contract names");
     l = await L.until((x) => notices(x, quote).some((n) => n.kind === "heads-up"), 15000, "heads-up on quotation");
     check(notices(l, under).length === 0 && notices(l, root).length === 0 && (l.proposals ?? []).length === props0, "phase 4: the visual change is a heads-up to the quotation branch only; no proposal");
+    const ctaRect = [24 / 390, 380 / 844, 342 / 390, 56 / 844].map((v) => Math.round(v * 10000) / 10000);
+    await sleep(1000);
+    l = await L.state();
+    check(
+      JSON.stringify(itemOf(l, "1:10").changed) === JSON.stringify([ctaRect]) && notices(l, header).length === 0,
+      `region routing: the frame edit carries the changed button's bounds (${JSON.stringify(itemOf(l, "1:10").changed)}), so the header branch, whose region on the same frame misses the button, gets no heads-up`,
+    );
     m = await M.until((x) => cardOf(x, quote)?.newNotices === 1, 10000, "Max sees the heads-up");
     await select(M, quote);
     m = await M.until((x) => frameOf(x, `${mapId}/1:10`)?.hasImage, 20000, "Max has the changed Vehicle details image");
@@ -4215,6 +4236,28 @@ try {
     jobThreads = [...(await L.state()).contextMaps.jobThreads];
     archivedErr = await waitFor(async () => ((await provedArchived(jobThreads)) === null ? "ok" : null), 30000, "helper threads archived").catch(async () => provedArchived(jobThreads));
     check(archivedErr === "ok" && jobThreads.length === 3, `phase 4: all ${jobThreads.length} helper threads are archived (${archivedErr})`);
+
+    // Lane 2: Lea, who added the Figma map, goes offline. Max still reads the frame and its node data from the room.
+    console.log("scenario 15: the source owner goes offline");
+    const nodeFiles = () => listFilesRecursive(path.join(dataM, "frames")).filter((f) => f.endsWith(".node.txt"));
+    check(nodeFiles().length === 0 && !!itemOf(l, "1:10").nodeContentId, "offline owner: Max never read Figma himself, and the changed frame's node data is in the room");
+    await L.stop();
+    await M.click("view-context");
+    m = await M.until((x) => !x.online.includes("Lea") && /Refresh needs Lea online/.test(figMap(x)?.ownerNote ?? ""), 15000, "Max sees the offline owner note");
+    check(
+      /^Last refreshed by Lea at .+\. Refresh needs Lea online\.$/.test(figMap(m).ownerNote) && (await M.exists(`map-owner-${mapId}`)) && !(await M.exists(`map-refresh-${mapId}`)) && Object.keys(m.contextMaps.errors).length === 0,
+      `offline owner: Max sees "${figMap(m).ownerNote}" on the map, no refresh button and no error`,
+    );
+    await M.reveal(`map-${mapId}`);
+    await M.snapTo(SHOTS ? path.join(SHOTS, "lane2") : null, "offline-owner.png", true);
+    const mSrv = m.contextMaps.pullServer;
+    const mgf = (await rpc(mSrv, "tools/call", { name: "get_frame", arguments: { regionId: quoteRegion } }))?.result;
+    const mOut = mgf?.structuredContent ?? {};
+    const mPic = mgf?.content?.find((c) => c.type === "image");
+    check(
+      /Continue/.test(mOut.nodeData ?? "") && /width="342"/.test(mOut.nodeData ?? "") && mPic?.mimeType === "image/png" && nodeFiles().length === 1,
+      "get_frame for another member: with the owner offline, Max's thread gets the frame image and its node data (layers, bounds) from the room",
+    );
   }
 
   // ---- Scenario 16 (CollabCore phase 4, second half): the question ledger. Max owns the board (the lead) and has no
@@ -4876,6 +4919,102 @@ try {
       (await waitFor(async () => ((await archivedIn(dataV, v.contextMaps.jobThreads)) === null && (await archivedIn(dataW, w.contextMaps.jobThreads)) === null ? "ok" : null), 30000, "helper threads archived").catch(() => null)) ??
       `${await archivedIn(dataV, v.contextMaps.jobThreads)} ${await archivedIn(dataW, w.contextMaps.jobThreads)}`;
     check(archErr === "ok", `lane 3: all ${v.contextMaps.jobThreads.length + w.contextMaps.jobThreads.length} helper threads are archived (${archErr})`);
+  }
+
+  // ---- Scenario 18 (lane 2: room, trust): two machines join one board from a share link; a copied identity is refused;
+  // attach and launch follow the board's T3 Code project. The Figma region routing, get_frame for another member and the
+  // offline source owner checks run inside scenario 15, which already builds the Figma frame map they need. ----
+  if (runs(18)) {
+    const dataA = path.join(tmp, "l2-ada");
+    const dataB = path.join(tmp, "l2-ben");
+    const dataC = path.join(tmp, "l2-copy");
+    extraDirs.push(dataA, dataB, dataC);
+    const A = new App("A18", dataA, { COLLABCORE_ROOM_URL: roomUrl });
+    const B = new App("B18", dataB, { COLLABCORE_ROOM_URL: roomUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
+    apps.push(A, B);
+    A.start();
+    B.start();
+
+    console.log("scenario 18: a second machine joins from the share link with no setup");
+    await A.until((s) => s.screen === "name", 20000, "first run");
+    await A.type("in-name", "Ada");
+    await A.click("continue");
+    await A.until((s) => s.screen === "pick", 5000, "pick a board");
+    await A.type("in-board", `Lane 2 board ${TAG}`);
+    await A.click("create-board");
+    let a = await A.until((s) => s.screen === "board" && s.live, 20000, "board open");
+    await A.click("share-link");
+    const link = (await A.state()).clipboard;
+    await B.until((s) => s.screen === "name", 20000, "first run");
+    await B.type("in-name", "Ben");
+    await B.click("continue");
+    await B.until((s) => s.screen === "pick", 5000, "pick a board");
+    await B.type("in-link", link);
+    await B.click("join-board");
+    let b = await B.until((s) => s.screen === "board" && s.live, 20000, "Ben joined");
+    a = await A.until((s) => s.online.includes("Ben"), 10000, "Ada sees Ben online");
+    const secretOf = (dir) => readFileSync(path.join(dir, "member-secret"), "utf8");
+    const modeOf = (dir) => statSync(path.join(dir, "member-secret")).mode & 0o777;
+    check(
+      a.me.id !== b.me.id && /^[A-Za-z0-9_-]{43}$/.test(secretOf(dataA)) && /^[A-Za-z0-9_-]{43}$/.test(secretOf(dataB)) && secretOf(dataA) !== secretOf(dataB) &&
+        modeOf(dataA) === 0o600 && modeOf(dataB) === 0o600 && b.boardOwner === "Ada",
+      "identity: each install makes its own member secret (0600) in its own data folder and joins as its own member",
+    );
+    const adaCard = await newCard(A, `Ada card ${TAG}`, "Built on machine one");
+    b = await B.until((s) => B.card(s, `Ada card ${TAG}`)?.owner === "Ada", 15000, "Ben sees Ada's card");
+    const benCard = await newCard(B, `Ben card ${TAG}`, "Built on machine two");
+    a = await A.until((s) => A.card(s, `Ben card ${TAG}`)?.owner === "Ben", 15000, "Ada sees Ben's card");
+    check(B.card(b, `Ada card ${TAG}`).goal === "Built on machine one" && A.card(a, `Ben card ${TAG}`).goal === "Built on machine two", "join: two machines on one board from a share link see each other's cards live");
+
+    console.log("scenario 18: a copied identity is refused, visibly");
+    mkdirSync(dataC, { recursive: true });
+    copyFileSync(path.join(dataA, "identity.json"), path.join(dataC, "identity.json"));
+    const C = new App("C18", dataC, { COLLABCORE_ROOM_URL: roomUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
+    apps.push(C);
+    C.start();
+    let cs = await C.until((s) => s.screen === "pick" && s.me?.id === a.me.id, 20000, "copy starts as Ada");
+    await C.type("in-link", link);
+    await C.click("join-board");
+    cs = await C.until((s) => s.memberRefused, 20000, "copy refused");
+    const shown = await C.exists("room-unreachable-msg");
+    await C.snapTo(SHOTS ? path.join(SHOTS, "lane2") : null, "identity-refused.png", true);
+    await sleep(3000);
+    cs = await C.state();
+    a = await A.state();
+    check(
+      shown && /another install already joined it with your member id/.test(cs.roomError ?? "") && !cs.live && cs.lastRefused?.op === "hello" &&
+        secretOf(dataC) !== secretOf(dataA) && a.live && A.card(a, `Ada card ${TAG}`) && a.online.filter((n) => n === "Ada").length === 1,
+      "identity: an install with a copied member id but its own secret is refused; it says so on screen and stops trying, and Ada's board is untouched",
+    );
+    await C.stop();
+
+    console.log("scenario 18: attach and launch follow the board's T3 Code project");
+    a = await connectT3(A);
+    a = await A.until((s) => s.threads > 0, 20000, "T3 Code threads loaded");
+    const byProject = Object.entries(a.threadProjects).filter(([name]) => a.projects.includes(name)).sort((x, y) => y[1] - x[1]);
+    check(Object.keys(a.threadProjects).length >= 2 && byProject.length >= 1, `attach filter: T3 Code has threads in more than one project, so the filter has work to do (${Object.keys(a.threadProjects).length} projects with threads)`);
+    const [project] = byProject[0];
+    await A.click("board-project-change");
+    await A.click(`board-project-opt-${a.projects.indexOf(project)}`);
+    a = await A.until((s) => s.boardProject === project, 10000, "board project set");
+    b = await B.until((s) => s.boardProject === project, 10000, "Ben sees the board project");
+    check(
+      JSON.stringify(Object.keys(a.attachThreadProjects)) === JSON.stringify([project]) && a.attachThreads === a.threadProjects[project] && a.attachThreads < a.threads &&
+        JSON.stringify(a.launchProjects) === JSON.stringify([project]) && a.chosenProject === project && JSON.stringify(b.launchProjects) === JSON.stringify([project]),
+      `attach filter: with a board project, Attach lists only that project's ${a.attachThreads} of ${a.threads} threads and Launch offers only that project`,
+    );
+    await A.click(`rail-${adaCard}`);
+    await A.until((s) => s.selected === adaCard, 5000, "Ada's card selected");
+    await A.click("tab-attach");
+    check((await A.exists("thread-0")) && (await A.exists("board-project-fixed")) === false, "attach filter: the Attach tab of Ada's card shows the project's threads");
+    await A.click("tab-launch");
+    check(await A.exists("board-project-fixed"), "attach filter: the Launch tab names the board's project and gives no other choice");
+
+    console.log("scenario 18: an edit on one machine shows on the other");
+    await A.click("drop");
+    await A.click("drop-confirm");
+    b = await B.until((s) => B.card(s, `Ada card ${TAG}`)?.status === "Dropped", 15000, "Ben sees the dropped card");
+    check(!!benCard, "join: Ada drops her card on machine one and Ben sees it dropped on machine two");
   }
 
   console.log(`\nPASS: ${checks} checks`);

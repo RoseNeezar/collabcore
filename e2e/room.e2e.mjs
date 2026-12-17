@@ -1,6 +1,7 @@
 // End-to-end check of the room service: starts a real `wrangler dev`, drives it over HTTP and WebSocket.
 // Run with: npm run test:room
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
@@ -120,10 +121,14 @@ function connect(id, secret, opts = {}) {
   return client;
 }
 
+/** Each test member is one install: its member secret is fixed per member id (43 base64url chars). */
+const memberSecret = (id) => createHash("sha256").update(`room-e2e:${id}`).digest("base64url");
+
 async function join(id, secret, member, protocolVersion = PROTOCOL_VERSION) {
   const c = connect(id, secret);
   if (!(await c.opened)) throw new Error("socket did not open");
-  c.send(protocolVersion === undefined ? { t: "hello", member } : { t: "hello", member, protocolVersion });
+  const hello = { t: "hello", member, secret: memberSecret(member.id) };
+  c.send(protocolVersion === undefined ? hello : { ...hello, protocolVersion });
   c.snapshot = await c.waitFor((m) => m.t === "snapshot", "snapshot");
   return c;
 }
@@ -662,7 +667,7 @@ async function main() {
   }
   const sixth = connect(prodRoom.id, prodRoom.secret);
   await sixth.opened;
-  sixth.send({ t: "hello", member: alice, protocolVersion: PROTOCOL_VERSION });
+  sixth.send({ t: "hello", member: alice, protocolVersion: PROTOCOL_VERSION, secret: memberSecret(alice.id) });
   const sixthClosed = await sixth.waitClosed();
   check(
     "9d 6th concurrent connection for same member closed with 4429 while first 5 stay open",
@@ -1047,6 +1052,106 @@ async function main() {
     "9v-l map adder uploads a MapItem content id, others may read but not write, unnamed ids are 404",
     putOther.status === 403 && putAdder.status === 204 && getOther.status === 200 && (await getOther.text()) === "encrypted-bytes" && unnamed.status === 404,
     `${putOther.status} ${putAdder.status} ${getOther.status} ${unnamed.status}`,
+  );
+
+  // 9w. Member identity with sign-in off: the first hello binds a member id to its install secret.
+  const impostorHello = async (member, secret) => {
+    const c = connect(v3.id, v3.secret);
+    await c.opened;
+    c.send({ t: "hello", member, protocolVersion: PROTOCOL_VERSION, ...(secret ? { secret } : {}) });
+    const refused = await c.waitFor((m) => m.t === "refused" && m.op === "hello", "hello refused").catch(() => null);
+    return { refused, closed: await c.waitClosed(), snapshot: c.messages.some((m) => m.t === "snapshot") };
+  };
+  const wrongSecret = await impostorHello({ ...asg, name: "Not Asa" }, memberSecret("someone-else"));
+  const noSecret = await impostorHello({ ...asg, name: "Not Asa" }, null);
+  const asaAgain = await join(v3.id, v3.secret, asg);
+  asaAgain.ws.close();
+  check(
+    "9w-a a hello that claims a joined member id with another secret, or none, is refused and closed (4403); the real install rejoins",
+    [wrongSecret, noSecret].every((r) => r.refused?.id === asg.id && /another install/.test(r.refused.reason) && r.closed?.code === 4403 && !r.snapshot) &&
+      boardOf(VO).members[asg.id].name === "Asa" && asaAgain.snapshot.board.members[asg.id].name === "Asa",
+    JSON.stringify({ wrongSecret, noSecret }),
+  );
+
+  // Phase 0: a member who is not creator, assignee or board owner cannot close, launch (t3) or delete others' cards.
+  const refusedCount = (c, name, id) => c.messages.filter((m) => m.t === "refused" && m.op === name && m.id === id).length;
+  const patchBefore = refusedCount(VX, "card.patch", "v3-fe");
+  op(VX, { op: "card.patch", id: "v3-fe", patch: { closed: { as: "done", reason: "", summary: "", by: oth.id, at: "2026-12-15T00:00:03Z" } } });
+  op(VX, { op: "card.patch", id: "v3-fe", patch: { t3: { threadId: "t-otto", projectId: "p", title: "Otto's thread" } } });
+  op(VX, { op: "card.del", id: "v3-be" });
+  await VX.waitFor(() => refusedCount(VX, "card.patch", "v3-fe") >= patchBefore + 2, "close and t3 refused");
+  const delBe = await refusedOn(VX, "card.del", "v3-be");
+  const patchReasons = VX.messages.filter((m) => m.t === "refused" && m.op === "card.patch" && m.id === "v3-fe").slice(patchBefore).map((m) => m.reason);
+  await settle(VC, "v3-root");
+  const pz = boardOf(VO);
+  check(
+    "9w-b non-driver close and t3 patches and a delete of another member's card are refused; the cards do not change",
+    patchReasons.length === 2 && patchReasons.every((r) => /creator or the assignee/.test(r)) && /creator or the board owner/.test(delBe.reason) &&
+      pz.cards["v3-fe"].closed === null && pz.cards["v3-fe"].t3 === null && !!pz.cards["v3-be"],
+    JSON.stringify({ patchReasons, delBe }),
+  );
+
+  // Gatekeeper on a Figma frame: regions with rectangles, near-duplicate and clash by word similarity on overlapping targets.
+  const frameItem = (hash, extra = {}) => ({
+    id: "f1", parentId: null, title: "Quote screen", url: "https://www.figma.com/design/K/Quote?node-id=1-10", kind: "frame", summary: "Quote form.",
+    editedAt: `v-${hash[0]}`, contracts: [], contentId: null, hash, duplicateOf: null, ingested: { by: cre.id, model: "test-model", at: "2026-12-15T00:00:00Z" }, ...extra,
+  });
+  op(VC, {
+    op: "map.put",
+    map: { id: "m2", by: cre.id, source: "figma", title: "Quote flow", url: "https://www.figma.com/design/K/Quote", refreshedAt: null, version: "1", canonicalOf: null,
+      items: { f1: frameItem("a".repeat(64)) } },
+  });
+  const region = (id, [x, y, w, h], cardId) => ({ id, mapId: "m2", frameId: "f1", x, y, w, h, label: id, cardId, endpoints: [], by: cre.id });
+  op(VC, { op: "region.put", region: region("r-btn", [0.1, 0.5, 0.4, 0.2], "v3-fe") });
+  op(VC, { op: "region.put", region: region("r-btn2", [0.3, 0.55, 0.3, 0.2], null) });
+  op(VC, { op: "region.put", region: region("r-top", [0.1, 0.0, 0.8, 0.2], "v3-other") });
+  const feScope = { regions: ["r-btn", "r-btn2", "r-top"], sources: ["m1/p1", "m2/f1"], endpoints: ["POST /quotes"] };
+  op(VC, { op: "card.patch", id: "v3-fe", patch: { scope: feScope } });
+  op(VC, { op: "card.patch", id: "v3-other", patch: { scope: { regions: ["r-top"], sources: ["m1/p2", "m2/f1"], endpoints: ["GET /users"] } } });
+  await echo(VO, (o) => o.op === "card.patch" && o.id === "v3-other" && o.patch.scope, "frame scopes");
+  const fp = (id, target, change) => ({ ...prop(id, { kind: "region", id: target }, change) });
+  op(VA, { op: "proposal.add", proposal: fp("pr-round", "r-btn", "Make the quote button corners rounded") });
+  op(VA, { op: "proposal.add", proposal: fp("pr-round2", "r-btn2", "Round the corners of the quote button") });
+  op(VA, { op: "proposal.add", proposal: fp("pr-red", "r-btn", "Make the quote button red") });
+  op(VA, { op: "proposal.add", proposal: fp("pr-vat", "r-btn", "Add a VAT line under the quote total") });
+  await echo(VO, (o) => o.op === "proposal.add" && o.proposal.id === "pr-vat", "frame proposals");
+  op(VC, { op: "proposal.resolve", id: "pr-vat", outcome: "rejected", why: "VAT is in the summary" });
+  await echo(VO, (o, by) => o.op === "decision.add" && o.decision.proposalId === "pr-vat" && by === "room", "vat rejected");
+  op(VA, { op: "proposal.add", proposal: fp("pr-vat2", "r-btn2", "Add VAT line beneath the quote total") });
+  op(VA, { op: "proposal.add", proposal: fp("pr-vat3", "r-top", "Add a VAT line under the quote total") });
+  await echo(VO, (o) => o.op === "proposal.add" && o.proposal.id === "pr-vat3", "vat proposals");
+  await settle(VA, "v3-fe");
+  const gk = boardOf(VO).proposals;
+  check(
+    "9w-c a reworded duplicate on an overlapping region bounces; an unrelated change on the same region is open",
+    gk["pr-round"]?.state === "open" && gk["pr-round2"]?.state === "bounced" && /duplicate: proposal pr-round /.test(gk["pr-round2"].check ?? "") &&
+      gk["pr-red"]?.state === "open" && gk["pr-red"].check === null,
+    JSON.stringify([gk["pr-round"], gk["pr-round2"], gk["pr-red"]]),
+  );
+  check(
+    "9w-d a reworded change that was rejected clashes on an overlapping target; the same text on a region that does not overlap passes",
+    gk["pr-vat2"]?.state === "bounced" && /^clash/.test(gk["pr-vat2"].check ?? "") && gk["pr-vat3"]?.state === "open" && gk["pr-vat3"].check === null,
+    JSON.stringify([gk["pr-vat2"], gk["pr-vat3"]]),
+  );
+
+  // Per-region Figma routing: changed-node bounds inside the button region reach only that region's card.
+  const frameHeads = () => Object.values(boardOf(VO).notices).filter((n) => n.kind === "heads-up" && n.from.source === "m2" && n.from.itemId === "f1");
+  const headsBefore = frameHeads().length;
+  op(VC, { op: "map.items", mapId: "m2", upsert: [frameItem("b".repeat(64), { changed: [[0.2, 0.6, 0.1, 0.05]] })], remove: [] });
+  await echo(VO, (o) => o.op === "map.items" && o.mapId === "m2" && o.upsert[0]?.hash?.startsWith("b"), "frame edit with bounds");
+  await settle(VC, "v3-root");
+  const routed = frameHeads().slice(headsBefore).map((n) => n.to);
+  op(VC, { op: "map.items", mapId: "m2", upsert: [frameItem("c".repeat(64))], remove: [] });
+  await echo(VO, (o) => o.op === "map.items" && o.mapId === "m2" && o.upsert[0]?.hash?.startsWith("c"), "frame edit without bounds");
+  await settle(VC, "v3-root");
+  const unrouted = frameHeads().slice(headsBefore + routed.length).map((n) => n.to).sort();
+  op(VC, { op: "map.items", mapId: "m2", upsert: [frameItem("d".repeat(64), { changed: [[0.2, 0.6, 2, 0.05]] })], remove: [] });
+  const badRect = await refusedOn(VC, "map.items", "m2");
+  check(
+    "9w-e a frame edit with changed-node bounds sends a heads-up only to the card whose region meets them; without bounds every region's card hears",
+    JSON.stringify(routed) === '["v3-fe"]' && JSON.stringify(unrouted) === '["v3-fe","v3-other"]' && /changed/.test(badRect.reason) &&
+      JSON.stringify(boardOf(VO).maps.m2.items.f1.changed ?? null) === "null",
+    JSON.stringify({ routed, unrouted, badRect }),
   );
 
   // Ledger: validation, confirm accept and reject, reversed decision.

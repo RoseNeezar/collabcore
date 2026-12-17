@@ -579,6 +579,7 @@ pub fn spawn(
     url: String,
     secret: String,
     member: Member,
+    member_secret: String,
     account_token: Option<String>,
     events: UnboundedSender<RoomEvent>,
 ) -> RoomLink {
@@ -588,7 +589,7 @@ pub fn spawn(
     let events_tx = events.clone();
     if let Err(e) = std::thread::Builder::new()
         .name("room".into())
-        .spawn(move || run(url, secret, member, account_token, rx, events_tx, stopped))
+        .spawn(move || run(url, secret, member, member_secret, account_token, rx, events_tx, stopped))
     {
         let _ = events.unbounded_send(RoomEvent::Closed(format!("couldn't start connection: {e}")));
     }
@@ -599,6 +600,7 @@ enum PumpExit {
     Closed { reason: String, got_snapshot: bool },
     UpdateRequired,
     Expired,
+    MemberRefused,
     Stopped,
 }
 
@@ -606,6 +608,7 @@ fn run(
     url: String,
     secret: String,
     member: Member,
+    member_secret: String,
     account_token: Option<String>,
     rx: Receiver<String>,
     events: UnboundedSender<RoomEvent>,
@@ -620,6 +623,7 @@ fn run(
                 let hello = serde_json::to_string(&ClientMessage::Hello {
                     member: member.clone(),
                     protocol_version: PROTOCOL_VERSION,
+                    secret: Some(member_secret.clone()),
                 })
                 .unwrap_or_default();
                 if let Err(e) = ws.send(Message::text(hello)) {
@@ -635,7 +639,8 @@ fn run(
             Err(OpenErr::LegacyNeedsQuerySecret) => PumpExit::Closed { reason: "HTTP 403".into(), got_snapshot: false },
         };
         match exit {
-            PumpExit::Stopped => return,
+            // The room refused this member id (another install holds it). The refused message already reached the app; do not retry.
+            PumpExit::Stopped | PumpExit::MemberRefused => return,
             PumpExit::UpdateRequired => {
                 let _ = events.unbounded_send(RoomEvent::UpdateRequired);
                 return;
@@ -775,6 +780,9 @@ fn pump(
                     }
                     if code == 4410 || f.reason.as_str() == "board expired" {
                         return PumpExit::Expired;
+                    }
+                    if code == 4403 {
+                        return PumpExit::MemberRefused;
                     }
                     return PumpExit::Closed {
                         reason: format!("closed {code} {}", f.reason),

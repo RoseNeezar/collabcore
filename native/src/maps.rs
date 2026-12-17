@@ -790,6 +790,9 @@ pub fn run_ingest(mut job: IngestJob) -> Result<IngestResult, (MapError, Option<
             hash,
             duplicate_of: r.duplicate_of.clone().or_else(|| plain_duplicate(p, &pages)),
             ingested: Ingested { by: job.me.clone(), model: cut(&job.target.model, 100), at: now.clone() },
+            changed: None,
+            node_content_id: None,
+            node_hash: None,
         });
         // Each image or PDF the agent read becomes its own item under the page: searchable text, summary, link, provenance.
         for (n, a) in r.attachments.iter().enumerate() {
@@ -817,6 +820,9 @@ pub fn run_ingest(mut job: IngestJob) -> Result<IngestResult, (MapError, Option<
                 content_id: job.stored.then_some(cid),
                 hash: Some(store::sha256_hex(text.as_bytes())),
                 duplicate_of: None,
+                changed: None,
+                node_content_id: None,
+                node_hash: None,
                 ingested: Ingested { by: job.me.clone(), model: cut(&job.target.model, 100), at: now.clone() },
             });
         }
@@ -1263,12 +1269,12 @@ impl CollabCore {
                     .map(|m| {
                         json!({
                             "id": m.id, "by": m.by, "title": m.title, "url": m.url, "source": source_word(m.source),
-                            "refreshedAt": m.refreshed_at, "canonicalOf": m.canonical_of,
+                            "refreshedAt": m.refreshed_at, "canonicalOf": m.canonical_of, "ownerNote": self.map_owner_note(m),
                             "usedBy": cards_using(b, &m.id).iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
                             "items": tree_rows(m).iter().map(|(d, i)| json!({
                                 "id": i.id, "parentId": i.parent_id, "depth": d, "title": i.title, "url": i.url, "summary": i.summary,
                                 "editedAt": i.edited_at, "contracts": i.contracts, "contentId": i.content_id, "hash": i.hash,
-                                "duplicateOf": i.duplicate_of, "ingested": i.ingested, "kind": i.kind,
+                                "duplicateOf": i.duplicate_of, "ingested": i.ingested, "kind": i.kind, "changed": i.changed, "nodeContentId": i.node_content_id,
                                 "hasLocalText": store::read_context_text(&self.cfg.data_dir, &cache_key(&m.id, &i.id)).is_some(),
                             })).collect::<Vec<_>>(),
                         })

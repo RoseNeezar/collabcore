@@ -83,7 +83,7 @@ const MAX_LEDGER_PER_OP = 40;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const TRANSFER_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const SECRET_TOKEN = /^[A-Za-z0-9_-]{43}$/;
-const HELLO_MSG_KEYS = new Set(["t", "member", "protocolVersion"]);
+const HELLO_MSG_KEYS = new Set(["t", "member", "protocolVersion", "secret"]);
 const BOARD_SHARING_KEYS = new Set(["op", "mode", "directLookup"]);
 const CONTEXT_SHARE_KEYS = new Set(["op", "id", "shared", "sharedSize", "sharedHash"]);
 const SIGNAL_MSG_KEYS = new Set(["t", "to", "transferId", "itemId", "signal"]);
@@ -184,7 +184,8 @@ function bearerSecretFromHeaders(headers: Headers): string | null {
 }
 
 // Storage layout (SQLite-backed Durable Object):
-//   meta(key, value)               id, name, secretHash (SHA-256 hex; the secret itself is never stored)
+//   meta(key, value)               id, name, secretHash (SHA-256 hex; the secret itself is never stored),
+//                                  memberSecret:<memberId> (SHA-256 hex of that install's member secret; sign-in off)
 //   entities(kind, id, json)       one row per member, card, wire, open ask and history entry
 // One row per entity keeps every value far below the per-row cap, and an op rewrites only the rows it changed.
 // Rooms created before asks and history simply have no rows of those kinds.
@@ -917,7 +918,7 @@ function refusal(board: Board, op: Op, by: MemberId): string | null {
 function namedContentUploader(board: Board, contentId: string): MemberId | null {
   if (!CONTENT_ID.test(contentId)) return null;
   for (const map of Object.values(board.maps)) {
-    for (const item of Object.values(map.items)) if (item.contentId === contentId) return map.by;
+    for (const item of Object.values(map.items)) if (item.contentId === contentId || item.nodeContentId === contentId) return map.by;
   }
   for (const l of Object.values(board.ledger)) {
     if (l.ask.crop === contentId || l.answer?.crop === contentId) return l.ingested.by;
@@ -1059,11 +1060,13 @@ function parseClientMessage(text: string): ClientMessage | string {
     if (!onlyKeys(raw, HELLO_MSG_KEYS)) return "invalid hello";
     const member = parseMember(raw.member);
     if (!member) return "invalid member";
+    if (has(raw, "secret") && (typeof raw.secret !== "string" || !SECRET_TOKEN.test(raw.secret))) return "invalid member secret";
+    const secret = typeof raw.secret === "string" ? { secret: raw.secret } : {};
     if (has(raw, "protocolVersion")) {
       if (!isNonNegInt(raw.protocolVersion)) return "invalid protocolVersion";
-      return { t: "hello", member, protocolVersion: raw.protocolVersion };
+      return { t: "hello", member, protocolVersion: raw.protocolVersion, ...secret };
     }
-    return { t: "hello", member };
+    return { t: "hello", member, ...secret };
   }
   if (raw.t === "op") {
     const op = parseOp(raw.op);
@@ -1772,6 +1775,19 @@ export class BoardRoom extends DurableObject<Env> {
             logEvent("warn", "ws_refused", { roomId, reason: "hijack_verified_member", code: 4400 });
             return void ws.close(4400, "member requires sign in");
           }
+          // Trust on first use: the first hello for a member id with a secret binds the id to that secret's hash.
+          // A later hello for the id must carry the same secret. Ids that never sent a secret stay open (old clients).
+          const offered = msg.secret ? await hashSecret(msg.secret) : null;
+          const key = `memberSecret:${msg.member.id}`;
+          const bound = this.ctx.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", key).toArray()[0]?.value ?? null;
+          if (bound !== null && (offered === null || !hashesMatch(offered, bound))) {
+            logEvent("warn", "ws_refused", { roomId, reason: "member_secret_mismatch", code: 4403 });
+            this.send(ws, { t: "refused", op: "hello", id: msg.member.id, reason: "this member id belongs to another install" });
+            return void ws.close(4403, "member id taken");
+          }
+          if (bound === null && offered !== null) {
+            this.ctx.storage.sql.exec("INSERT INTO meta (key, value) VALUES (?, ?)", key, offered);
+          }
           effectiveMember = msg.member;
         }
 
@@ -1990,6 +2006,7 @@ export class BoardRoom extends DurableObject<Env> {
     if (!victim) return false;
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec("DELETE FROM entities WHERE kind = 'member' AND id = ?", victim);
+      this.ctx.storage.sql.exec("DELETE FROM meta WHERE key = ?", `memberSecret:${victim}`);
     });
     const { [victim]: _gone, ...members } = board.members;
     this.board = { ...board, members };

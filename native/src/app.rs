@@ -245,6 +245,8 @@ pub struct CollabCore {
     pub online: Vec<String>,
     pub live: bool,
     pub room_error: Option<String>,
+    /// The room refused this install's member id (another install holds it); the app stops retrying.
+    pub member_refused: bool,
     pub update_required: bool,
     pub pending_ops: Vec<Op>,
     pub(crate) t3: Arc<T3>,
@@ -476,6 +478,7 @@ impl CollabCore {
             online: vec![],
             live: false,
             room_error: None,
+            member_refused: false,
             update_required: false,
             pending_ops: vec![],
             t3,
@@ -1046,6 +1049,7 @@ impl CollabCore {
         self.transport = None;
         self.live = false;
         self.room_error = None;
+        self.member_refused = false;
         self.update_required = false;
         self.board_expiry = None;
         self.board_expired = false;
@@ -1177,7 +1181,7 @@ impl CollabCore {
         let Some(me) = self.me.clone() else { return };
         let account_token = self.session_for_service(&r.service).map(|s| s.token.clone());
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        self.link = Some(room::spawn(room::ws_url(&r), r.secret.clone(), me, account_token, tx));
+        self.link = Some(room::spawn(room::ws_url(&r), r.secret.clone(), me, store::member_secret(&self.cfg.data_dir), account_token, tx));
         self.room = Some(r);
         self.board = None;
         self.transport = None;
@@ -1185,6 +1189,7 @@ impl CollabCore {
         self.context_fetch_errors.clear();
         self.live = false;
         self.room_error = None;
+        self.member_refused = false;
         self.update_required = false;
         self.board_expiry = None;
         self.board_expired = false;
@@ -1391,13 +1396,18 @@ impl CollabCore {
                 if op.starts_with("ledger.") {
                     self.questions.refused = Some(reason.clone());
                 }
+                if op == "hello" {
+                    self.live = false;
+                    self.member_refused = true;
+                    self.room_error = Some("This board refused your app: another install already joined it with your member id.".into());
+                }
                 self.toast(format!("The board refused that: {reason}"), cx);
             }
             RoomEvent::Message(ServerMessage::Unknown) => {}
             RoomEvent::Closed(reason) => {
                 eprintln!("room: disconnected: {reason}");
                 self.live = false;
-                if self.board.is_none() && !self.update_required && !self.board_expired {
+                if self.board.is_none() && !self.update_required && !self.board_expired && !self.member_refused {
                     self.room_error = Some("Can't reach this board right now.".into());
                 }
             }
@@ -3904,6 +3914,17 @@ impl CollabCore {
                 }),
             );
             obj.insert("attachThreads".into(), json!(self.attachable_threads().len()));
+            // Thread counts per T3 Code project name: all of my threads, and the ones Attach offers.
+            let per_project = |threads: &[MyThread]| {
+                let mut out = std::collections::BTreeMap::<String, usize>::new();
+                for t in threads {
+                    let name = t.project_id.as_deref().and_then(|id| self.projects.iter().find(|p| p.id == id)).map(|p| p.name.clone()).unwrap_or_else(|| "(none)".into());
+                    *out.entry(name).or_default() += 1;
+                }
+                out
+            };
+            obj.insert("threadProjects".into(), json!(per_project(&self.threads)));
+            obj.insert("attachThreadProjects".into(), json!(per_project(&self.attachable_threads())));
             obj.insert("finishing".into(), json!(self.finishing));
             obj.insert("summaryDraft".into(), json!(self.inputs.summary.read(cx).value().to_string()));
             obj.insert("deleting".into(), json!(self.deleting));
@@ -3913,6 +3934,7 @@ impl CollabCore {
             obj.insert("createSharingMode".into(), json!(self.create_sharing_mode.as_str()));
             obj.insert("boardSharingPicker".into(), json!(self.board_sharing_picker.map(|m| m.as_str())));
             obj.insert("roomError".into(), json!(self.room_error));
+            obj.insert("memberRefused".into(), json!(self.member_refused));
             obj.insert("updateRequired".into(), json!(self.update_required));
             obj.insert("boardExpired".into(), json!(self.board_expired));
             obj.insert("boardExpiry".into(), json!(self.board_expiry));
