@@ -357,6 +357,8 @@ export type Op =
   | { op: "context.del"; id: string }
   | { op: "board.project"; project: { id: string; title: string } | null }
   | { op: "board.owner"; to: MemberId }
+  /** Board owner only: forgets the install a member id is bound to, so its next hello binds a new member secret. Board state does not change. */
+  | { op: "member.reset"; id: MemberId }
   /** items only on first add; on an existing map the stored items stay. */
   | { op: "map.put"; map: Omit<ContextMap, "items"> & { items?: Record<string, MapItem> } }
   | { op: "map.items"; mapId: string; upsert: MapItem[]; remove: string[]; refreshedAt?: string | null; version?: string | null }
@@ -527,6 +529,8 @@ export function applyOp(board: Board, op: Op): Board {
     case "board.owner":
       if (!has(board.members, op.to) || board.ownerId === op.to) return board;
       return { ...board, ownerId: op.to };
+    case "member.reset":
+      return board;
     case "map.put": {
       const prev = has(board.maps, op.map.id) ? board.maps[op.map.id] : undefined;
       const map: ContextMap = { ...op.map, items: prev ? prev.items : (op.map.items ?? {}) };

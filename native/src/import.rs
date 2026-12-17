@@ -572,6 +572,7 @@ impl CollabCore {
             "progress": imp.run.as_ref().map(|r| json!({ "done": r.done, "total": r.total })),
             "message": imp.message,
             "syncNew": self.new_here().len(),
+            "syncNewIds": self.new_here().iter().map(|t| t.thread_id.clone()).collect::<Vec<_>>(),
         })
     }
 }

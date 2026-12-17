@@ -535,6 +535,10 @@ pub struct Bridge {
     files: HashMap<String, FilesRead>,
     /// PR url -> its last file read.
     pr_files: HashMap<String, PrFilesRead>,
+    /// PR url -> what a finished background read found (None: it failed). The next poll takes them.
+    pr_done: Arc<Mutex<HashMap<String, Option<Vec<String>>>>>,
+    /// PR urls with a background read in flight: at most one per PR.
+    pr_reading: std::collections::HashSet<String>,
     /// Thread id -> "archived" or "deleted", for attached threads that left T3 Code's list.
     pub gone: HashMap<String, &'static str>,
     /// How long the last full thread list took, in milliseconds.
@@ -710,16 +714,32 @@ impl Bridge {
     /// The changed files of each open PR, read from its repo with git (`worktree::pr_files`) in `dir`.
     /// A PR is read again when the thread read changed (after `FILES_MIN`) or `FILES_STALE` passed; a failed read keeps
     /// the last files. Merged and closed PRs keep the files last read and are not read again.
+    /// Each read runs on its own thread (ls-remote and fetch may take up to 30 s); its files show from the next poll on.
     fn fill_pr_files(&mut self, thread_id: &str, dir: &Path, prs: &mut [PullRequest]) {
+        let done = self.pr_done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+        for (url, files) in done {
+            self.pr_reading.remove(&url);
+            if let (Some(files), Some(p)) = (files, self.pr_files.get_mut(&url)) {
+                p.files = files;
+            }
+        }
         let Some(read) = self.reads.get(thread_id) else { return };
         for pr in prs.iter_mut() {
             let prev = self.pr_files.get(&pr.url);
             let due = pr.state == PrState::Open
+                && !self.pr_reading.contains(&pr.url)
                 && prev.is_none_or(|p| p.at.elapsed() >= FILES_STALE || (p.key != read.key && p.at.elapsed() >= FILES_MIN));
             if due {
-                let files = crate::worktree::pr_files(dir, &pr.url, read.bases.get(&pr.url).map(String::as_str));
-                let files = files.or_else(|| prev.map(|p| p.files.clone())).unwrap_or_default();
+                let files = prev.map(|p| p.files.clone()).unwrap_or_default();
                 self.pr_files.insert(pr.url.clone(), PrFilesRead { at: Instant::now(), key: read.key.clone(), files });
+                self.pr_reading.insert(pr.url.clone());
+                let (dir, url, base, done) = (dir.to_path_buf(), pr.url.clone(), read.bases.get(&pr.url).cloned(), self.pr_done.clone());
+                std::thread::spawn(move || {
+                    let files = crate::worktree::pr_files(&dir, &url, base.as_deref());
+                    if let Ok(mut d) = done.lock() {
+                        d.insert(url, files);
+                    }
+                });
             }
             pr.files = self.pr_files.get(&pr.url).map(|p| p.files.clone()).unwrap_or_default();
         }

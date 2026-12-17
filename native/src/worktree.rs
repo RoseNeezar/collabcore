@@ -12,6 +12,11 @@ const NET_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FILES: usize = 300;
 const MAX_PATH: usize = 300;
 
+/// "host/owner/repo#N" -> the head and base commits a PR's files were last diffed at, and those files.
+/// An unchanged PR costs one ls-remote: no cat-file, fetch or diff.
+static PR_FILES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (String, String, Vec<String>)>>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// Runs one read-only git command in `dir`. None on error, non-zero exit or timeout.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     git_for(dir, args, TIMEOUT)
@@ -118,10 +123,19 @@ pub fn pr_files(dir: &Path, url: &str, base_branch: Option<&str>) -> Option<Vec<
     let listed = git_for(dir, &["ls-remote", &source, &head_ref, &base_ref], NET_TIMEOUT)?;
     let oid = |r: &str| listed.lines().find_map(|l| l.split_once('\t').filter(|(_, name)| *name == r).map(|(o, _)| o.to_string()));
     let (head, base) = (oid(&head_ref)?, oid(&base_ref)?);
+    let key = format!("{want}#{number}");
+    if let Some((h, b, files)) = PR_FILES.lock().ok()?.get(&key)
+        && *h == head
+        && *b == base
+    {
+        return Some(files.clone());
+    }
     let have = |o: &str| git(dir, &["cat-file", "-e", &format!("{o}^{{commit}}")]).is_some();
     if !have(&head) || !have(&base) {
         git_for(dir, &["fetch", "--quiet", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", &source, &head_ref, &base_ref], NET_TIMEOUT)?;
     }
     let diff = git(dir, &["diff", "--name-only", &format!("{base}...{head}")])?;
-    Some(diff.lines().map(str::trim).filter(|f| !f.is_empty() && f.chars().count() <= MAX_PATH).take(MAX_FILES).map(String::from).collect())
+    let files: Vec<String> = diff.lines().map(str::trim).filter(|f| !f.is_empty() && f.chars().count() <= MAX_PATH).take(MAX_FILES).map(String::from).collect();
+    PR_FILES.lock().ok()?.insert(key, (head, base, files.clone()));
+    Some(files)
 }

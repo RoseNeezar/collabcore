@@ -546,6 +546,8 @@ function parseOp(v: unknown): Op | null {
       return v.project === null || isObject(v.project) ? (v as Op) : null;
     case "board.owner":
       return isId(v.to) ? (v as Op) : null;
+    case "member.reset":
+      return isId(v.id) ? (v as Op) : null;
     case "map.put":
       return isObject(v.map) && isId(v.map.id) ? (v as Op) : null;
     case "map.items":
@@ -795,6 +797,9 @@ function refusal(board: Board, op: Op, by: MemberId): string | null {
     case "board.owner":
       if (by !== board.ownerId) return "only the board owner may hand over the board";
       return no(has(board.members, op.to), "new owner is not a member");
+    case "member.reset":
+      if (by !== board.ownerId) return "only the board owner may reset a member's identity";
+      return no(has(board.members, op.id), "not a member");
     case "map.put": {
       const m = op.map as unknown as Record<string, unknown>;
       const bad = mapError(m, by);
@@ -1925,6 +1930,12 @@ export class BoardRoom extends DurableObject<Env> {
             });
             return;
           }
+        }
+        if (opToApply.op === "member.reset") {
+          // The binding lives in meta, not in the board: drop it so the member's next hello binds its new secret.
+          this.ctx.storage.sql.exec("DELETE FROM meta WHERE key = ?", `memberSecret:${opToApply.id}`);
+          this.broadcast({ t: "op", op: opToApply, by: joinedId });
+          return;
         }
         const prevContexts = this.board.contexts;
         const prevBoard = this.board;

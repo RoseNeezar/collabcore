@@ -1093,6 +1093,32 @@ async function main() {
     JSON.stringify({ wrongSecret, noSecret }),
   );
 
+  // 9w-r. A member who lost their member secret: only the board owner may reset the binding; the next hello binds the new secret.
+  const lost = { id: "v3-lost", name: "Lou", color: "#555555" };
+  const lostOld = await join(v3.id, v3.secret, lost);
+  lostOld.ws.close();
+  await lostOld.waitClosed();
+  const newSecret = memberSecret("v3-lost-new-install");
+  const beforeReset = await impostorHello(lost, newSecret);
+  op(VX, { op: "member.reset", id: lost.id });
+  const nonOwnerReset = await refusedOn(VX, "member.reset", lost.id);
+  const stillRefused = await impostorHello(lost, newSecret);
+  op(VO, { op: "member.reset", id: lost.id });
+  const resetSeen = await VC.waitFor((m) => m.t === "op" && m.op.op === "member.reset" && m.op.id === lost.id, "member.reset broadcast").catch(() => null);
+  const lostNew = connect(v3.id, v3.secret);
+  await lostNew.opened;
+  lostNew.send({ t: "hello", member: lost, protocolVersion: PROTOCOL_VERSION, secret: newSecret });
+  const rebound = await lostNew.waitFor((m) => m.t === "snapshot", "snapshot after reset").catch(() => null);
+  lostNew.ws.close();
+  await lostNew.waitClosed();
+  const oldAfter = await impostorHello(lost, memberSecret(lost.id));
+  check(
+    "9w-r owner resets a member's identity (non-owner refused); the next hello binds the new secret and the old secret is then refused",
+    !!beforeReset.refused && !!stillRefused.refused && /only the board owner/.test(nonOwnerReset.reason) && !!resetSeen && !!rebound &&
+      /another install/.test(oldAfter.refused?.reason ?? "") && oldAfter.closed?.code === 4403 && !oldAfter.snapshot,
+    JSON.stringify({ beforeReset, stillRefused, nonOwnerReset, resetSeen: !!resetSeen, rebound: !!rebound, oldAfter }),
+  );
+
   // Phase 0: a member who is not creator, assignee or board owner cannot close, launch (t3) or delete others' cards.
   const refusedCount = (c, name, id) => c.messages.filter((m) => m.t === "refused" && m.op === name && m.id === id).length;
   const patchBefore = refusedCount(VX, "card.patch", "v3-fe");
