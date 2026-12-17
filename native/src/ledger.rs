@@ -1065,13 +1065,16 @@ fn apply_links(out: &Value, board: &Board, job: &CheckJob, model: &str, fresh: &
     let answer_of = |m: &Msg, att: Option<&Att>, quote: Option<&str>, why: &str, sure: bool, left: &str, crops: &mut Vec<(String, Vec<u8>)>| {
         let mut p = m.proof();
         let q = quote.map(str::trim).filter(|q| !q.is_empty());
-        if let Some(q) = q.filter(|q| p.quote.contains(*q)) {
+        let in_body = q.is_some_and(|q| p.quote.contains(q));
+        if let Some(q) = q.filter(|_| in_body) {
             p.quote = q.to_string();
         }
-        // Which attachment: the one the agent named, else the one whose text holds the quoted answer, else the first read.
+        // Which attachment: the one the agent named, else the one whose text holds the quoted answer, else (when the
+        // answer is not in the body) the first one read.
         let att = att
             .or_else(|| q.and_then(|q| m.atts.iter().find(|a| a.reading.as_ref().is_some_and(|r| squash(&r.text).contains(&squash(q))))))
-            .or_else(|| m.atts.iter().find(|a| a.reading.is_some()));
+            .or_else(|| m.atts.iter().find(|a| a.reading.is_some()).filter(|_| !in_body));
+        p.attachment = None;
         if let Some(a) = att {
             p.attachment = a.reading.clone();
             if let Some(png) = a.is_image().then(|| image_png(&a.path)).flatten() {
