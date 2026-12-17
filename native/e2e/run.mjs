@@ -3660,13 +3660,14 @@ try {
     check(await S.exists(`fy-notices-${be}`), "phase 3: For you shows the new-notice count with must review");
     await select(S, be);
     await snap(S, "inbox", "must-review-inbox.png");
-    await S.click(`notice-skip-${mr.id}`);
-    s = await S.until((x) => x.skipConfirm === mr.id, 5000, "skip asks to confirm");
-    check(notices(s, be).find((n) => n.id === mr.id).state === "new" && (await S.exists(`notice-skip-confirm-${mr.id}`)), "phase 3: Skip on a must-review notice asks to confirm first");
-    await S.click(`notice-skip-confirm-${mr.id}`);
-    s = await S.until((x) => notices(x, be).find((n) => n.id === mr.id)?.state === "skipped" && !cardOf(x, be).mustReview, 10000, "must review skipped");
+    check((await S.exists(`notice-${mr.id}`)) && !(await S.exists(`notice-skip-${mr.id}`)), "must-review gate: the inbox offers no Skip on a must-review notice");
+    check(await S.exists("done-blocked"), "must-review gate: the branch's Mark done is blocked and says why");
+    await snap(S, "done-blocked", "must-review-done-blocked.png");
+    await S.click("mark-done");
+    s = await S.state();
+    check(s.finishing !== be && cardOf(s, be).status !== "Done" && notices(s, be).find((n) => n.id === mr.id).state === "new", "must-review gate: Mark done does nothing while the notice waits");
     await S.click("view-map");
-    check(!(await S.exists(`badge-must-${be}`)), "phase 3: the must-review badge goes once the notice is skipped");
+    check(await S.exists(`badge-must-${be}`), "must-review gate: the must-review badge stays until the notice is pulled");
     s = await S.until((x) => x.decisions.some((d) => d.id === d1.id), 10000, "S has the decision");
     await S.click("view-decisions");
     check((await S.exists(`decision-${d1.id}`)) && s.decisions.find((d) => d.id === d1.id).byName === "Rae" && s.decisions.find((d) => d.id === d1.id).why === d1.why, "phase 3: the decision log shows who decided and why, in both apps");
@@ -3698,6 +3699,23 @@ try {
     check(s.lastRefused.reason === "proposal is not open" && s.toast === "The board refused that: proposal is not open", `phase 3: a decision someone else already made comes back as the board's refusal toast ("${s.toast}")`);
     r = await R.until((x) => notices(x, fe).filter((n) => n.kind === "must-review").length === 2 && notices(x, be).filter((n) => n.kind === "must-review").length === 2, 10000, "second must review");
     check([docs, research, root].every((id) => !notices(r, id).some((n) => n.kind === "must-review")), "phase 3: approving the room-made proposal sends must review to the branches whose scope holds the page");
+
+    console.log("scenario 13: must review blocks done until the builder pulls it");
+    await select(R, fe);
+    check((await R.exists("done-blocked")) && cardOf(r, fe).mustReview, "must-review gate: Rae's branch with two new must-review notices cannot be marked done");
+    for (const n of notices(r, fe).filter((x) => x.kind === "must-review")) {
+      check(!(await R.exists(`notice-skip-${n.id}`)), `must-review gate: no Skip on must-review notice ${n.id}`);
+      await R.click(`notice-pull-${n.id}`);
+      await R.until((x) => notices(x, fe).find((y) => y.id === n.id)?.state === "pulled", 30000, "must review pulled");
+      if (cardOf(await R.state(), fe).mustReview) check(await R.exists("done-blocked"), "must-review gate: still blocked while one must-review notice waits");
+    }
+    r = await R.until((x) => !cardOf(x, fe).mustReview, 10000, "no must review waits");
+    check((await threadText(dataR, feThread)).includes("Must review from the board"), "must-review gate: Pull sends the must-review notice into the branch's thread");
+    check(!(await R.exists("done-blocked")), "must-review gate: once pulled, the reason goes");
+    await R.click("mark-done");
+    await R.until((x) => x.finishing === fe, 5000, "Mark done opens once the notices are pulled");
+    await R.click("done-cancel");
+    check(true, "must-review gate: Mark done opens once every must-review notice is pulled");
 
     console.log("scenario 13: a decision logged by hand");
     await S.click("view-decisions");
@@ -4606,6 +4624,176 @@ try {
     const all = [...l.questions.jobThreads, ...l.contextMaps.jobThreads];
     const archivedErr = await waitFor(async () => ((await provedArchived(all)) === null ? "ok" : null), 30000, "helper threads archived").catch(async () => provedArchived(all));
     check(archivedErr === "ok", `ledger: all ${all.length} helper threads are archived (${l.contextMaps.jobThreads.length} for the maps, ${l.questions.jobThreads.length} for the questions) (${archivedErr})`);
+  }
+
+  // ---- Scenario 17 (handoff): PR files read with git from the PR's repo, collision notices in both inboxes, and the
+  // shared spec resent to threads that launched with an older version. Pia (P) leads alone with T3 Code. Two real
+  // threads; the test build stands in for their linked PRs (COLLABCORE_TEST_PRS: thread id -> T3 Code PR entries) and
+  // their worktrees (COLLABCORE_TEST_WORKTREES). The PR repo is a local bare repo at a ".../github.com/acme/shop.git"
+  // path that holds GitHub-style refs/pull/N/head refs. REAL_PR=owner/repo#N@base adds a read of a real public GitHub PR.
+  if (runs(17)) {
+    const shots = SHOTS ? path.join(SHOTS, "handoff") : null;
+    const dataP = path.join(tmp, "h-pia");
+    extraDirs.push(dataP);
+    const worktreesFile = path.join(tmp, "h-worktrees.json");
+    const prsFile = path.join(tmp, "h-prs.json");
+    writeFileSync(worktreesFile, "{}");
+    writeFileSync(prsFile, "{}");
+    const P = new App("P", dataP, { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_TEST_WORKTREES: worktreesFile, COLLABCORE_TEST_PRS: prsFile });
+    apps.push(P);
+    P.start();
+    const cardOf = (s, id) => s.cards.find((c) => c.id === id);
+    const select = async (id) => {
+      await P.click(`rail-${id}`);
+      await P.until((s) => s.selected === id, 5000, `${id} selected`);
+    };
+    const snap = async (id, file) => {
+      if (id) await P.reveal(id);
+      await P.snapTo(shots, file, true);
+    };
+    const pToken = () => JSON.parse(readFileSync(path.join(dataP, "auth.json"), "utf8")).tokens.access_token;
+    const threadText = async (threadId) => JSON.stringify((await mcp(pToken(), "t3_thread_read", { threadId, limit: 50 }))?.result?.structuredContent?.items ?? []);
+    const git = (dir, ...args) => execFileSync("git", ["-C", dir, "-c", "user.name=e2e", "-c", "user.email=e2e@example.com", ...args], { encoding: "utf8" });
+    const put = (dir, file, text) => {
+      mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      writeFileSync(path.join(dir, file), text);
+    };
+
+    console.log("scenario 17 setup: a PR repo with two open PRs that both change src/price.ts");
+    const seed = path.join(tmp, "h-seed");
+    mkdirSync(seed);
+    git(seed, "init", "-q", "-b", "main");
+    for (const f of ["src/price.ts", "src/cart.ts", "src/checkout.ts", "README.md"]) put(seed, f, "base\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-q", "-m", "base");
+    const branch = (name, files) => {
+      git(seed, "checkout", "-q", "-b", name, "main");
+      for (const f of files) put(seed, f, `${name}\n`);
+      git(seed, "add", ".");
+      git(seed, "commit", "-q", "-m", name);
+    };
+    branch("cart-pr", ["src/price.ts", "src/cart.ts"]);
+    branch("checkout-pr", ["src/price.ts", "src/checkout.ts"]);
+    git(seed, "checkout", "-q", "main");
+    put(seed, "docs/later.md", "main moved on\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-q", "-m", "main moves on after both branches");
+    const bare = path.join(tmp, "h-host", "github.com", "acme", "shop.git");
+    mkdirSync(bare, { recursive: true });
+    git(bare, "init", "-q", "--bare", "-b", "main");
+    git(seed, "push", "-q", bare, "main", "cart-pr:refs/pull/7/head", "checkout-pr:refs/pull/8/head");
+    const clone = (name) => {
+      const dir = path.join(tmp, name);
+      execFileSync("git", ["clone", "-q", bare, dir]);
+      return dir;
+    };
+    const cartDir = clone("h-cart");
+    const checkoutDir = clone("h-checkout");
+
+    await P.until((s) => s.screen === "name", 20000, "first run");
+    await P.type("in-name", "Pia");
+    await P.click("continue");
+    await P.until((s) => s.screen === "pick", 5000, "pick a board");
+    await P.type("in-board", `Handoff board ${TAG}`);
+    await P.click("create-board");
+    await P.until((s) => s.screen === "board" && s.live, 20000, "board open");
+    await connectT3(P);
+    const root = await newCard(P, "Shop", "Sell things");
+    await P.click("spec-edit");
+    await P.type("in-spec", "Prices are integers in cents.");
+    await P.click("spec-save");
+    await P.until((s) => cardOf(s, root)?.spec?.version === 1, 10000, "spec v1");
+    const cart = await newCard(P, "Cart", "Reply with the single word OK.", { parent: root });
+    const checkout = await newCard(P, "Checkout", "Reply with the single word OK.", { parent: root });
+    writeFileSync(worktreesFile, JSON.stringify({ [cart]: cartDir, [checkout]: checkoutDir }));
+    const launchOn = async (cardId) => {
+      await select(cardId);
+      await P.click("pick-project");
+      await P.click(`project-opt-${(await P.state()).projects.indexOf("No project")}`);
+      await P.click("pick-model");
+      await P.click(`model-opt-${(await P.state()).modelKeys.indexOf(MODEL)}`);
+      await P.click("launch");
+      const x = await P.until((y) => cardOf(y, cardId)?.threadId, 30000, `${cardId} launched`);
+      const threadId = cardOf(x, cardId).threadId;
+      extraThreadsToArchive.push({ dataDir: dataP, threadId });
+      return threadId;
+    };
+    const cartThread = await launchOn(cart);
+    const checkoutThread = await launchOn(checkout);
+    let p = await P.until((s) => cardOf(s, cart)?.specSent === 1 && cardOf(s, checkout)?.specSent === 1, 10000, "spec version recorded at launch");
+    check(cardOf(p, cart).specBehind === null && cardOf(p, root).specSent === null, "spec: each launched thread records the spec version it got (v1); the unlaunched root records none");
+
+    console.log("scenario 17: real PR files, read with git from the PR's repo");
+    const pr = (number, state, title) => ({ host: "github.com", repository: "acme/shop", number, url: `https://github.com/acme/shop/pull/${number}`, state, title, baseBranch: "main" });
+    const prs = { [cartThread]: [pr(7, "open", "Cart prices")], [checkoutThread]: [pr(8, "open", "Checkout prices")] };
+    writeFileSync(prsFile, JSON.stringify(prs));
+    p = await P.until((s) => cardOf(s, cart)?.prFiles[0]?.files.length > 0 && cardOf(s, checkout)?.prFiles[0]?.files.length > 0, 120000, "PR files read");
+    check(
+      JSON.stringify(cardOf(p, cart).prFiles[0].files) === '["src/cart.ts","src/price.ts"]' && JSON.stringify(cardOf(p, checkout).prFiles[0].files) === '["src/checkout.ts","src/price.ts"]',
+      `PR files: each open PR's changed files come from its repo, base...head, without main's later commit (${JSON.stringify([cardOf(p, cart).prFiles, cardOf(p, checkout).prFiles])})`,
+    );
+    check(cardOf(p, cart).files.length === 0 && cardOf(p, checkout).files.length === 0, "PR files: the worktrees sit on main with no local change, so only the PR files can make a collision");
+    check(git(cartDir, "for-each-ref", "refs/pull").trim() === "" && !existsSync(path.join(cartDir, ".git", "FETCH_HEAD")), "PR files: the fetch adds objects only (no refs/pull ref and no FETCH_HEAD in the worktree)");
+
+    console.log("scenario 17: both cards warn, in the panel and as an inbox notice");
+    p = await P.until((s) => cardOf(s, cart)?.collisions.length === 1 && cardOf(s, checkout)?.collisions.length === 1, 30000, "collision from PR files");
+    check(
+      cardOf(p, cart).collisions[0].with === "Checkout" && cardOf(p, checkout).collisions[0].with === "Cart" && cardOf(p, cart).collisions[0].files.join() === "src/price.ts" && cardOf(p, checkout).collisions[0].files.join() === "src/price.ts",
+      "collision: two open PRs that change src/price.ts warn on both cards, each naming the other branch and the shared file",
+    );
+    for (const id of [cart, checkout]) {
+      await select(id);
+      check((await P.exists("notice-collision-0")) && (await P.exists("collision-0")), `collision: ${id === cart ? "Cart" : "Checkout"} shows the warning in its panel and as a notice in its inbox`);
+    }
+    await snap("notice-collision-0", "collision-inbox.png");
+    await P.click("view-map");
+    await snap(null, "collision-map.png");
+
+    prs[checkoutThread] = [pr(8, "merged", "Checkout prices")];
+    writeFileSync(prsFile, JSON.stringify(prs));
+    p = await P.until((s) => cardOf(s, cart)?.collisions.length === 0 && cardOf(s, checkout)?.collisions.length === 0, 60000, "collision clears after the merge");
+    await select(cart);
+    check(!(await P.exists("notice-collision-0")) && !(await P.exists("collision-0")) && cardOf(p, checkout).prFiles[0].state === "merged", "collision: the warning and the inbox notice clear once one PR merges");
+
+    if (process.env.REAL_PR) {
+      const m = /^([^/#]+)\/([^#]+)#(\d+)@(.+)$/.exec(process.env.REAL_PR);
+      check(!!m, `REAL_PR is owner/repo#N@base (${process.env.REAL_PR})`);
+      const [, owner, repo, num, base] = m;
+      const empty = path.join(tmp, "h-real");
+      mkdirSync(empty);
+      git(empty, "init", "-q");
+      writeFileSync(worktreesFile, JSON.stringify({ [cart]: cartDir, [checkout]: empty }));
+      prs[checkoutThread] = [{ host: "github.com", repository: `${owner}/${repo}`, number: Number(num), url: `https://github.com/${owner}/${repo}/pull/${num}`, state: "open", title: "real", baseBranch: base }];
+      writeFileSync(prsFile, JSON.stringify(prs));
+      const want = (await (await fetch(`https://api.github.com/repos/${owner}/${repo}/pulls/${num}/files?per_page=100`)).json()).map((f) => f.filename).sort();
+      p = await P.until((s) => cardOf(s, checkout)?.prFiles[0]?.number === Number(num) && cardOf(s, checkout).prFiles[0].files.length > 0, 120000, "real PR files");
+      check(JSON.stringify(cardOf(p, checkout).prFiles[0].files) === JSON.stringify(want), `real PR: ${owner}/${repo}#${num} files read with git match GitHub's file list (${JSON.stringify(want)})`);
+      prs[checkoutThread] = [pr(8, "merged", "Checkout prices")];
+      writeFileSync(prsFile, JSON.stringify(prs));
+    }
+
+    console.log("scenario 17: a new spec version, Resend into the thread");
+    await select(root);
+    await P.click("spec-edit");
+    await P.type("in-spec", "Prices are integers in cents. Totals round half up.");
+    await P.click("spec-save");
+    p = await P.until((s) => cardOf(s, root)?.spec?.version === 2 && cardOf(s, cart)?.specBehind === 2 && cardOf(s, checkout)?.specBehind === 2, 10000, "spec v2, both threads behind");
+    check(cardOf(p, root).specBehind === null, "spec: both launched branches are behind on v2; the unlaunched root gets no notice");
+    await P.click("view-map");
+    check((await P.exists(`badge-spec-${cart}`)) && (await P.exists(`badge-spec-${checkout}`)), "spec: the map shows 'Spec changed to v2' on both launched cards");
+    await select(cart);
+    check((await P.exists(`notice-spec-${cart}`)) && (await P.exists(`spec-resend-${cart}`)), "spec: the card's inbox has the 'Spec changed to v2' notice with Resend");
+    await snap(`notice-spec-${cart}`, "spec-changed-inbox.png");
+    await P.click(`spec-resend-${cart}`);
+    p = await P.until((s) => cardOf(s, cart)?.specSent === 2 && cardOf(s, cart).specBehind === null, 30000, "spec resent");
+    const sent = await waitFor(async () => {
+      const t = await threadText(cartThread);
+      return t.includes("Shared spec changed to v2") && t.includes("Totals round half up.") ? t : null;
+    }, 30000, "the new spec in the thread");
+    check(!!sent, "spec: Resend sends the new spec into the card's T3 Code thread and records v2");
+    check(!(await P.exists(`notice-spec-${cart}`)) && cardOf(p, checkout).specBehind === 2, "spec: the notice goes on the resent card; the other card still has its notice until its builder resends");
+    await select(checkout);
+    check(await P.exists(`notice-spec-${checkout}`), "spec: the card not yet resent still shows the notice");
   }
 
   console.log(`\nPASS: ${checks} checks`);
