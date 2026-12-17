@@ -3,6 +3,7 @@ import {
   PROTOCOL_VERSION,
   addHistory,
   applyOp,
+  mustReviewWaits,
   sourceOfUrl,
   validParent,
   type Board,
@@ -94,7 +95,7 @@ const SIGNAL_REJECT_KEYS = new Set(["kind", "reason"]);
 const PR_KEYS = new Set(["number", "url", "title", "state", "review", "files"]);
 const LATEST_KEYS = new Set(["text", "at"]);
 const FACTS_KEYS = new Set(["run", "pendingRequests", "pullRequests", "latest", "seenAt", "files"]);
-const T3_KEYS = new Set(["environmentId", "threadId"]);
+const T3_KEYS = new Set(["environmentId", "threadId", "specVersion"]);
 const CLOSED_KEYS = new Set(["as", "reason", "summary", "by", "at"]);
 const THREAD_KEYS = new Set(["id", "kind", "x", "y", "updatedAt", "ownerId", "parentId", "title", "goal", "t3", "facts", "closed", "assigneeId", "spec", "scope"]);
 const SPEC_KEYS = new Set(["text", "version", "by", "at"]);
@@ -268,7 +269,13 @@ function isThreadFacts(v: unknown): boolean {
 }
 
 function isT3Ref(v: unknown): boolean {
-  return isObject(v) && onlyKeys(v, T3_KEYS) && isId(v.environmentId) && isId(v.threadId);
+  return (
+    isObject(v) &&
+    onlyKeys(v, T3_KEYS) &&
+    isId(v.environmentId) &&
+    isId(v.threadId) &&
+    (v.specVersion === undefined || (Number.isSafeInteger(v.specVersion) && (v.specVersion as number) >= 0))
+  );
 }
 
 function isClosed(v: unknown): boolean {
@@ -337,6 +344,9 @@ function patchRefusal(board: Board, card: Card, patch: Record<string, unknown>, 
     return "assignee is not a member";
   }
   if (card.kind === "thread" && has(patch, "parentId") && !validParent(board, card.id, patch.parentId as CardId | null)) return "invalid parent";
+  if (card.kind === "thread" && isObject(patch.closed) && patch.closed.as === "done" && mustReviewWaits(board, card.id)) {
+    return "a must-review notice waits: pull it into the thread before marking done";
+  }
   return null;
 }
 
@@ -846,6 +856,7 @@ function refusal(board: Board, op: Op, by: MemberId): string | null {
     }
     case "notice.state": {
       if (!has(board.notices, op.id)) return "no such notice";
+      if (op.state === "skipped" && board.notices[op.id].kind === "must-review") return "a must-review notice is pulled into the thread, not skipped";
       const card = threadOf(board, board.notices[op.id].to);
       return no(card !== null && isDriver(card, by), "only the driver or creator of the card may change this notice");
     }

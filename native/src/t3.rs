@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -496,6 +496,8 @@ struct Read {
     latest: Option<Latest>,
     pending: u64,
     prs: Vec<PullRequest>,
+    /// PR url -> its base branch, when T3 Code knows it.
+    bases: HashMap<String, String>,
     /// From the thread detail: the thread's own branch and worktree, when it has them.
     branch: Option<String>,
     worktree: Option<String>,
@@ -507,6 +509,13 @@ struct FilesRead {
     dir: PathBuf,
     run: String,
     branch: String,
+    files: Vec<String>,
+}
+
+/// The files of one open PR, and when they were read (and against which thread read).
+struct PrFilesRead {
+    at: Instant,
+    key: String,
     files: Vec<String>,
 }
 
@@ -524,6 +533,8 @@ pub struct Bridge {
     roots_at: Option<Instant>,
     /// Card id -> its last local git read.
     files: HashMap<String, FilesRead>,
+    /// PR url -> its last file read.
+    pr_files: HashMap<String, PrFilesRead>,
     /// Thread id -> "archived" or "deleted", for attached threads that left T3 Code's list.
     pub gone: HashMap<String, &'static str>,
     /// How long the last full thread list took, in milliseconds.
@@ -586,7 +597,11 @@ impl Bridge {
             };
             self.gone.remove(&r.thread_id);
             let mut facts = self.facts_for(t3, &thread)?;
-            facts.files = self.files_for(t3, &card.id, &thread);
+            let dir = self.dir_for(t3, &card.id, &thread);
+            facts.files = dir.as_ref().map(|d| self.files_for(&card.id, &thread, d)).unwrap_or_default();
+            if let Some(d) = &dir {
+                self.fill_pr_files(&thread.thread_id, d, &mut facts.pull_requests);
+            }
             let due = match &card.facts {
                 None => true,
                 Some(prev) => {
@@ -604,12 +619,24 @@ impl Bridge {
 
     /// Reads the thread (and its PRs, merged ones included) only when the list shows it changed.
     fn facts_for(&mut self, t3: &T3, thread: &Listed) -> Result<ThreadFacts, T3Error> {
-        let key = format!("{}|{}|{}", thread.updated_at, thread.pull_request_count.unwrap_or(0), thread.open_pull_request_count.unwrap_or(0));
+        let test = test_prs(&thread.thread_id);
+        let key = format!(
+            "{}|{}|{}|{}",
+            thread.updated_at,
+            thread.pull_request_count.unwrap_or(0),
+            thread.open_pull_request_count.unwrap_or(0),
+            test.as_ref().map(Value::to_string).unwrap_or_default()
+        );
         if self.reads.get(&thread.thread_id).map(|r| &r.key) != Some(&key) {
             let r = t3.call("t3_thread_read", json!({"threadId": thread.thread_id}))?;
             let mut prs = Vec::new();
-            if thread.pull_request_count.unwrap_or(0) > 0 {
-                let p = t3.call("list_thread_pull_requests", json!({"threadId": thread.thread_id}))?;
+            let mut bases = HashMap::new();
+            let listed = match test {
+                Some(v) => Some(json!({ "pullRequests": v })),
+                None if thread.pull_request_count.unwrap_or(0) > 0 => Some(t3.call("list_thread_pull_requests", json!({"threadId": thread.thread_id}))?),
+                None => None,
+            };
+            if let Some(p) = listed {
                 for x in p["pullRequests"].as_array().into_iter().flatten().take(MAX_PRS) {
                     let Some(url) = x["url"].as_str().filter(|u| is_https_url(u)) else { continue };
                     let state = match x["state"].as_str() {
@@ -618,6 +645,9 @@ impl Bridge {
                         _ => PrState::Open,
                     };
                     let number = x["number"].as_u64().unwrap_or(0);
+                    if let Some(b) = x["baseBranch"].as_str().filter(|b| !b.trim().is_empty()) {
+                        bases.insert(url.to_string(), b.to_string());
+                    }
                     prs.push(PullRequest {
                         number,
                         url: url.into(),
@@ -630,22 +660,21 @@ impl Bridge {
             }
             let items = r["items"].as_array().cloned().unwrap_or_default();
             let text = |k: &str| r["thread"][k].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
-            let read = Read { key, latest: latest_of(&items), pending: r["thread"]["pendingRequestCount"].as_u64().unwrap_or(0), prs, branch: text("branch"), worktree: text("worktreePath") };
+            let read = Read { key, latest: latest_of(&items), pending: r["thread"]["pendingRequestCount"].as_u64().unwrap_or(0), prs, bases, branch: text("branch"), worktree: text("worktreePath") };
             self.reads.insert(thread.thread_id.clone(), read);
         }
         let read = &self.reads[&thread.thread_id];
         Ok(ThreadFacts { run: run_of(&thread.status), pending_requests: read.pending, pull_requests: read.prs.clone(), latest: read.latest.clone(), seen_at: now_iso(), files: vec![] })
     }
 
-    /// Files the card's branch changed, read with local git in the thread's worktree (else the project's root).
+    /// The folder git reads for a card: the thread's worktree, else the project's root.
     /// The test build may point a card at a folder instead (`COLLABCORE_TEST_WORKTREES`, a JSON file of card id -> path).
-    fn files_for(&mut self, t3: &T3, card_id: &str, thread: &Listed) -> Vec<String> {
-        let Some(read) = self.reads.get(&thread.thread_id) else { return vec![] };
-        let (thread_branch, worktree) = (read.branch.clone(), read.worktree.clone());
-        let dir = match test_worktree(card_id).or_else(|| worktree.map(PathBuf::from)) {
-            Some(d) => d,
+    fn dir_for(&mut self, t3: &T3, card_id: &str, thread: &Listed) -> Option<PathBuf> {
+        let worktree = self.reads.get(&thread.thread_id)?.worktree.clone();
+        match test_worktree(card_id).or_else(|| worktree.map(PathBuf::from)) {
+            Some(d) => Some(d),
             None => {
-                let Some(project) = thread.project_id.clone() else { return vec![] };
+                let project = thread.project_id.clone()?;
                 if !self.roots.contains_key(&project) && self.roots_at.is_none_or(|t| t.elapsed() >= FILES_STALE) {
                     self.roots_at = Some(Instant::now());
                     if let Ok(p) = t3.call("t3_project_list", json!({"limit": 100})) {
@@ -656,11 +685,16 @@ impl Bridge {
                         }
                     }
                 }
-                let Some(root) = self.roots.get(&project) else { return vec![] };
-                PathBuf::from(root)
+                self.roots.get(&project).map(PathBuf::from)
             }
-        };
-        let branch = format!("{}|{}", thread_branch.unwrap_or_default(), crate::worktree::head_of(&dir).unwrap_or_default());
+        }
+    }
+
+    /// Files the card's branch changed, read with local git in `dir`.
+    fn files_for(&mut self, card_id: &str, thread: &Listed, dir: &Path) -> Vec<String> {
+        let Some(read) = self.reads.get(&thread.thread_id) else { return vec![] };
+        let dir = dir.to_path_buf();
+        let branch = format!("{}|{}", read.branch.clone().unwrap_or_default(), crate::worktree::head_of(&dir).unwrap_or_default());
         if let Some(prev) = self.files.get(card_id) {
             let age = prev.at.elapsed();
             let changed = prev.run != thread.status || prev.branch != branch || prev.dir != dir;
@@ -671,6 +705,40 @@ impl Bridge {
         let files = crate::worktree::changed_files(&dir).unwrap_or_default();
         self.files.insert(card_id.into(), FilesRead { at: Instant::now(), dir, run: thread.status.clone(), branch, files: files.clone() });
         files
+    }
+
+    /// The changed files of each open PR, read from its repo with git (`worktree::pr_files`) in `dir`.
+    /// A PR is read again when the thread read changed (after `FILES_MIN`) or `FILES_STALE` passed; a failed read keeps
+    /// the last files. Merged and closed PRs keep the files last read and are not read again.
+    fn fill_pr_files(&mut self, thread_id: &str, dir: &Path, prs: &mut [PullRequest]) {
+        let Some(read) = self.reads.get(thread_id) else { return };
+        for pr in prs.iter_mut() {
+            let prev = self.pr_files.get(&pr.url);
+            let due = pr.state == PrState::Open
+                && prev.is_none_or(|p| p.at.elapsed() >= FILES_STALE || (p.key != read.key && p.at.elapsed() >= FILES_MIN));
+            if due {
+                let files = crate::worktree::pr_files(dir, &pr.url, read.bases.get(&pr.url).map(String::as_str));
+                let files = files.or_else(|| prev.map(|p| p.files.clone())).unwrap_or_default();
+                self.pr_files.insert(pr.url.clone(), PrFilesRead { at: Instant::now(), key: read.key.clone(), files });
+            }
+            pr.files = self.pr_files.get(&pr.url).map(|p| p.files.clone()).unwrap_or_default();
+        }
+    }
+}
+
+/// Test build only: a thread id -> PR list (T3 Code's list_thread_pull_requests entries) that stands in for the
+/// thread's linked PRs (`COLLABCORE_TEST_PRS`, a JSON file). The files are still read from the PR's repo with git.
+fn test_prs(thread_id: &str) -> Option<Value> {
+    #[cfg(feature = "automation")]
+    {
+        let file = std::env::var("COLLABCORE_TEST_PRS").ok()?;
+        let map: Value = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+        map.get(thread_id).filter(|v| v.is_array()).cloned()
+    }
+    #[cfg(not(feature = "automation"))]
+    {
+        let _ = thread_id;
+        None
     }
 }
 
@@ -735,7 +803,7 @@ pub fn launch(t3: &T3, card_id: &str, project_id: &str, title: &str, message: &s
             .ok_or(T3Error::Failed("T3 Code started the thread but didn't say where it lives".into()))?,
     };
     let facts = ThreadFacts { run: run_of(r["status"].as_str().unwrap_or("idle")), pending_requests: 0, pull_requests: vec![], latest: None, seen_at: now_iso(), files: vec![] };
-    Ok((T3Ref { environment_id, thread_id }, facts))
+    Ok((T3Ref { environment_id, thread_id, spec_version: None }, facts))
 }
 
 /// One MCP server configured on T3 Code for agents (read-only via `t3_mcp_servers_read`).

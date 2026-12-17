@@ -29,8 +29,6 @@ pub struct ProposalsUi {
     pub replying: Option<String>,
     /// Proposal whose "why" box is open, and the outcome it will send. It stays open until sent or cancelled.
     pub resolving: Option<(String, ProposalState)>,
-    /// Must-review notice whose Skip waits for a confirm click.
-    pub skip_confirm: Option<String>,
     /// The Decisions view's "log a decision" form.
     pub logging: bool,
     /// Context items ticked as results in the open finish step.
@@ -366,17 +364,6 @@ impl CollabCore {
         self.patch(&card_id, json!({ "scope": scope, "updatedAt": t3::now_iso() }), cx);
     }
 
-    /// Skip on a must-review notice asks once more before it goes.
-    pub fn ask_skip(&mut self, id: String, cx: &mut Context<Self>) {
-        let strong = self.board.as_ref().and_then(|b| b.notices.get(&id)).is_some_and(|n| n.kind == NoticeKind::MustReview);
-        if strong && self.props.skip_confirm.as_deref() != Some(id.as_str()) {
-            self.props.skip_confirm = Some(id);
-            return cx.notify();
-        }
-        self.props.skip_confirm = None;
-        self.skip_notice(id, cx);
-    }
-
     pub fn toggle_result(&mut self, ctx_id: String, cx: &mut Context<Self>) {
         if !self.props.results.remove(&ctx_id) {
             self.props.results.insert(ctx_id);
@@ -462,7 +449,6 @@ impl CollabCore {
             "proposalPick": self.props.pick.as_ref().map(|p| format!("{p:?}")),
             "replying": self.props.replying,
             "resolving": self.props.resolving.as_ref().map(|(id, _)| id),
-            "skipConfirm": self.props.skip_confirm,
             "loggingDecision": self.props.logging,
             "finishResults": self.props.results,
         })

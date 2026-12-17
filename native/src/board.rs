@@ -285,6 +285,9 @@ pub struct ThreadFacts {
 pub struct T3Ref {
     pub environment_id: String,
     pub thread_id: String,
+    /// The shared spec version the thread has. None: not tracked (attached or old data).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_version: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1218,6 +1221,11 @@ fn valid_parent(board: &Board, card_id: &str, parent_id: Option<&str>) -> bool {
 }
 
 /// The one place board state changes, mirroring applyOp in board.ts.
+/// A must-review notice nobody pulled yet: the card may not be marked done, and the notice may not be skipped (board.ts).
+pub fn must_review_waits(board: &Board, card_id: &str) -> bool {
+    board.notices.values().any(|n| n.to == card_id && n.kind == NoticeKind::MustReview && n.state == NoticeState::New)
+}
+
 pub fn apply_op(board: &mut Board, op: &Op) {
     match op {
         Op::BoardRename { name } => board.name = name.clone(),
@@ -1253,6 +1261,10 @@ pub fn apply_op(board: &mut Board, op: &Op) {
                 if !valid_parent(board, id, pid) {
                     return;
                 }
+            }
+            let done = patch.get("closed").and_then(|c| c.get("as")).and_then(Value::as_str) == Some("done");
+            if is_thread && done && must_review_waits(board, id) {
+                return;
             }
             let Some(card) = board.cards.get_mut(id) else { return };
             let (card_id, kind) = (card.get("id").cloned(), card.get("kind").cloned());
@@ -1412,7 +1424,7 @@ pub fn apply_op(board: &mut Board, op: &Op) {
             }
         }
         Op::NoticeState { id, state } => {
-            if let Some(n) = board.notices.get_mut(id) {
+            if let Some(n) = board.notices.get_mut(id).filter(|n| !(*state == NoticeState::Skipped && n.kind == NoticeKind::MustReview)) {
                 n.state = *state;
             }
         }
