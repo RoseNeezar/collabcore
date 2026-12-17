@@ -1402,7 +1402,7 @@ impl CollabCore {
         }
     }
 
-    fn log_item_decision(&mut self, item: &LedgerItem, text: &str, why: &str, target: DecisionTarget, cx: &mut Context<Self>) -> Option<String> {
+    fn log_item_decision(&mut self, item: &LedgerItem, text: &str, why: &str, target: DecisionTarget, at: String, cx: &mut Context<Self>) -> Option<String> {
         let decision = Decision {
             id: uuid::Uuid::new_v4().to_string(),
             proposal_id: None,
@@ -1413,7 +1413,7 @@ impl CollabCore {
             outcome: DecisionOutcome::Logged,
             target: Some(target),
             possibly_reversed_by: None,
-            at: t3::now_iso(),
+            at,
         };
         let id = decision.id.clone();
         self.send(Op::DecisionAdd { decision }, cx).then_some(id)
@@ -1427,9 +1427,10 @@ impl CollabCore {
         }
         let Some(mut item) = self.item(&id) else { return };
         let who = self.name_of(self.my_id());
-        let Some(did) = self.log_item_decision(&item, &text, &format!("Logged by hand by {who}"), DecisionTarget { kind: "ledger".into(), id: id.clone() }, cx) else { return };
+        let answer = self.manual_answer(&text, format!("Settled by a decision that {who} logged by hand."));
+        let Some(did) = self.log_item_decision(&item, &text, &format!("Logged by hand by {who}"), DecisionTarget { kind: "ledger".into(), id: id.clone() }, answer.proof.at.clone(), cx) else { return };
         item.state = LedgerState::Superseded;
-        item.answer = Some(self.manual_answer(&text, format!("Settled by a decision that {who} logged by hand.")));
+        item.answer = Some(answer);
         item.decision_id = Some(did);
         self.put_items(vec![item], cx);
         self.questions.form = None;
@@ -1445,9 +1446,10 @@ impl CollabCore {
         let Some(mut item) = self.item(&id) else { return };
         let title = page_title(self.board.as_ref(), &page).unwrap_or_else(|| page.clone());
         let text = format!("Main copy: \"{title}\"");
-        let Some(did) = self.log_item_decision(&item, &text, "Picked as the main copy of two near-duplicate pages", DecisionTarget { kind: "page".into(), id: page.clone() }, cx) else { return };
+        let answer = self.manual_answer(&text, format!("Picked by {}, the board owner.", self.name_of(self.my_id())));
+        let Some(did) = self.log_item_decision(&item, &text, "Picked as the main copy of two near-duplicate pages", DecisionTarget { kind: "page".into(), id: page.clone() }, answer.proof.at.clone(), cx) else { return };
         item.state = LedgerState::Superseded;
-        item.answer = Some(self.manual_answer(&text, format!("Picked by {}, the board owner.", self.name_of(self.my_id()))));
+        item.answer = Some(answer);
         item.decision_id = Some(did);
         self.put_items(vec![item], cx);
         cx.notify();
