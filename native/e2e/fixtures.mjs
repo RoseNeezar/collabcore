@@ -400,6 +400,14 @@ export function createFigmaFile(getOrigin = () => "http://127.0.0.1") {
       lines.push(`  <button id="${f.id}:cta" radius="${4 + f.rev * 4}">Continue</button>`, "</frame>");
       return lines.join("\n");
     },
+    /** get_metadata text for one frame (nodeId): the frame and its layers with bounds; child x and y are relative to the frame. */
+    frameMetadataXml(id) {
+      const f = need(normId(id));
+      const lines = [`<frame id="${f.id}" name="${f.name}" x="${f.x}" y="${f.y}" width="${f.w}" height="${f.h}">`, `  <text id="${f.id}:title" name="Title" x="24" y="24" width="342" height="40" />`];
+      f.controls.forEach((c, i) => lines.push(`  <${c.kind} id="${f.id}:c${i + 1}" name="${c.label}" x="24" y="${100 + i * 72}" width="342" height="56" />`));
+      lines.push(`  <button id="${f.id}:cta" name="Continue" x="24" y="380" width="342" height="56" />`, "</frame>");
+      return lines.join("\n");
+    },
     /** PNG bytes for a frame image. The colour depends on the visual revision and on the controls. */
     imagePng(id) {
       const f = need(normId(id));

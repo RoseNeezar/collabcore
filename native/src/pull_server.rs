@@ -286,7 +286,11 @@ fn call(data: &Mutex<PullData>, name: &str, args: &Value) -> Result<Value, Strin
                 "mapId": map_id, "frameId": frame_id, "title": item.map(|i| i.title.clone()), "url": item.map(|i| i.url.clone()),
                 "summary": item.map(|i| i.summary.clone()), "contracts": item.map(|i| i.contracts.clone()).unwrap_or_default(),
                 "editedAt": item.map(|i| i.edited_at.clone()), "removed": item.is_none(),
-                "nodeData": crate::figma::read_node(&dir, &map_id, &frame_id), "regions": regions, "image": Value::Null,
+                "nodeData": match (map, item) {
+                    (Some(m), Some(i)) => crate::figma::frame_node(&dir, transport.as_ref(), m, i),
+                    _ => crate::figma::read_node(&dir, &map_id, &frame_id),
+                },
+                "regions": regions, "image": Value::Null,
             });
             match png {
                 Some(png) => {

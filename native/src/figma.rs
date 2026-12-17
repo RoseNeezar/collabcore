@@ -239,6 +239,100 @@ pub fn frame_image(data_dir: &Path, transport: Option<&Arc<dyn ContentTransport>
     Some(bytes)
 }
 
+/// The node data of a frame: the local copy, else the room's copy (checked against the hash), saved locally once read.
+pub fn frame_node(data_dir: &Path, transport: Option<&Arc<dyn ContentTransport>>, map: &ContextMap, item: &MapItem) -> Option<String> {
+    let local = read_node(data_dir, &map.id, &item.id);
+    if local.as_deref().is_some_and(|n| item.node_hash.as_deref().is_none_or(|h| store::sha256_hex(n.as_bytes()) == h)) {
+        return local;
+    }
+    let (cid, hash, tr) = (item.node_content_id.as_ref()?, item.node_hash.as_ref()?, transport?);
+    let req = FetchRequest {
+        item_id: cid.clone(),
+        owner_id: map.by.clone(),
+        owner_name: String::new(),
+        expected_size: 0,
+        expected_hash: hash.clone(),
+        max_bytes: MAX_IMAGE as u64,
+    };
+    let bytes = tr.fetch_raw(&req).ok()?;
+    if &store::sha256_hex(&bytes) != hash {
+        return local;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    save_node(data_dir, &map.id, &item.id, &text);
+    Some(text)
+}
+
+/// Each node in node data: its tag text (attributes and the text after the tag) and, where the tag has
+/// x, y, width and height, its bounds in frame coordinates (child positions add up through their parents).
+fn nodes_of(text: &str, frame_id: &str) -> (HashMap<String, String>, HashMap<String, [f64; 4]>) {
+    let (mut tags, mut bounds) = (HashMap::<String, String>::new(), HashMap::new());
+    let mut stack: Vec<(String, f64, f64)> = Vec::new();
+    let mut rest = text;
+    while let Some(s) = rest.find('<') {
+        let Some(e) = rest[s..].find('>') else { break };
+        let inner = &rest[s + 1..s + e];
+        rest = &rest[s + e + 1..];
+        if inner.starts_with('?') || inner.starts_with('!') {
+            continue;
+        }
+        if let Some(name) = inner.strip_prefix('/') {
+            if let Some(i) = stack.iter().rposition(|(n, _, _)| n == name.trim()) {
+                stack.truncate(i);
+            }
+            continue;
+        }
+        let name = inner.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("").to_string();
+        let tag = format!(" {}", inner.trim_end_matches('/'));
+        let (px, py) = stack.last().map(|(_, x, y)| (*x, *y)).unwrap_or((0., 0.));
+        let num = |k: &str| attr(&tag, k).and_then(|v| v.parse::<f64>().ok());
+        let id = attr(&tag, "id").or_else(|| attr(&tag, "data-node-id"));
+        // The frame is the origin: its own x and y are its place on the page.
+        let (ox, oy) = match (&id, num("x"), num("y")) {
+            (Some(i), _, _) if i == frame_id => (0., 0.),
+            (_, Some(x), Some(y)) => (px + x, py + y),
+            _ => (px, py),
+        };
+        if let Some(i) = &id {
+            let after = rest.split('<').next().unwrap_or("").trim();
+            tags.entry(i.clone()).or_default().push_str(&format!("{}|{after};", inner.trim()));
+            if let (Some(w), Some(h)) = (num("width"), num("height")) {
+                bounds.insert(i.clone(), [ox, oy, w, h]);
+            }
+        }
+        if !inner.ends_with('/') {
+            stack.push((name, ox, oy));
+        }
+    }
+    (tags, bounds)
+}
+
+/// Bounds [x, y, w, h], as fractions of the frame, of the nodes whose data differs between two reads of one frame.
+/// None when that cannot be told: no node changed, the frame itself changed, or a changed node has no bounds.
+pub fn changed_rects(old: &str, new: &str, frame_id: &str) -> Option<Vec<[f64; 4]>> {
+    let (old_tags, old_bounds) = nodes_of(old, frame_id);
+    let (new_tags, new_bounds) = nodes_of(new, frame_id);
+    let [_, _, fw, fh] = *new_bounds.get(frame_id)?;
+    if fw <= 0. || fh <= 0. {
+        return None;
+    }
+    let mut ids: Vec<&String> = new_tags.keys().chain(old_tags.keys()).filter(|i| new_tags.get(*i) != old_tags.get(*i)).collect();
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() || ids.iter().any(|i| i.as_str() == frame_id) {
+        return None;
+    }
+    let clamp = |v: f64| (v.clamp(0., 1.) * 10_000.).round() / 10_000.;
+    ids.iter()
+        .take(100)
+        .map(|i| {
+            let [x, y, w, h] = *new_bounds.get(*i).or_else(|| old_bounds.get(*i))?;
+            let (x0, y0) = (clamp(x / fw), clamp(y / fh));
+            Some([x0, y0, clamp(w / fw).min(1. - x0), clamp(h / fh).min(1. - y0)])
+        })
+        .collect()
+}
+
 // ---------- ingest ----------
 
 /// What the describe-frames job said about one frame.
@@ -410,9 +504,18 @@ pub fn run_figma_ingest(mut job: IngestJob) -> Result<IngestResult, (MapError, O
             },
         };
         let hash = png.as_ref().map(|p| save_image(&job.data_dir, &job.map_id, &r.frame.id, p));
+        let changed = match (read_node(&job.data_dir, &job.map_id, &r.frame.id), &r.node) {
+            (Some(old), Some(new)) => changed_rects(&old, new, &r.frame.id),
+            _ => None,
+        };
         if let Some(n) = &r.node {
             save_node(&job.data_dir, &job.map_id, &r.frame.id, n);
         }
+        let node_cid = r.node.as_ref().filter(|_| job.stored).map(|n| {
+            let c = content_id(&job.map_id, &format!("{}#node", r.frame.id));
+            raws.push((c.clone(), n.as_bytes().to_vec()));
+            (c, store::sha256_hex(n.as_bytes()))
+        });
         if let Some(old) = old_items.get(&r.frame.id).filter(|_| !direct) {
             if old.hash == hash && old.contracts == d.contracts && hash.is_some() {
                 continue;
@@ -435,6 +538,9 @@ pub fn run_figma_ingest(mut job: IngestJob) -> Result<IngestResult, (MapError, O
             hash,
             duplicate_of: None,
             ingested: Ingested { by: job.me.clone(), model: cut(&job.target.model, 100), at: now.clone() },
+            changed,
+            node_hash: node_cid.as_ref().map(|(_, h)| h.clone()),
+            node_content_id: node_cid.map(|(c, _)| c),
         });
     }
     let live: std::collections::HashSet<&str> = tree.frames.iter().map(|f| f.id.as_str()).collect();
@@ -457,7 +563,12 @@ fn read_direct(mcp: &mut McpSession, key: &str, url: &str, old_version: Option<&
     for f in &mut tree.frames {
         f.url = frame_url(url, &f.id);
         let node = match mcp.call_tool("get_design_context", json!({ "fileKey": key, "nodeId": f.id })) {
-            Ok(v) => Some(mcp_text(&v)),
+            // The frame's own metadata carries each node's bounds; kept with the node data so a refresh can tell where it changed.
+            Ok(v) => Some(match mcp.call_tool("get_metadata", json!({ "fileKey": key, "nodeId": f.id })) {
+                Ok(m) => format!("{}\n{}", mcp_text(&v), mcp_text(&m)),
+                Err(McpError::NeedsAuth) => return Err(McpError::NeedsAuth),
+                Err(_) => mcp_text(&v),
+            }),
             Err(McpError::NeedsAuth) => return Err(McpError::NeedsAuth),
             Err(e) => {
                 errors.push(format!("{}: {e}", f.title));

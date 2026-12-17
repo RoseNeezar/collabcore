@@ -20,6 +20,22 @@ impl CollabCore {
         self.member(id).map(|m| m.name.clone()).unwrap_or_else(|| "someone".into())
     }
 
+    /// For a map someone else added: who last refreshed it and when, and that a refresh needs them online.
+    /// The cached pages and frames stay readable from the board either way.
+    pub(crate) fn map_owner_note(&self, map: &ContextMap) -> Option<String> {
+        if map.by == self.my_id() || map.source == MapSource::File {
+            return None;
+        }
+        let name = self.member_name(&map.by);
+        let when = map.refreshed_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&chrono::Local).format("%-d %b %H:%M").to_string());
+        let head = match when {
+            Some(t) => format!("Last refreshed by {name} at {t}."),
+            None => format!("Added by {name}, not refreshed yet."),
+        };
+        let online = self.online.iter().any(|id| id == &map.by);
+        Some(if online { format!("{head} Only {name} can refresh it.") } else { format!("{head} Refresh needs {name} online.") })
+    }
+
     /// The "Context maps" section of the board's Context view.
     pub fn render_maps(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(board) = self.board.as_ref() else { return div().into_any_element() };
@@ -203,6 +219,9 @@ impl CollabCore {
         }
         if let Some(e) = self.maps.errors.get(&map.id) {
             card = card.child(div().id(SharedString::from(format!("map-err-{}", map.id))).text_size(px(12.)).text_color(c(WARN)).child(e.clone()).test_support());
+        }
+        if let Some(note) = self.map_owner_note(map) {
+            card = card.child(div().id(SharedString::from(format!("map-owner-{}", map.id))).text_size(px(12.)).text_color(c(MUTED)).child(note).test_support());
         }
         let users = cards_using(board, &map.id);
         if !users.is_empty() {

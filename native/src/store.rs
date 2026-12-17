@@ -28,6 +28,21 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<(
     Ok(())
 }
 
+/// This install's member secret (32 random bytes, base64url), made on first use and kept in `member-secret` (0600).
+/// The room binds the member id to it on first join. It is never logged.
+pub fn member_secret(dir: &Path) -> String {
+    let path = dir.join("member-secret");
+    let ok = |s: &str| s.len() == 43 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if let Ok(s) = fs::read_to_string(&path) {
+        if ok(s.trim()) {
+            return s.trim().to_string();
+        }
+    }
+    let s = crate::sharing::generate_board_key();
+    let _ = write_bytes_atomic(&path, s.as_bytes());
+    s
+}
+
 fn preserve_corrupt(dir: &Path, name: &str, bytes: &[u8]) {
     let corrupt = dir.join(format!("{name}.corrupt"));
     let _ = write_bytes_atomic(&corrupt, bytes);

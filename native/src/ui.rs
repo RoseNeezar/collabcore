@@ -1127,16 +1127,15 @@ impl CollabCore {
                                 .text_size(px(12.))
                                 .text_color(c(TEXT))
                                 .child(glyph(Shape::Ring, 9., c(TEXT)))
-                                .child("Offline"),
+                                .child(if self.member_refused { "Refused" } else { "Offline" }),
                         )
                         .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(board_name))
                         .child(div().id("room-unreachable-msg").text_size(px(13.)).text_color(c(TEXT)).child(err.clone()).test_support())
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(c(MUTED))
-                                .child("Check your connection. CollabCore will keep trying in the background, or you can open another board."),
-                        )
+                        .child(div().text_size(px(12.)).text_color(c(MUTED)).child(if self.member_refused {
+                            "Each install joins as its own member. Ask the person who shared the link whether someone copied your CollabCore data, or open another board."
+                        } else {
+                            "Check your connection. CollabCore will keep trying in the background, or you can open another board."
+                        }))
                         .children(self.render_saved_boards_block(cx))
                         .child(
                             div().flex().child(button(

@@ -685,6 +685,14 @@ pub struct MapItem {
     pub hash: Option<String>,
     pub duplicate_of: Option<String>,
     pub ingested: Ingested,
+    /// Frames: bounds [x, y, w, h] (fractions of the frame) of the nodes that changed in this edit. None: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<Vec<[f64; 4]>>,
+    /// Frames on a Stored board: content id and sha-256 of the frame's node data, so any member can read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_content_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_hash: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1137,6 +1145,9 @@ pub enum ClientMessage {
         member: Member,
         #[serde(rename = "protocolVersion")]
         protocol_version: u32,
+        /// This install's member secret. With sign-in off the room binds the member id to its hash on first hello.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret: Option<String>,
     },
     Op { op: Op },
     Signal {
