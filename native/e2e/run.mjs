@@ -4633,7 +4633,10 @@ try {
     // Xan's app talks to the stand-in T3 Code with a made-up token; it never reaches the live one.
     mkdirSync(dataX, { recursive: true });
     writeFileSync(path.join(dataX, "auth.json"), JSON.stringify({ tokens: { access_token: "fake-t3-token", scope: "orchestration:read orchestration:operate" } }));
-    const V = new App("V", dataV, { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_MCP_NOTION_URL: treeMcp19.url, COLLABCORE_MCP_GOOGLE_DRIVE_URL: driveMcp19.url });
+    // The test build fails the read of the page ids in this file, like a helper thread that fails.
+    const failFile = path.join(tmp, "l3-fail-read.txt");
+    writeFileSync(failFile, "");
+    const V = new App("V", dataV, { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_MCP_NOTION_URL: treeMcp19.url, COLLABCORE_MCP_GOOGLE_DRIVE_URL: driveMcp19.url, COLLABCORE_TEST_FAIL_READ: failFile });
     const X = new App("X", dataX, { COLLABCORE_ROOM_URL: roomUrl, T3_ORIGIN: fakeT319.origin });
     const W = new App("W", dataW, { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_MCP_NOTION_URL: treeMcp19.url, COLLABCORE_TEST_MAX_ITEMS: "3" });
     apps.push(V, X, W);
@@ -4744,6 +4747,35 @@ try {
       at >= 0 && jobText.includes("The job `read-items` follows them") && jobText.includes("# CollabCore ingest") && jobText.includes("CollabCore holds no source keys"),
       `skill: the helper thread's prompt opens with the shipped SKILL.md and names the read-items job (${JSON.stringify(jobText.slice(Math.max(0, at), at + 300) || jobText.slice(0, 600))})`,
     );
+
+    check(
+      !/KAPPA|ZETA|4821|3390/.test(tree.render(quotesApi)) && !/KAPPA|ZETA|4821|3390/.test(jobText),
+      "attachments: the two codes exist only in the PDF bytes and the PNG pixels, not in the page text or the job prompt, so the agent read the files",
+    );
+
+    console.log("scenario 19: a changed page whose re-read fails keeps its attachments, marked stale");
+    const attIds = [img.id, pdf.id];
+    const oldAtt = Object.fromEntries(atts.map((a) => [a.id, a]));
+    const oldEdited = pageItems.find((i) => i.id === quotesApi).editedAt;
+    tree.editPage(quotesApi, "OpenAPI notes for the Quotes service, edited. UNIQUE_QUOTES_API_V2");
+    writeFileSync(failFile, quotesApi);
+    await V.click("view-context");
+    await V.click(`map-refresh-${nmap.id}`);
+    v = await V.until((s) => (s.contextMaps.stale?.[nmap.id]?.length ?? 0) > 0 && Object.keys(s.contextMaps.busy).length === 0, 120000, "refresh with a failed read");
+    let n2 = mapBy(v, "Notion");
+    check(
+      attIds.every((id) => n2.items.find((i) => i.id === id)?.summary === oldAtt[id].summary) && n2.items.find((i) => i.id === quotesApi)?.editedAt === oldEdited,
+      "stale: the page and both attachments stay on the map as they were when the re-read fails",
+    );
+    check([quotesApi, ...attIds].every((id) => v.contextMaps.stale[nmap.id].includes(id)) && /not summarised/.test(v.contextMaps.errors[nmap.id] ?? ""), `stale: they are marked stale and the card says the read failed (${JSON.stringify(v.contextMaps.stale)})`);
+    check((await V.exists(`map-stale-${img.id}`)) && /ZETA\s*4821/i.test((await tool(srv, "get_page", { id: `${nmap.id}/${img.id}` }))?.text ?? ""), "stale: the row shows \"Out of date\" and the old attachment text is still fetchable");
+    await V.reveal(`map-stale-${img.id}`);
+    await V.snapTo(shots, "map-stale.png");
+    writeFileSync(failFile, "");
+    await V.click(`map-refresh-${nmap.id}`);
+    v = await V.until((s) => !s.contextMaps.stale?.[nmap.id] && Object.keys(s.contextMaps.busy).length === 0 && mapBy(s, "Notion")?.items.find((i) => i.id === quotesApi)?.editedAt === tree.get(quotesApi).editedAt, 10 * 60000, "refresh that reads the page again");
+    n2 = mapBy(v, "Notion");
+    check(noErrors(v) && attIds.every((id) => n2.items.some((i) => i.id === id && i.kind === "attachment")) && !(await V.exists(`map-stale-${img.id}`)), "stale: the next refresh reads the page and its attachments again, keeps their ids, and clears the mark");
 
     console.log("scenario 19: a Google Drive folder map through the app's own Drive connection");
     driveMcp19.control.resetCounts();

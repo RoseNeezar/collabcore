@@ -64,6 +64,8 @@ pub struct MapsUi {
     pub registered: bool,
     /// Map id -> (pages kept, pages seen) when the last read stopped at the item cap. Local to the adder.
     pub cut: BTreeMap<String, (usize, usize)>,
+    /// Map id -> items that are out of date: their page changed and the last read of it failed.
+    pub stale: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The item cap. The test build can lower it (`COLLABCORE_TEST_MAX_ITEMS`) so a check need not read 400 pages.
@@ -513,9 +515,22 @@ pub(crate) fn clean_contracts(v: &Value) -> Vec<String> {
 
 /// Summaries and contract names from the read-items job, a few batches in parallel.
 /// Returns the readings it got and the first error, if any batch failed.
+fn test_failing_reads() -> BTreeSet<String> {
+    #[cfg(feature = "automation")]
+    if let Some(text) = std::env::var("COLLABCORE_TEST_FAIL_READ").ok().and_then(|f| std::fs::read_to_string(f).ok()) {
+        return text.split_whitespace().map(String::from).collect();
+    }
+    BTreeSet::new()
+}
+
 pub fn read_items(r: &JobRunner, source: MapSource, pages: &[Page]) -> (HashMap<String, Reading>, Option<MapError>) {
     let (prompt, schema) = job_parts(READ_ITEMS_MD);
     let connector = source_word(source);
+    // Test build only: page ids listed in the file `COLLABCORE_TEST_FAIL_READ` fail their read, like a failed helper thread.
+    let failing = test_failing_reads();
+    let kept: Vec<Page> = pages.iter().filter(|p| !failing.contains(&p.id)).cloned().collect();
+    let test_err = (kept.len() < pages.len()).then(|| MapError::Failed("A helper thread could not read a page (test build).".into()));
+    let pages = &kept[..];
     // At most BATCH pages and MAX_ATTACHMENTS attached files per job.
     let mut batches: Vec<&[Page]> = Vec::new();
     let mut start = 0;
@@ -529,7 +544,7 @@ pub fn read_items(r: &JobRunner, source: MapSource, pages: &[Page]) -> (HashMap<
         start = end;
     }
     let next = AtomicUsize::new(0);
-    let results: Mutex<(HashMap<String, Reading>, Option<MapError>)> = Mutex::new((HashMap::new(), None));
+    let results: Mutex<(HashMap<String, Reading>, Option<MapError>)> = Mutex::new((HashMap::new(), test_err));
     std::thread::scope(|scope| {
         for _ in 0..PARALLEL.min(batches.len()) {
             scope.spawn(|| {
@@ -710,6 +725,8 @@ pub struct IngestResult {
     pub unchanged: bool,
     /// (pages kept, pages seen) when the read stopped at the item cap.
     pub cut: Option<(usize, usize)>,
+    /// Items kept as they were because their page changed and could not be read again.
+    pub stale: Vec<String>,
 }
 
 /// Crawl, compare, summarise what changed, and build the items to send. Blocking; run it off the UI thread.
@@ -807,7 +824,15 @@ pub fn run_ingest(mut job: IngestJob) -> Result<IngestResult, (MapError, Option<
     // A re-read attachment keeps its id: send it as an update, not as a removal.
     let sent: BTreeSet<&str> = upsert.iter().map(|i| i.id.as_str()).collect();
     remove.retain(|id| !sent.contains(id.as_str()));
-    Ok(IngestResult { title: cut(&title, MAX_TITLE), upsert, remove, raws, auth, error: err.map(|e| e.plain()), pages: pages.len(), version: None, unchanged: false, cut: cut_at })
+    // A changed page whose read failed keeps its old item and its old attachments; both are marked stale until a read works.
+    let failed: BTreeSet<&str> = changed.iter().filter(|p| !readings.contains_key(&p.id)).map(|p| p.id.as_str()).collect();
+    let stale: Vec<String> = job
+        .existing
+        .as_ref()
+        .map(|m| m.items.values().filter(|i| failed.contains(i.id.as_str()) || (i.kind == MapItemKind::Attachment && i.parent_id.as_deref().is_some_and(|p| failed.contains(p)))).map(|i| i.id.clone()).collect())
+        .unwrap_or_default();
+    remove.retain(|id| !stale.contains(id));
+    Ok(IngestResult { title: cut(&title, MAX_TITLE), upsert, remove, raws, auth, error: err.map(|e| e.plain()), pages: pages.len(), version: None, unchanged: false, cut: cut_at, stale })
 }
 
 /// Uploads raw copies once the room has the items that name them (it answers 404 until then).
@@ -1058,6 +1083,11 @@ impl CollabCore {
 
     fn send_map_result(&mut self, map_id: &str, url: &str, source: MapSource, is_new: bool, r: IngestResult, cx: &mut Context<Self>) {
         self.maps.crawled.insert(map_id.into(), r.pages);
+        if r.stale.is_empty() {
+            self.maps.stale.remove(map_id);
+        } else {
+            self.maps.stale.insert(map_id.into(), r.stale.iter().cloned().collect());
+        }
         if r.cut.is_some() || self.maps.cut.contains_key(map_id) {
             match r.cut {
                 Some(c) => self.maps.cut.insert(map_id.into(), c),
@@ -1263,6 +1293,7 @@ impl CollabCore {
             "pullServer": self.maps.pull.as_ref().map(|p| json!({ "url": p.url(), "token": p.token })),
             "pullCalls": self.maps.pull.as_ref().map(|p| p.data.lock().unwrap().calls.clone()).unwrap_or_default(),
             "cut": self.maps.cut,
+            "stale": self.maps.stale,
             "registered": self.maps.registered,
         })
     }
