@@ -143,7 +143,13 @@ impl CollabCore {
         };
         let screens = matches!(map.source, MapSource::Figma | MapSource::File);
         let noun = if screens { "frames" } else { "pages" };
-        let meta = format!("{} · {} {noun} · {} · added by {}", source_word(map.source), map.items.len(), refreshed, self.member_name(&map.by));
+        let n_files = map.items.values().filter(|i| i.kind == MapItemKind::Attachment).count();
+        let files = match n_files {
+            0 => String::new(),
+            1 => " · 1 attachment".into(),
+            n => format!(" · {n} attachments"),
+        };
+        let meta = format!("{} · {} {noun}{files} · {} · added by {}", source_word(map.source), map.items.len() - n_files, refreshed, self.member_name(&map.by));
         let (mid, mid2) = (map.id.clone(), map.id.clone());
         let mut head = div()
             .flex()
@@ -204,6 +210,16 @@ impl CollabCore {
         if let Some(e) = self.maps.errors.get(&map.id) {
             card = card.child(div().id(SharedString::from(format!("map-err-{}", map.id))).text_size(px(12.)).text_color(c(WARN)).child(e.clone()).test_support());
         }
+        if let Some((kept, seen)) = self.maps.cut.get(&map.id) {
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("map-cut-{}", map.id)))
+                    .text_size(px(12.))
+                    .text_color(c(WARN))
+                    .child(format!("Map stopped at {kept} of {seen}+ {noun}. Pages past the limit are not in the map; add a lower page as its own map."))
+                    .test_support(),
+            );
+        }
         let users = cards_using(board, &map.id);
         if !users.is_empty() {
             let names: Vec<String> = users.iter().map(|c| c.title.clone()).collect();
@@ -238,10 +254,20 @@ impl CollabCore {
             .flex_col()
             .gap(px(2.))
             .min_w_0()
-            .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(item.title.clone()))
+            .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(if item.kind == MapItemKind::Attachment { c(MUTED) } else { c(TEXT) }).child(item.title.clone()))
             .child(div().text_size(px(12.)).text_color(c(MUTED)).child(if open { item.summary.clone() } else { short(&item.summary, 180) }))
             .child(div().text_size(px(11.)).text_color(c(MUTED)).opacity(0.8).child(self.provenance(map, item)))
-            .when_some(dup, |d, t| d.child(div().text_size(px(11.5)).text_color(c(WARN)).child(t)));
+            .when_some(dup, |d, t| d.child(div().text_size(px(11.5)).text_color(c(WARN)).child(t)))
+            .when(self.maps.stale.get(&map.id).is_some_and(|s| s.contains(&item.id)), |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("map-stale-{}", item.id)))
+                        .text_size(px(11.5))
+                        .text_color(c(WARN))
+                        .child("Out of date: the page changed and could not be read again. Refresh to try again.")
+                        .test_support(),
+                )
+            });
         // A frame shows its image next to the text.
         let thumb = (item.kind == MapItemKind::Frame).then(|| match crate::figma::cached_image(&self.cfg.data_dir, &map.id, &item.id, item.hash.as_deref()) {
             Some(p) => div().w(px(44.)).h(px(64.)).flex_none().rounded(px(4.)).overflow_hidden().bg(c(RAISED)).child(img(p).size_full().object_fit(ObjectFit::Contain)),

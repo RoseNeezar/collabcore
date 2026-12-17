@@ -2,7 +2,7 @@
 // OAuth 2.1 PKCE (S256) + Streamable HTTP JSON-RPC 2.0 protocol used by Notion's official remote MCP.
 import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
-import { createFigmaFile, createNotionTree } from "./fixtures.mjs";
+import { createDriveTree, createFigmaFile, createNotionTree } from "./fixtures.mjs";
 
 function base64url(buf) {
   return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -70,6 +70,9 @@ export async function startFakeMcpServer(opts = {}) {
     tree: mode === "notion-tree" ? createNotionTree({ small: Boolean(opts.small) }) : null,
     // mode "figma": the file object of fixtures.mjs (createFigmaFile). Null in other modes.
     figma: mode === "figma" ? createFigmaFile(() => origin) : null,
+    // mode "gdrive": the folder tree of fixtures.mjs (createDriveTree). Null in other modes.
+    drive: mode === "gdrive" ? createDriveTree() : null,
+    fileRequests: 0, // notion-tree: HTTP GETs of /files/...
   };
 
   function docs() {
@@ -181,6 +184,18 @@ export async function startFakeMcpServer(opts = {}) {
     }
 
     // OAuth Authorization Page (rendered inside the app's WKWebView)
+    // Page attachments of the notion-tree mode. No auth, like Notion's signed file links.
+    if (req.method === "GET" && control.tree && u.pathname.startsWith("/files/")) {
+      const f = control.tree.files.get(decodeURIComponent(u.pathname.slice(7)));
+      if (!f) {
+        res.writeHead(404);
+        return res.end("No such file");
+      }
+      control.fileRequests++;
+      res.writeHead(200, { "Content-Type": f.mime, "Content-Length": f.bytes.length });
+      return res.end(f.bytes);
+    }
+
     if (req.method === "GET" && u.pathname === "/authorize") {
       const client_id = u.searchParams.get("client_id") || "";
       const redirect_uri = u.searchParams.get("redirect_uri") || "";
@@ -200,7 +215,7 @@ export async function startFakeMcpServer(opts = {}) {
       codes.set(code, { client_id, redirect_uri, code_challenge });
       control.stats.authorizations++;
       const approveUrl = `${redirect_uri}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
-      const providerLabel = mode === "github" ? "GitHub" : mode === "figma" ? "Figma" : "Notion";
+      const providerLabel = mode === "github" ? "GitHub" : mode === "figma" ? "Figma" : mode === "gdrive" ? "Google Drive" : "Notion";
       const html = `<!doctype html><html><body style="margin:0;padding:36px;background:#15171c;color:#eceae4;font-family:-apple-system,sans-serif">
         <h2>Connect ${providerLabel} (e2e)</h2>
         <p>CollabCore wants read access to your workspace pages.</p>
@@ -313,10 +328,19 @@ export async function startFakeMcpServer(opts = {}) {
           { name: "get_comments", description: "Comment threads of a Figma file (fileKey)" },
           { name: "whoami", description: "The signed-in user" },
         ];
+        // Tool names of Google's official Drive MCP server (developers.google.com/workspace/drive/api/reference/mcp).
+        const driveTools = [
+          { name: "search_files", description: "Search Drive files with a Drive query (query: \"'<folderId>' in parents and trashed = false\", title contains '...'), pageSize, pageToken." },
+          { name: "read_file_content", description: "Read a file's content as text (fileId). A Google Doc comes back as Markdown." },
+          { name: "get_file_metadata", description: "Metadata of one file (fileId): id, title, mimeType, modifiedTime, viewUrl, parents." },
+          { name: "list_recent_files", description: "Recently modified files (pageSize)." },
+        ];
         const tools =
           mode === "notion-tree"
             ? treeTools
-            : mode === "figma"
+            : mode === "gdrive"
+              ? driveTools
+              : mode === "figma"
               ? figmaTools
               : mode === "github"
             ? [
@@ -371,7 +395,11 @@ export async function startFakeMcpServer(opts = {}) {
             if (!id || !tree.isLive(id)) return replyError("Page not found");
             control.stats.pageFetches[id] = (control.stats.pageFetches[id] || 0) + 1;
             const p = tree.get(id);
-            return replyJson({ id, url: tree.urlOf(id), title: p.title, type: "page", editedAt: p.editedAt, text: tree.render(id) });
+            // The hosted Notion MCP's fetch result: metadata, title, url, and text that opens with a "Here is the result" line.
+            // page_last_edited_at is named in Notion's MCP reference; its place in the result is not documented (assumed here).
+            const what = p.kind === "database" ? "Database" : "Page";
+            const text = `Here is the result of "fetch" for the ${what} with URL ${tree.urlOf(id)} as of ${new Date().toISOString()}:\n${tree.render(id)}`;
+            return replyJson({ metadata: { type: p.kind, page_last_edited_at: p.editedAt }, title: p.title, url: tree.urlOf(id), text });
           }
           if (name === "notion-get-comments") {
             const id = pageIdOf(args.page_id);
@@ -381,6 +409,36 @@ export async function startFakeMcpServer(opts = {}) {
               comments: tree.commentsOf(id).map((c) => ({ id: c.id, pageId: id, author: c.author, createdTime: c.createdTime, text: c.text, resolved: c.resolved })),
             });
           }
+          return unknownTool();
+        }
+
+        if (mode === "gdrive") {
+          // Result shape (unconfirmed for the hosted connector; matches the app's Drive adapter): { files: [...], nextPageToken }.
+          const drive = control.drive;
+          const meta = (f) => ({ id: f.id, title: f.title, mimeType: f.mimeType, modifiedTime: f.modifiedTime, viewUrl: drive.link(f), parents: f.parentId ? [f.parentId] : [] });
+          if (name === "search_files") {
+            const q = String(args.query || "");
+            if (/\bname\s+contains\b/.test(q)) return replyError("Unsupported query field: name");
+            const inParents = /'([^']+)'\s+in\s+parents/.exec(q)?.[1];
+            const titleHas = /title\s+contains\s+'([^']*)'/.exec(q)?.[1]?.toLowerCase();
+            const all = drive
+              .list()
+              .map((f) => drive.get(f.id))
+              .filter((f) => (!inParents || f.parentId === inParents) && (!titleHas || f.title.toLowerCase().includes(titleHas)));
+            // Two files per page, so the app must follow nextPageToken.
+            const size = Math.min(Number(args.pageSize) || 20, 2);
+            const start = Number(args.pageToken || 0);
+            const page = all.slice(start, start + size);
+            return replyJson({ files: page.map(meta), ...(start + size < all.length ? { nextPageToken: String(start + size) } : {}) });
+          }
+          if (name === "get_file_metadata" || name === "read_file_content") {
+            const f = drive.get(String(args.fileId || ""));
+            if (!f || f.trashed) return replyError("File not found");
+            if (name === "get_file_metadata") return replyJson(meta(f));
+            if (f.mimeType === drive.FOLDER) return replyError("A folder has no content");
+            return replyJson({ ...meta(f), content: f.content });
+          }
+          if (name === "list_recent_files") return replyJson({ files: drive.list().map((f) => meta(drive.get(f.id))).slice(0, Number(args.pageSize) || 20) });
           return unknownTool();
         }
 
@@ -491,6 +549,7 @@ export async function startFakeMcpServer(opts = {}) {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   origin = `http://127.0.0.1:${port}`;
+  if (control.tree) control.tree.fileOrigin = origin;
   return {
     port,
     origin,
@@ -498,4 +557,52 @@ export async function startFakeMcpServer(opts = {}) {
     control,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
+}
+
+/**
+ * A stand-in for T3 Code's MCP endpoint (never the user's live one), for checks of what the app sends to T3 Code.
+ * It answers initialize, t3_project_list and t3_mcp_server_update, records every tools/call, and answers {} to the rest.
+ * `control.refuseServerUpdate` makes t3_mcp_server_update fail the way T3 Code refuses a caller that is not full-access.
+ */
+export async function startFakeT3Server() {
+  const control = { calls: [], refuseServerUpdate: false };
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    const json = (status, obj, headers = {}) => {
+      const body = JSON.stringify(obj);
+      res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body), ...headers });
+      res.end(body);
+    };
+    if (req.method === "GET" && u.pathname.startsWith("/.well-known/oauth-authorization-server")) return json(200, { issuer: "fake-t3" });
+    if (req.method !== "POST" || u.pathname !== "/mcp") {
+      res.writeHead(404);
+      return res.end();
+    }
+    if (!/^Bearer \S+/.test(req.headers.authorization || "")) return json(401, { error: "unauthorized" });
+    const msg = JSON.parse((await readBody(req)) || "{}");
+    if (msg.method === "initialize") return json(200, { jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fake-t3", version: "0" } } }, { "Mcp-Session-Id": "fake-t3-session" });
+    if (msg.id === undefined || msg.id === null) {
+      res.writeHead(202);
+      return res.end();
+    }
+    if (msg.method !== "tools/call") return json(200, { jsonrpc: "2.0", id: msg.id, result: { tools: [] } });
+    const name = msg.params?.name;
+    const args = msg.params?.arguments || {};
+    control.calls.push({ name, arguments: args });
+    const ok = (structuredContent) => json(200, { jsonrpc: "2.0", id: msg.id, result: { isError: false, structuredContent, content: [{ type: "text", text: JSON.stringify(structuredContent) }] } });
+    if (name === "t3_mcp_server_update") {
+      if (control.refuseServerUpdate) {
+        // T3 Code's text for a caller without full access (apps/server/src/mcp/McpToolAccess.ts).
+        const error = { _tag: "OrchestratorMcpFailure", operation: name, message: "Changing projects or environment settings needs a live full-access/default calling thread or a full-access client." };
+        return json(200, { jsonrpc: "2.0", id: msg.id, result: { isError: true, structuredContent: { error }, content: [{ type: "text", text: JSON.stringify({ error }) }] } });
+      }
+      const s = args.server;
+      return ok({ servers: s ? { [args.name]: { enabled: true, url: s.url, headers: Object.fromEntries(Object.keys(s.headers || {}).map((k) => [k, { stored: true }])) } } : {} });
+    }
+    if (name === "t3_project_list") return ok({ projects: [{ id: "fake-project", title: "No project", workspaceRoot: "/tmp", archivedAt: null }] });
+    return ok({});
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  return { origin, control, close: () => new Promise((resolve) => server.close(resolve)) };
 }

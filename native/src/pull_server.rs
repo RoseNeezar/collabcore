@@ -1,5 +1,6 @@
 // A small MCP server on 127.0.0.1, so a thread pulls a full context page only when it needs it, reads its notices and the
-// decisions, and raises a proposal. Tools: list_context, get_page, get_spec, list_notices, list_decisions, send_proposal, get_frame.
+// decisions, raises a proposal, and reads the ingest skill. Tools: list_context, get_page, get_spec, list_notices, list_decisions,
+// send_proposal, get_frame, list_open_items, get_item, get_ingest_skill.
 // Streamable HTTP with plain JSON replies, bearer token required. Only send_proposal changes anything, and it goes through the app.
 use crate::board::{Board, ThreadCard};
 use crate::maps::{items_in, page_text, scope_sources, source_word, tree_rows};
@@ -23,6 +24,8 @@ pub struct PullData {
     pub data_dir: PathBuf,
     /// The app's proposal inbox: send_proposal hands its request to the app, which sends it like the panel does.
     pub asks: Option<futures::channel::mpsc::UnboundedSender<Ask>>,
+    /// Every tools/call this server answered, as "tool argument" lines, oldest first (the last 200).
+    pub calls: Vec<String>,
 }
 
 /// A proposal a thread asks the app to send. The app answers on `reply` with the room's verdict.
@@ -62,7 +65,7 @@ pub fn start(data_dir: &Path) -> Option<PullServer> {
     let listener = (saved.port != 0).then(|| TcpListener::bind(("127.0.0.1", saved.port)).ok()).flatten().or_else(|| TcpListener::bind(("127.0.0.1", 0)).ok())?;
     saved.port = listener.local_addr().ok()?.port();
     let _ = store::write(data_dir, FILE, &saved);
-    let data = Arc::new(Mutex::new(PullData { board: None, transport: None, data_dir: data_dir.to_path_buf(), asks: None }));
+    let data = Arc::new(Mutex::new(PullData { board: None, transport: None, data_dir: data_dir.to_path_buf(), asks: None, calls: vec![] }));
     let (d, token) = (data.clone(), saved.token.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -130,7 +133,15 @@ fn serve(mut stream: TcpStream, data: &Mutex<PullData>, token: &str) -> std::io:
         "tools/list" => Ok(json!({ "tools": tools() })),
         "tools/call" => {
             let args = &msg["params"]["arguments"];
-            let out = call(data, msg["params"]["name"].as_str().unwrap_or(""), args);
+            let name = msg["params"]["name"].as_str().unwrap_or("");
+            {
+                let mut d = data.lock().unwrap();
+                let arg = ["id", "cardId", "regionId", "frameId"].iter().find_map(|k| args[*k].as_str()).unwrap_or("");
+                d.calls.push(format!("{name} {arg}").trim().to_string());
+                let n = d.calls.len();
+                d.calls.drain(..n.saturating_sub(200));
+            }
+            let out = call(data, name, args);
             Ok(match out {
                 Ok(mut v) => {
                     // get_frame: the image goes as MCP image content, not inside the JSON.
@@ -176,10 +187,31 @@ fn tools() -> Value {
           "inputSchema": obj(json!({ "cardId": { "type": "string" } }), vec!["cardId"]) },
         { "name": "get_item", "description": "Get one question with its full proof: the quote, author, time and link of the ask and of its answer, why they were linked, its flags, and the picture of the frame area it is pinned to (PNG).",
           "inputSchema": obj(json!({ "id": { "type": "string" } }), vec!["id"]) },
+        { "name": "get_ingest_skill", "description": "Get the CollabCore ingest skill that CollabCore's own helper threads follow: SKILL.md, the record schema, and the job files (list-tree, read-items, describe-frames, collect-asks, link-answers). Follow it to list, summarise, describe or link context for this board with your own connectors.",
+          "inputSchema": obj(json!({}), vec![]) },
     ])
 }
 
+/// The shipped ingest skill, as files: the same text every CollabCore helper thread gets in its prompt.
+fn ingest_skill() -> Value {
+    json!({
+        "name": "collabcore-ingest",
+        "skill": crate::maps::SKILL_MD,
+        "schema": crate::maps::SCHEMA_MD,
+        "jobs": {
+            "list-tree": include_str!("../../skills/collabcore-ingest/jobs/list-tree.md"),
+            "read-items": include_str!("../../skills/collabcore-ingest/jobs/read-items.md"),
+            "describe-frames": include_str!("../../skills/collabcore-ingest/jobs/describe-frames.md"),
+            "collect-asks": include_str!("../../skills/collabcore-ingest/jobs/collect-asks.md"),
+            "link-answers": include_str!("../../skills/collabcore-ingest/jobs/link-answers.md"),
+        },
+    })
+}
+
 fn call(data: &Mutex<PullData>, name: &str, args: &Value) -> Result<Value, String> {
+    if name == "get_ingest_skill" {
+        return Ok(ingest_skill());
+    }
     let (board, transport, dir, asks) = {
         let d = data.lock().unwrap();
         (d.board.clone(), d.transport.clone(), d.data_dir.clone(), d.asks.clone())

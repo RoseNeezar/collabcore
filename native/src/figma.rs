@@ -337,7 +337,7 @@ pub fn run_figma_ingest(mut job: IngestJob) -> Result<IngestResult, (MapError, O
     let cancel = AtomicBool::new(false);
     let runner = JobRunner { t3: &job.t3, target: &job.target, cancel: &cancel, started: job.started.clone(), threads: job.threads.clone() };
     let old_version = job.existing.as_ref().and_then(|m| m.version.clone());
-    let unchanged = |title: String| IngestResult { title, upsert: vec![], remove: vec![], raws: vec![], auth: None, error: None, pages: 0, version: None, unchanged: true };
+    let unchanged = |title: String| IngestResult { title, upsert: vec![], remove: vec![], raws: vec![], auth: None, error: None, pages: 0, version: None, unchanged: true, cut: None, stale: vec![] };
     let mut auth = None;
     let reads: Vec<Read>;
     let mut frame_errors: Vec<String> = Vec::new();
@@ -442,7 +442,7 @@ pub fn run_figma_ingest(mut job: IngestJob) -> Result<IngestResult, (MapError, O
     let error = err.map(|e| e.plain()).or_else(|| (!frame_errors.is_empty()).then(|| frame_errors.join(" ")));
     // Keep the old version when a frame was not read, so the next refresh tries it again.
     let version = (missing == 0 && frame_errors.is_empty()).then_some(tree.version.clone()).flatten();
-    Ok(IngestResult { title: cut(&tree.title, 200), upsert, remove, raws, auth, error, pages: tree.frames.len(), version, unchanged: false })
+    Ok(IngestResult { title: cut(&tree.title, 200), upsert, remove, raws, auth, error, pages: tree.frames.len(), version, unchanged: false, cut: None, stale: vec![] })
 }
 
 /// The app's own Figma connection: version first; on a new version, node data and image of every frame.

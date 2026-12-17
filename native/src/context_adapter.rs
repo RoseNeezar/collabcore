@@ -440,7 +440,7 @@ impl ContextAdapter for NotionAdapter {
 pub struct GoogleDriveAdapter;
 
 impl GoogleDriveAdapter {
-    fn extract_file_id(id_or_url: &str) -> String {
+    pub(crate) fn extract_file_id(id_or_url: &str) -> String {
         if !id_or_url.starts_with("http") {
             return id_or_url.to_string();
         }

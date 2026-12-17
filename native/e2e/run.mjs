@@ -11,8 +11,8 @@ import { createConnection, createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { startFakeMcpServer } from "./fake-mcp.mjs";
-import { makePng, makeTextPng, makeEmlFixtures, makeLedgerEmails, LEDGER_EML } from "./fixtures.mjs";
+import { startFakeMcpServer, startFakeT3Server } from "./fake-mcp.mjs";
+import { makePng, makeTextPng, makeEmlFixtures, makeLedgerEmails, makePdf, LEDGER_EML } from "./fixtures.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const NATIVE = path.join(ROOT, "native");
@@ -421,6 +421,9 @@ let treeMcp13;
 let figmaMcp15;
 let figmaMcp16;
 let treeMcp16;
+let treeMcp19;
+let driveMcp19;
+let fakeT319;
 let launchedThreadId = null;
 const extraThreadsToArchive = [];
 const apps = [];
@@ -3311,7 +3314,7 @@ try {
     check((await rpc(srv, "tools/list", {}, "wrong-token")).status === 401, "pull server: a wrong token is refused");
     const init = (await rpc(srv, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "1" } })).body;
     const names = (await rpc(srv, "tools/list", {})).body?.result?.tools?.map((t) => t.name);
-    check(init?.result?.serverInfo?.name === "collabcore" && JSON.stringify(names) === JSON.stringify(["list_context", "get_page", "get_spec", "list_notices", "list_decisions", "send_proposal", "get_frame", "list_open_items", "get_item"]), "pull server: MCP initialize and tools/list (list_context, get_page, get_spec, list_notices, list_decisions, send_proposal, get_frame, list_open_items, get_item)");
+    check(init?.result?.serverInfo?.name === "collabcore" && JSON.stringify(names) === JSON.stringify(["list_context", "get_page", "get_spec", "list_notices", "list_decisions", "send_proposal", "get_frame", "list_open_items", "get_item", "get_ingest_skill"]), "pull server: MCP initialize and tools/list (list_context, get_page, get_spec, list_notices, list_decisions, send_proposal, get_frame, list_open_items, get_item, get_ingest_skill)");
     let full = 0;
     for (const w of tree.list()) if ((await tool(srv, "get_page", { id: `${mapId}/${w.id}` }))?.text === tree.render(w.id)) full += 1;
     check(full === 50, `pull server: get_page returns the full text of every page (${full} of 50)`);
@@ -4608,6 +4611,273 @@ try {
     check(archivedErr === "ok", `ledger: all ${all.length} helper threads are archived (${l.contextMaps.jobThreads.length} for the maps, ${l.questions.jobThreads.length} for the questions) (${archivedErr})`);
   }
 
+  // ---- Scenario 19 (phase 2, lane 3): page attachments, a Google Drive map, Notion's real fetch format with a child database,
+  // the item cap on the card, a real agent through the pull server, pull-register against a stand-in T3 Code, and the shipped
+  // ingest skill. Vic (V) owns a stored board; Xan (X) joins with a stand-in T3 Code; Wyn (W) builds a map past a lowered cap. ----
+  if (runs(19)) {
+    treeMcp19 = await startFakeMcpServer({ mode: "notion-tree", small: true });
+    driveMcp19 = await startFakeMcpServer({ mode: "gdrive" });
+    fakeT319 = await startFakeT3Server();
+    const tree = treeMcp19.control.tree;
+    const drive = driveMcp19.control.drive;
+    const quotesId = tree.idByTitle("Quotes");
+    const quotesApi = tree.idByTitle("Quotes API");
+    tree.addAttachment(quotesApi, { kind: "image", name: "rate-card.png", caption: "Rate card screenshot", bytes: makeTextPng(["RATE CARD", "CODE ZETA 4821"], 6) });
+    tree.addAttachment(quotesApi, { kind: "pdf", name: "refund-terms.pdf", caption: "Refund terms", bytes: makePdf(["Refund terms for quotes.", "Refunds above 750 EUR need a second approver.", "Reference KAPPA 3390."]) });
+    const ratesDb = tree.addDatabase(quotesId, "Rate tables", "Columns: Region (title), Base rate (number), Updated (date). UNIQUE_RATES_DB_V1");
+    const shots = SHOTS ? path.join(SHOTS, "phase2-lane3") : null;
+    const dataV = path.join(tmp, "l3-vic");
+    const dataX = path.join(tmp, "l3-xan");
+    const dataW = path.join(tmp, "l3-wyn");
+    extraDirs.push(dataV, dataX, dataW);
+    // Xan's app talks to the stand-in T3 Code with a made-up token; it never reaches the live one.
+    mkdirSync(dataX, { recursive: true });
+    writeFileSync(path.join(dataX, "auth.json"), JSON.stringify({ tokens: { access_token: "fake-t3-token", scope: "orchestration:read orchestration:operate" } }));
+    // The test build fails the read of the page ids in this file, like a helper thread that fails.
+    const failFile = path.join(tmp, "l3-fail-read.txt");
+    writeFileSync(failFile, "");
+    const V = new App("V", dataV, { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_MCP_NOTION_URL: treeMcp19.url, COLLABCORE_MCP_GOOGLE_DRIVE_URL: driveMcp19.url, COLLABCORE_TEST_FAIL_READ: failFile });
+    const X = new App("X", dataX, { COLLABCORE_ROOM_URL: roomUrl, T3_ORIGIN: fakeT319.origin });
+    const W = new App("W", dataW, { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_MCP_NOTION_URL: treeMcp19.url, COLLABCORE_TEST_MAX_ITEMS: "3" });
+    apps.push(V, X, W);
+    V.start();
+    X.start();
+    W.start();
+    const rpc = async (server, method, params, token = server.token) => {
+      const res = await fetch(server.url, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+      return { status: res.status, body: res.status === 200 ? await res.json() : null };
+    };
+    const tool = async (server, name, args) => (await rpc(server, "tools/call", { name, arguments: args })).body?.result?.structuredContent;
+    const mapBy = (s, source) => s.contextMaps.maps.find((m) => m.source === source);
+    const noErrors = (s) => Object.keys(s.contextMaps.errors).length === 0;
+    const firstRun = async (app, name) => {
+      await app.until((s) => s.screen === "name", 20000, "first run");
+      await app.type("in-name", name);
+      await app.click("continue");
+      await app.until((s) => s.screen === "pick", 5000, "pick a board");
+    };
+    const storedBoard = async (app, title) => {
+      await app.type("in-board", title);
+      await app.click("sharing-opt-stored");
+      await app.until((s) => s.createSharingMode === "stored", 5000, "stored sharing picked");
+      await app.click("create-board");
+      return app.until((s) => s.screen === "board" && s.live && s.sharingMode === "stored", 20000, "stored board open");
+    };
+    const connectSource = async (app, menuId, server, key) => {
+      await app.click("view-context");
+      await app.click("board-ctx-add");
+      await app.until((s) => s.contextMenu, 5000, "context menu");
+      await app.click(menuId);
+      await app.until((s) => s.sourceConnect?.stage === "signing-in" && s.webview?.current?.startsWith(`${server.origin}/authorize`), 20000, `${key} sign-in page`);
+      await app.webClick("Approve access", false, "source-connect-view");
+      await app.until((s) => s.connectedSources?.includes(key) && s.contextPicker && !s.contextPicker.loading, 20000, `${key} connected`);
+      await app.click("ctx-picker-cancel");
+    };
+    const buildMap = async (app, url, done, what) => {
+      await app.click("view-context");
+      await app.click("map-add");
+      await app.until((s) => s.contextMaps.formOpen, 5000, "map form");
+      await app.type("in-map-url", url);
+      await app.click("map-build");
+      return app.until((s) => (done(s) && Object.keys(s.contextMaps.busy).length === 0) || !noErrors(s), 15 * 60000, what);
+    };
+    const tokenOf = (dir) => JSON.parse(readFileSync(path.join(dir, "auth.json"), "utf8")).tokens.access_token;
+    const archivedIn = async (dir, ids) => {
+      for (const id of ids) {
+        const t = (await mcp(tokenOf(dir), "t3_thread_read", { threadId: id, limit: 1 }))?.result?.structuredContent?.thread;
+        if (!t || t.archived !== true) return `${id}: ${JSON.stringify(t ? { archived: t.archived, status: t.status } : null)}`;
+      }
+      return null;
+    };
+
+    console.log("scenario 19 setup: Vic's stored board, T3 Code, Notion and Google Drive through the app's own connections");
+    await firstRun(V, "Vic");
+    await storedBoard(V, `Lane3 board ${TAG}`);
+    let v = await connectT3(V);
+    const vicId = v.me.id;
+    await V.click("board-project-change");
+    await V.click(`board-project-opt-${v.projects.indexOf("No project")}`);
+    await V.until((s) => s.boardProject === "No project", 10000, "board project set");
+    await connectSource(V, "ctx-menu-notion", treeMcp19, "notion");
+    await connectSource(V, "ctx-menu-drive", driveMcp19, "google-drive");
+    check(true, "lane 3: Vic connected Notion and Google Drive through the app's own MCP connections");
+
+    console.log("scenario 19: a Notion map from the real fetch format, with a child database and two page attachments");
+    treeMcp19.control.resetCounts();
+    const pagesWant = tree.list();
+    v = await buildMap(V, tree.rootUrl, (s) => mapBy(s, "Notion")?.items.filter((i) => i.kind === "attachment").length === 2, "Notion map with attachments");
+    check(noErrors(v), `lane 3: the Notion map built with no error ${JSON.stringify(v.contextMaps.errors)}`);
+    const nmap = mapBy(v, "Notion");
+    const pageItems = nmap.items.filter((i) => i.kind === "page");
+    check(
+      pageItems.length === pagesWant.length && pagesWant.every((w) => pageItems.find((i) => i.id === w.id)?.parentId === w.parentId && pageItems.find((i) => i.id === w.id).title === w.title),
+      `notion format: the crawl followed <page url> sub-pages and a <database url> child inside notion-fetch's <content> (${pageItems.length} of ${pagesWant.length} pages, same parents)`,
+    );
+    check(pageItems.find((i) => i.id === ratesDb)?.parentId === quotesId, "notion format: the child database is a node under its page");
+    check((treeMcp19.control.stats.perTool["notion-fetch"] ?? 0) === pagesWant.length, `notion format: one notion-fetch per node (${treeMcp19.control.stats.perTool["notion-fetch"]})`);
+    check(pageItems.every((i) => i.editedAt === pagesWant.find((w) => w.id === i.id).editedAt), "notion format: the edit time comes from the fetch result's metadata");
+    const srv = v.contextMaps.pullServer;
+    let same = 0;
+    for (const w of pagesWant) if ((await tool(srv, "get_page", { id: `${nmap.id}/${w.id}` }))?.text === tree.render(w.id)) same += 1;
+    check(same === pagesWant.length, `notion format: the stored copy is the page without the "Here is the result" line (${same} of ${pagesWant.length})`);
+
+    const atts = nmap.items.filter((i) => i.kind === "attachment");
+    const img = atts.find((i) => i.title.startsWith("Image"));
+    const pdf = atts.find((i) => i.title.startsWith("PDF"));
+    check(img && pdf && atts.every((a) => a.parentId === quotesApi), `attachments: the image and the PDF of Quotes API are map items under it (${atts.map((a) => a.title)})`);
+    check(treeMcp19.control.fileRequests === 2, `attachments: the app downloaded both files by plain code (${treeMcp19.control.fileRequests})`);
+    const imgText = (await tool(srv, "get_page", { id: `${nmap.id}/${img?.id}` }))?.text ?? "";
+    const pdfText = (await tool(srv, "get_page", { id: `${nmap.id}/${pdf?.id}` }))?.text ?? "";
+    check(/ZETA\s*4821/i.test(imgText), `attachments: the agent read the image; its searchable text has the code in the picture (${JSON.stringify(imgText.slice(0, 200))})`);
+    check(/KAPPA\s*3390/i.test(pdfText) && /750/.test(pdfText), `attachments: the agent read the PDF; its searchable text has the PDF's words (${JSON.stringify(pdfText.slice(0, 200))})`);
+    check(
+      atts.every((a) => a.summary.trim().length > 0 && a.summary.length <= 400 && a.url === tree.urlOf(quotesApi) && a.ingested.by === vicId && a.ingested.model === MODEL.split("/")[1] && /^m[0-9a-f]{40}$/.test(a.contentId) && /^[0-9a-f]{64}$/.test(a.hash)),
+      "attachments: each has a short summary, a link back to the page that holds the file, provenance, and a stored copy",
+    );
+    check((await V.exists(`map-item-${img?.id}`)) && (await V.exists(`map-item-${pdf?.id}`)), "attachments: both show as rows in the map");
+    await V.click(`map-item-${img.id}`);
+    await V.until((s) => s.contextMaps.openItem?.[1] === img.id, 5000, "image row open");
+    await V.reveal(`map-${nmap.id}`);
+    await V.snapTo(shots, "map-attachments.png");
+    await V.click(`map-item-${img.id}`);
+    const vToken = tokenOf(dataV);
+    const jobText = JSON.stringify((await mcp(vToken, "t3_thread_read", { threadId: v.contextMaps.jobThreads[0], limit: 50 }))?.result?.structuredContent?.items ?? []);
+    const at = jobText.indexOf("You run one job of the CollabCore ingest skill");
+    check(
+      at >= 0 && jobText.includes("The job `read-items` follows them") && jobText.includes("# CollabCore ingest") && jobText.includes("CollabCore holds no source keys"),
+      `skill: the helper thread's prompt opens with the shipped SKILL.md and names the read-items job (${JSON.stringify(jobText.slice(Math.max(0, at), at + 300) || jobText.slice(0, 600))})`,
+    );
+
+    check(
+      !/KAPPA|ZETA|4821|3390/.test(tree.render(quotesApi)) && !/KAPPA|ZETA|4821|3390/.test(jobText),
+      "attachments: the two codes exist only in the PDF bytes and the PNG pixels, not in the page text or the job prompt, so the agent read the files",
+    );
+
+    console.log("scenario 19: a changed page whose re-read fails keeps its attachments, marked stale");
+    const attIds = [img.id, pdf.id];
+    const oldAtt = Object.fromEntries(atts.map((a) => [a.id, a]));
+    const oldEdited = pageItems.find((i) => i.id === quotesApi).editedAt;
+    tree.editPage(quotesApi, "OpenAPI notes for the Quotes service, edited. UNIQUE_QUOTES_API_V2");
+    writeFileSync(failFile, quotesApi);
+    await V.click("view-context");
+    await V.click(`map-refresh-${nmap.id}`);
+    v = await V.until((s) => (s.contextMaps.stale?.[nmap.id]?.length ?? 0) > 0 && Object.keys(s.contextMaps.busy).length === 0, 120000, "refresh with a failed read");
+    let n2 = mapBy(v, "Notion");
+    check(
+      attIds.every((id) => n2.items.find((i) => i.id === id)?.summary === oldAtt[id].summary) && n2.items.find((i) => i.id === quotesApi)?.editedAt === oldEdited,
+      "stale: the page and both attachments stay on the map as they were when the re-read fails",
+    );
+    check([quotesApi, ...attIds].every((id) => v.contextMaps.stale[nmap.id].includes(id)) && /not summarised/.test(v.contextMaps.errors[nmap.id] ?? ""), `stale: they are marked stale and the card says the read failed (${JSON.stringify(v.contextMaps.stale)})`);
+    check((await V.exists(`map-stale-${img.id}`)) && /ZETA\s*4821/i.test((await tool(srv, "get_page", { id: `${nmap.id}/${img.id}` }))?.text ?? ""), "stale: the row shows \"Out of date\" and the old attachment text is still fetchable");
+    await V.reveal(`map-stale-${img.id}`);
+    await V.snapTo(shots, "map-stale.png");
+    writeFileSync(failFile, "");
+    await V.click(`map-refresh-${nmap.id}`);
+    v = await V.until((s) => !s.contextMaps.stale?.[nmap.id] && Object.keys(s.contextMaps.busy).length === 0 && mapBy(s, "Notion")?.items.find((i) => i.id === quotesApi)?.editedAt === tree.get(quotesApi).editedAt, 10 * 60000, "refresh that reads the page again");
+    n2 = mapBy(v, "Notion");
+    check(noErrors(v) && attIds.every((id) => n2.items.some((i) => i.id === id && i.kind === "attachment")) && !(await V.exists(`map-stale-${img.id}`)), "stale: the next refresh reads the page and its attachments again, keeps their ids, and clears the mark");
+
+    console.log("scenario 19: a Google Drive folder map through the app's own Drive connection");
+    driveMcp19.control.resetCounts();
+    const driveWant = drive.list().filter((f) => f.mimeType === drive.FOLDER || f.mimeType === drive.GDOC);
+    v = await buildMap(V, drive.rootUrl, (s) => mapBy(s, "Google Drive")?.items.length === driveWant.length, "Drive map built");
+    check(noErrors(v), `gdrive: the Drive map built with no error ${JSON.stringify(v.contextMaps.errors)}`);
+    const dmap = mapBy(v, "Google Drive");
+    check(
+      dmap.title === "Mobile app specs" && driveWant.every((f) => dmap.items.find((i) => i.id === f.id)?.parentId === f.parentId && dmap.items.find((i) => i.id === f.id).title === f.title && dmap.items.find((i) => i.id === f.id).url === f.url),
+      `gdrive: a Drive folder became one map with its folders and Docs in the same tree (${dmap.items.length} items)`,
+    );
+    check(!dmap.items.some((i) => i.title === "Pricing sheet"), "gdrive: a file that is not a Google Doc is left out");
+    const dt = driveMcp19.control.stats.perTool;
+    check(dt.get_file_metadata === 1 && dt.search_files === 3 && dt.read_file_content === 3, `gdrive: plain code listed folders with search_files ('<id>' in parents, following nextPageToken) and read each Doc with read_file_content (${JSON.stringify(dt)})`);
+    check(
+      dmap.items.every((i) => i.editedAt === drive.get(i.id).modifiedTime && i.summary.trim().length > 0 && i.ingested.by === vicId && i.ingested.model === MODEL.split("/")[1]),
+      "gdrive: every item has the Drive modified time, a summary and provenance",
+    );
+    const signupId = driveWant.find((f) => f.title === "Sign-up flow").id;
+    check((await tool(srv, "get_page", { id: `${dmap.id}/${signupId}` }))?.text === drive.get(signupId).content, "gdrive: get_page returns the Doc's full text");
+    check(dmap.items.find((i) => i.id === signupId).contracts.includes("POST /signup"), "gdrive: the Doc's contract names are read like a Notion page's");
+
+    console.log("scenario 19: the shipped ingest skill on the pull server");
+    const listed = (await rpc(srv, "tools/list", {})).body?.result?.tools?.map((t) => t.name) ?? [];
+    const skill = await tool(srv, "get_ingest_skill", {});
+    const skillFile = (f) => readFileSync(path.join(ROOT, "skills/collabcore-ingest", f), "utf8");
+    check(
+      listed.includes("get_ingest_skill") && skill?.skill === skillFile("SKILL.md") && skill.schema === skillFile("schema.md") && ["list-tree", "read-items", "describe-frames", "collect-asks", "link-answers"].every((j) => skill.jobs?.[j] === skillFile(`jobs/${j}.md`)),
+      "skill: get_ingest_skill returns SKILL.md, schema.md and the five job files as shipped",
+    );
+
+    console.log("scenario 19: a real agent reads a page and the spec through the pull server");
+    const signupCard = await newCard(V, "Sign-up work", "Build the sign-up flow");
+    await V.click("spec-edit");
+    await V.type("in-spec", "Sign-up uses a one-time code. Codes last 10 minutes.");
+    await V.click("spec-save");
+    await V.until((s) => s.cards.find((c) => c.id === signupCard)?.spec, 10000, "spec saved");
+    const cfgFile = path.join(tmp, "l3-mcp.json");
+    writeFileSync(cfgFile, JSON.stringify({ mcpServers: { collabcore: { type: "http", url: srv.url, headers: { Authorization: `Bearer ${srv.token}` } } } }));
+    const calls0 = (await V.state()).contextMaps.pullCalls.length;
+    const pageRef = `${dmap.id}/${signupId}`;
+    const ask = `Use the collabcore MCP tools. Call get_page with id "${pageRef}". Then call get_spec with cardId "${signupCard}". Reply with exactly two lines: the line of the page text that contains UNIQUE_DRIVE_SIGNUP, then the spec text. Copy both exactly.`;
+    let agentOut = "";
+    try {
+      agentOut = execFileSync("claude", ["-p", "--model", "claude-haiku-5-5", "--strict-mcp-config", "--mcp-config", cfgFile, "--allowedTools", "mcp__collabcore__get_page,mcp__collabcore__get_spec", "--no-session-persistence"], { cwd: tmp, input: ask, encoding: "utf8", timeout: 300000 });
+    } catch (e) {
+      agentOut = `claude failed: ${e.message} ${e.stdout ?? ""}`;
+    }
+    const seen = (await V.state()).contextMaps.pullCalls.slice(calls0);
+    check(seen.includes(`get_page ${pageRef}`) && seen.includes(`get_spec ${signupCard}`), `pull: the pull server saw a real agent (claude -p, claude-haiku-5-5) call get_page and get_spec (${JSON.stringify(seen)})`);
+    check(agentOut.includes("UNIQUE_DRIVE_SIGNUP_V1") && agentOut.includes("Codes last 10 minutes"), `pull: the agent's answer holds the page text and the spec (${JSON.stringify(agentOut.trim().slice(0, 300))})`);
+
+    console.log("scenario 19: the pull-register button, against a stand-in T3 Code");
+    await V.click("share-link");
+    const link = (await V.state()).clipboard;
+    await firstRun(X, "Xan");
+    await X.type("in-link", link);
+    await X.click("join-board");
+    let x = await X.until((s) => s.screen === "board" && s.live && s.boardProject === "No project" && s.contextMaps.maps.length === 2, 30000, "Xan joined and sees the maps");
+    const noProject = (await mcp(vToken, "t3_project_list", { limit: 100 }))?.result?.structuredContent?.projects?.find((p) => p.title === "No project");
+    await X.click("view-context");
+    await X.click("pull-register");
+    x = await X.until((s) => s.contextMaps.registered, 15000, "registered");
+    const updates = () => fakeT319.control.calls.filter((c) => c.name === "t3_mcp_server_update");
+    const reg = updates().at(-1)?.arguments;
+    check(
+      reg?.name === "collabcore" && reg.projectId === noProject?.id && reg.server?.url === x.contextMaps.pullServer.url && reg.server?.headers?.Authorization === `Bearer ${x.contextMaps.pullServer.token}` && Object.keys(reg).sort().join() === "name,projectId,server",
+      `pull-register: the button sends t3_mcp_server_update with the board's project, the name "collabcore", and this app's pull server URL and token (${JSON.stringify(reg && { ...reg, server: { ...reg.server, headers: "…" } })})`,
+    );
+    await X.snapTo(shots, "pull-registered.png");
+    await X.click("pull-unregister");
+    await X.until((s) => !s.contextMaps.registered, 15000, "unregistered");
+    check(updates().at(-1)?.arguments?.server === null, "pull-register: Stop sends the same call with server null");
+    fakeT319.control.refuseServerUpdate = true;
+    await X.click("pull-register");
+    x = await X.until((s) => s.toast?.includes("full-access"), 15000, "refusal shown");
+    check(!x.contextMaps.registered && x.toast.startsWith("T3 Code said no"), `pull-register: T3 Code's refusal for a caller without full access shows plainly and nothing is marked registered (${x.toast})`);
+
+    console.log("scenario 19: the item cap shows on the map card");
+    await firstRun(W, "Wyn");
+    await storedBoard(W, `Cap board ${TAG}`);
+    await connectT3(W);
+    await connectSource(W, "ctx-menu-notion", treeMcp19, "notion");
+    let w = await buildMap(W, tree.rootUrl, (s) => s.contextMaps.maps[0]?.items.length > 0, "capped map built");
+    check(noErrors(w), `cap: the capped map built with no error ${JSON.stringify(w.contextMaps.errors)}`);
+    const cmap = w.contextMaps.maps[0];
+    check(
+      cmap.items.filter((i) => i.kind === "page").length === 3 && JSON.stringify(w.contextMaps.cut[cmap.id]) === "[3,6]",
+      `cap: with the cap at 3 (test build), the crawl kept 3 pages and counted 6 seen (${JSON.stringify(w.contextMaps.cut)})`,
+    );
+    check(await W.exists(`map-cut-${cmap.id}`), "cap: the map card shows the line \"Map stopped at 3 of 6+ pages\"");
+    await W.reveal(`map-cut-${cmap.id}`);
+    await W.snapTo(shots, "map-cut.png");
+
+    v = await V.state();
+    w = await W.state();
+    const archErr =
+      (await waitFor(async () => ((await archivedIn(dataV, v.contextMaps.jobThreads)) === null && (await archivedIn(dataW, w.contextMaps.jobThreads)) === null ? "ok" : null), 30000, "helper threads archived").catch(() => null)) ??
+      `${await archivedIn(dataV, v.contextMaps.jobThreads)} ${await archivedIn(dataW, w.contextMaps.jobThreads)}`;
+    check(archErr === "ok", `lane 3: all ${v.contextMaps.jobThreads.length + w.contextMaps.jobThreads.length} helper threads are archived (${archErr})`);
+  }
+
   console.log(`\nPASS: ${checks} checks`);
   }
 } catch (e) {
@@ -4635,6 +4905,9 @@ try {
   if (figmaMcp15) await figmaMcp15.close().catch(() => {});
   if (figmaMcp16) await figmaMcp16.close().catch(() => {});
   if (treeMcp16) await treeMcp16.close().catch(() => {});
+  if (treeMcp19) await treeMcp19.close().catch(() => {});
+  if (driveMcp19) await driveMcp19.close().catch(() => {});
+  if (fakeT319) await fakeT319.close().catch(() => {});
   for (const dir of [dataA, dataB, dataC, ...extraDirs]) try { rmSync(webStore(dir), { recursive: true, force: true }); } catch {}
   if (pairingLinks.length) console.log(`pairing links made by the test (label "CollabCore test"): ${pairingLinks.join(", ")}; plus one made by the app in scenario 1 (label "CollabCore")`);
   if (!process.exitCode && !process.env.KEEP_DATA) rmSync(tmp, { recursive: true, force: true });
