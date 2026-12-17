@@ -48,8 +48,9 @@ Map caps: 400 items per map, 60 items per write. Attachments (`kind` = `attachme
 | `flags` | list | no repeats. Allowed: orphaned, conflict, mismatch, ambiguous, no-owner, duplicate, reversed, partial |
 | `candidates` | id list | 100 entries. Asks that an ambiguous answer could mean |
 | `ownerId` | string or null | |
+| `ownerLeft` | string or null | the member who owned it and left the board; set by the room only |
 | `raisedBy` | string | 200 characters |
-| `answer` | proof plus `why`, `sure`, or null | `why` 2,000 characters, `sure` true or false. `sure` false shows as "possibly answered" |
+| `answer` | proof plus `why`, `sure`, `left`, or null | `why` 2,000 characters, `sure` true or false. `sure` false shows as "possibly answered". `left` 2,000 characters: the part still open after a partial answer, else "" |
 | `regionId` | string or null | |
 | `scope` | id list | 100 entries |
 | `closedInSource` | boolean | |
@@ -66,7 +67,7 @@ Ledger caps: 40 items per write.
 | `author` | string | 200 characters |
 | `at` | string | 40 characters |
 | `url` | string | empty or https. Deep link to the comment, block or message |
-| `source` | `figma`, `notion`, `email`, `file`, `manual` | |
+| `source` | `figma`, `notion`, `email`, `file`, `manual`, `linear` | `linear`: a ticket that disagrees with the design, set by the app |
 | `attachment` | `{url, text, summary}` or null | `text` 4,000 characters, `summary` 400 characters, `url` empty or https |
 | `frameId` | string or null | id of the frame item |
 | `crop` | string or null | content id of a cropped image, set by the app |

@@ -404,6 +404,7 @@ pub enum ContextSource {
     Figma,
     Slack,
     Github,
+    Linear,
     Link,
 }
 
@@ -432,6 +433,8 @@ impl ContextSource {
             Self::Slack
         } else if host == "github.com" || host.ends_with(".github.com") || host == "gist.github.com" {
             Self::Github
+        } else if host == "linear.app" {
+            Self::Linear
         } else {
             Self::Link
         }
@@ -444,6 +447,7 @@ impl ContextSource {
             Self::Figma => "Figma",
             Self::Slack => "Slack",
             Self::Github => "GitHub",
+            Self::Linear => "Linear",
             Self::Link => "Link",
         }
     }
@@ -455,6 +459,7 @@ impl ContextSource {
             Self::Figma => "F",
             Self::Slack => "S",
             Self::Github => "G",
+            Self::Linear => "Li",
             Self::Link => "L",
         }
     }
@@ -867,6 +872,7 @@ pub enum ProofSource {
     Email,
     File,
     Manual,
+    Linear,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -896,6 +902,9 @@ pub struct LedgerAnswer {
     pub why: String,
     /// false shows as "possibly answered".
     pub sure: bool,
+    /// The part of the ask still open when this answers only part of it, else "".
+    #[serde(default)]
+    pub left: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -931,6 +940,9 @@ pub struct LedgerItem {
     #[serde(default)]
     pub candidates: Vec<String>,
     pub owner_id: Option<String>,
+    /// The member who owned it and left the board; the lead holds it until it gets a new owner.
+    #[serde(default)]
+    pub owner_left: Option<String>,
     pub raised_by: String,
     pub answer: Option<LedgerAnswer>,
     pub region_id: Option<String>,
@@ -980,6 +992,9 @@ pub struct Board {
     pub decisions: BTreeMap<String, Decision>,
     #[serde(default, deserialize_with = "deserialize_lossy_map")]
     pub ledger: BTreeMap<String, LedgerItem>,
+    /// Members who left the board. Their records stay so their names still show.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<String>,
 }
 
 impl Board {
@@ -1015,6 +1030,9 @@ pub enum Op {
     },
     #[serde(rename = "member.put")]
     MemberPut { member: Member },
+    /// A member leaves the board; their open ledger items go to the lead.
+    #[serde(rename = "member.leave")]
+    MemberLeave { id: String },
     #[serde(rename = "card.add")]
     CardAdd { card: Json },
     #[serde(rename = "card.patch")]
@@ -1231,6 +1249,21 @@ pub fn apply_op(board: &mut Board, op: &Op) {
         }
         Op::MemberPut { member } => {
             board.members.insert(member.id.clone(), member.clone());
+            board.left.retain(|l| *l != member.id);
+        }
+        Op::MemberLeave { id } => {
+            if !board.members.contains_key(id) || board.owner_id.as_deref() == Some(id.as_str()) || board.left.contains(id) {
+                return;
+            }
+            let lead = board.owner_id.clone();
+            for item in board.ledger.values_mut() {
+                let open = item.state == LedgerState::Open || (item.state == LedgerState::Answered && item.answer.as_ref().is_some_and(|a| !a.sure));
+                if item.owner_id.as_deref() == Some(id.as_str()) && open {
+                    item.owner_id = lead.clone();
+                    item.owner_left = Some(id.clone());
+                }
+            }
+            board.left.push(id.clone());
         }
         Op::CardAdd { card } => {
             if let Some(id) = card.get("id").and_then(Value::as_str) {
@@ -1453,6 +1486,7 @@ pub fn apply_op(board: &mut Board, op: &Op) {
         Op::LedgerOwner { id, owner_id } => {
             if let Some(item) = board.ledger.get_mut(id) {
                 item.owner_id = owner_id.clone();
+                item.owner_left = None;
             }
         }
         Op::Unknown => {}

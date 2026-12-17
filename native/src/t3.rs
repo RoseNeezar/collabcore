@@ -874,6 +874,7 @@ fn default_connector_name(url: &str, source: ContextSource) -> String {
         ContextSource::Figma => "Figma".into(),
         ContextSource::Slack => "Slack".into(),
         ContextSource::Github => "GitHub".into(),
+        ContextSource::Linear => "Linear".into(),
         ContextSource::Link => url_host(url)
             .map(|h| h.strip_prefix("www.").unwrap_or(&h).to_string())
             .filter(|h| !h.is_empty())

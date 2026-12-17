@@ -889,6 +889,16 @@ impl CollabCore {
         }
     }
 
+    /// Leaves the board for good: the room records it and hands this member's open questions to the lead.
+    /// The board leaves this computer's list once the room has applied it.
+    pub fn leave_board(&mut self, cx: &mut Context<Self>) {
+        if !self.live {
+            return self.toast("Connect to the board first", cx);
+        }
+        let id = self.my_id().to_string();
+        self.send(Op::MemberLeave { id }, cx);
+    }
+
     pub fn remove_saved_room(&mut self, id: String, cx: &mut Context<Self>) {
         let mut rooms: Rooms = store::read_rooms(&self.cfg.data_dir);
         rooms.rooms.retain(|r| r.id != id);
@@ -1281,6 +1291,11 @@ impl CollabCore {
                 }
             }
             RoomEvent::Message(ServerMessage::Op { op, .. }) => {
+                if matches!(&op, Op::MemberLeave { id } if id == self.my_id()) {
+                    if let Some(room) = self.room.as_ref().map(|r| r.id.clone()) {
+                        return self.remove_saved_room(room, cx);
+                    }
+                }
                 let mut mode_changed = false;
                 if let Some(b) = self.board.as_mut() {
                     let prev_mode = b.sharing_mode;

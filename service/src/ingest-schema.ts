@@ -20,10 +20,10 @@ const MAP_ITEM_KEYS = new Set(["id", "parentId", "title", "url", "kind", "summar
 const INGESTED_KEYS = new Set(["by", "model", "at"]);
 const PROOF_KEYS = ["quote", "author", "at", "url", "source", "attachment", "frameId", "crop"];
 const ASK_KEYS = new Set(PROOF_KEYS);
-const ANSWER_KEYS = new Set([...PROOF_KEYS, "why", "sure"]);
+const ANSWER_KEYS = new Set([...PROOF_KEYS, "why", "sure", "left"]);
 const ATTACHMENT_KEYS = new Set(["url", "text", "summary"]);
 const LEDGER_KEYS = new Set([
-  "id", "ask", "state", "flags", "candidates", "ownerId", "raisedBy", "answer", "regionId", "scope", "closedInSource", "decisionId", "ingested",
+  "id", "ask", "state", "flags", "candidates", "ownerId", "ownerLeft", "raisedBy", "answer", "regionId", "scope", "closedInSource", "decisionId", "ingested",
 ]);
 const LEDGER_FLAGS = new Set(["orphaned", "conflict", "mismatch", "ambiguous", "no-owner", "duplicate", "reversed", "partial"]);
 
@@ -90,7 +90,7 @@ function proofError(v: unknown, keys: Set<string>, name: string): string | null 
   if (!isStr(v.author, MAX_TITLE)) return `${name}.author`;
   if (!isStr(v.at, 40)) return `${name}.at`;
   if (!isUrl(v.url)) return `${name}.url`;
-  if (!["figma", "notion", "email", "file", "manual"].includes(v.source as string)) return `${name}.source`;
+  if (!["figma", "notion", "email", "file", "manual", "linear"].includes(v.source as string)) return `${name}.source`;
   const a = v.attachment;
   if (a !== null) {
     if (!isObject(a) || exactKeys(a, ATTACHMENT_KEYS) || !isUrl(a.url) || !isStr(a.text, MAX_ATTACHMENT_TEXT) || !isStr(a.summary, MAX_SUMMARY)) {
@@ -116,6 +116,7 @@ export function ledgerItemError(v: unknown, sender: string): string | null {
   }
   if (!Array.isArray(v.candidates) || v.candidates.length > MAX_LEDGER_LIST || !v.candidates.every(isId)) return "candidates";
   if (!isOptId(v.ownerId)) return "ownerId";
+  if (!isOptId(v.ownerLeft)) return "ownerLeft";
   if (!isStr(v.raisedBy, MAX_TITLE)) return "raisedBy";
   if (v.answer !== null) {
     const answer = proofError(v.answer, ANSWER_KEYS, "answer");
@@ -123,6 +124,7 @@ export function ledgerItemError(v: unknown, sender: string): string | null {
     const ans = v.answer as Record<string, unknown>;
     if (!isStr(ans.why, MAX_TEXT)) return "answer.why";
     if (typeof ans.sure !== "boolean") return "answer.sure";
+    if (!isStr(ans.left, MAX_TEXT)) return "answer.left";
   }
   if (!isOptId(v.regionId)) return "regionId";
   if (!Array.isArray(v.scope) || v.scope.length > MAX_LEDGER_LIST || !v.scope.every(isId)) return "scope";

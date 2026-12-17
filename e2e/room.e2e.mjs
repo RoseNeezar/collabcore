@@ -1052,10 +1052,10 @@ async function main() {
   // Ledger: validation, confirm accept and reject, reversed decision.
   const proof = (quote) => ({ quote, author: "Dana", at: "2026-12-10", url: "https://www.figma.com/file/abc", source: "figma", attachment: null, frameId: null, crop: null });
   const li = (id, extra = {}) => ({
-    id, ask: proof(`Question ${id}`), state: "open", flags: [], candidates: [], ownerId: null, raisedBy: "Dana", answer: null, regionId: null,
+    id, ask: proof(`Question ${id}`), state: "open", flags: [], candidates: [], ownerId: null, ownerLeft: null, raisedBy: "Dana", answer: null, regionId: null,
     scope: ["v3-fe"], closedInSource: false, decisionId: null, ingested: { by: oth.id, model: "test-model", at: "2026-12-15T00:00:00Z" }, ...extra,
   });
-  const answer = (sure) => ({ ...proof("Yes, do it"), why: "Dana said yes", sure });
+  const answer = (sure) => ({ ...proof("Yes, do it"), why: "Dana said yes", sure, left: "" });
   op(VX, { op: "ledger.put", items: [li("L-bad", { state: "bogus" })], remove: [] });
   const badLedger = await refusedOn(VX, "ledger.put", null);
   op(VX, { op: "ledger.put", items: [li("L1"), li("L2", { state: "answered", answer: answer(false) }), li("L3", { state: "answered", answer: answer(true) })], remove: [] });
@@ -1149,7 +1149,33 @@ async function main() {
   v2.send({ t: "hello", member: oth, protocolVersion: 2 });
   const v2Closed = await v2.waitClosed();
   check("9v-t a v2 client is refused with update required", PROTOCOL_VERSION === 3 && v2Closed?.code === 4426 && v2Closed?.reason === "update required", JSON.stringify(v2Closed));
-  for (const c of [VO, VC, VA, VX]) c.ws.close();
+
+  // A member leaves: their open ledger items go to the lead (the board owner) to reassign; settled ones stay.
+  op(VX, { op: "ledger.put", items: [li("L5", { ownerId: oth.id }), li("L6", { ownerId: oth.id, state: "answered", answer: answer(true) })], remove: [] });
+  await echo(VO, (o) => o.op === "ledger.put" && o.items.some((i) => i.id === "L5"), "owned items");
+  op(VC, { op: "member.leave", id: oth.id });
+  const leaveOther = await refusedOn(VC, "member.leave", oth.id);
+  op(VO, { op: "member.leave", id: own.id });
+  const leaveLead = await refusedOn(VO, "member.leave", own.id);
+  op(VX, { op: "member.leave", id: oth.id });
+  await echo(VO, (o) => o.op === "member.leave" && o.id === oth.id, "member.leave");
+  const lv = boardOf(VO);
+  op(VO, { op: "ledger.owner", id: "L5", ownerId: oth.id });
+  const ownToLeft = await refusedOn(VO, "ledger.owner", "L5");
+  op(VO, { op: "ledger.owner", id: "L5", ownerId: cre.id });
+  await echo(VC, (o) => o.op === "ledger.owner" && o.id === "L5", "reassigned");
+  const re = boardOf(VC);
+  check(
+    "9v-u member.leave: only yourself, never the lead; open items go to the lead marked with who left; the lead reassigns to a member who stayed",
+    /only leave yourself/.test(leaveOther.reason) && /owner cannot leave/.test(leaveLead.reason) && JSON.stringify(lv.left) === JSON.stringify([oth.id]) && Boolean(lv.members[oth.id]) &&
+      lv.ledger.L5.ownerId === own.id && lv.ledger.L5.ownerLeft === oth.id && lv.ledger.L6.ownerId === oth.id && lv.ledger.L6.ownerLeft === null &&
+      /not a member/.test(ownToLeft.reason) && re.ledger.L5.ownerId === cre.id && re.ledger.L5.ownerLeft === null,
+    JSON.stringify({ left: lv.left, L5: [lv.ledger.L5.ownerId, lv.ledger.L5.ownerLeft], L6: [lv.ledger.L6.ownerId, lv.ledger.L6.ownerLeft], r: [leaveOther.reason, leaveLead.reason, ownToLeft.reason] }),
+  );
+  VX.ws.close();
+  const VX2 = await join(v3.id, v3.secret, oth);
+  check("9v-v a member who left and joins again is a member again", !(VX2.snapshot.board.left ?? []).includes(oth.id), JSON.stringify(VX2.snapshot.board.left));
+  for (const c of [VO, VC, VA, VX2]) c.ws.close();
 
   // 9k. Board creation flood rate limit (CREATE_ROOM_LIMITER: 20 per 60s per client address)
   const floodStatuses = [];

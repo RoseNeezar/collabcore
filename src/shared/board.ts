@@ -156,7 +156,7 @@ export type Proof = {
   author: string;
   at: string;
   url: string;
-  source: "figma" | "notion" | "email" | "file" | "manual";
+  source: "figma" | "notion" | "email" | "file" | "manual" | "linear";
   attachment: { url: string; text: string; summary: string } | null;
   frameId: string | null;
   crop: string | null;
@@ -171,8 +171,11 @@ export type LedgerItem = {
   flags: LedgerFlag[];
   candidates: string[];
   ownerId: MemberId | null;
+  /** The member who owned it and left the board; the lead holds it until it gets a new owner. */
+  ownerLeft: MemberId | null;
   raisedBy: string;
-  answer: (Proof & { why: string; sure: boolean }) | null;
+  /** `left`: the part of the ask that is still open when the answer covers only part of it, else "". */
+  answer: (Proof & { why: string; sure: boolean; left: string }) | null;
   regionId: string | null;
   scope: CardId[];
   closedInSource: boolean;
@@ -216,7 +219,7 @@ export type DirectLookup =
 
 export const PROTOCOL_VERSION = 3;
 
-export type ContextSource = "notion" | "google-drive" | "figma" | "slack" | "github" | "link";
+export type ContextSource = "notion" | "google-drive" | "figma" | "slack" | "github" | "linear" | "link";
 
 export type ContextVia = "mcp" | "link";
 
@@ -286,6 +289,7 @@ export function sourceOfUrl(url: string): ContextSource {
     if (host === "figma.com" || host.endsWith(".figma.com")) return "figma";
     if (host === "slack.com" || host.endsWith(".slack.com")) return "slack";
     if (host === "github.com" || host.endsWith(".github.com") || host === "gist.github.com") return "github";
+    if (host === "linear.app") return "linear";
   } catch {}
   return "link";
 }
@@ -331,6 +335,8 @@ export type Board = {
   proposals: Record<string, Proposal>;
   decisions: Record<string, Decision>;
   ledger: Record<string, LedgerItem>;
+  /** Members who left the board. Their records stay so their names still show. */
+  left?: MemberId[];
 };
 
 // Patches merge top-level fields, so a teammate dragging a card (x, y) never clobbers
@@ -339,6 +345,8 @@ export type Op =
   | { op: "board.rename"; name: string }
   | { op: "board.sharing"; mode: Exclude<SharingMode, "none">; directLookup?: DirectLookup }
   | { op: "member.put"; member: Member }
+  /** A member leaves the board; their open ledger items go to the lead (the board owner). */
+  | { op: "member.leave"; id: MemberId }
   | { op: "card.add"; card: Card }
   | { op: "card.patch"; id: CardId; patch: Record<string, unknown> }
   | { op: "card.del"; id: CardId }
@@ -425,8 +433,20 @@ export function applyOp(board: Board, op: Op): Board {
         return { ...board, sharingMode: op.mode, directLookup: op.directLookup };
       }
       return { ...board, sharingMode: op.mode };
-    case "member.put":
-      return { ...board, members: { ...board.members, [op.member.id]: op.member } };
+    case "member.put": {
+      const next = { ...board, members: { ...board.members, [op.member.id]: op.member } };
+      if (board.left?.includes(op.member.id)) next.left = board.left.filter((id) => id !== op.member.id);
+      return next;
+    }
+    case "member.leave": {
+      if (!has(board.members, op.id) || op.id === board.ownerId || board.left?.includes(op.id)) return board;
+      const ledger = { ...board.ledger };
+      for (const [id, item] of Object.entries(ledger)) {
+        const open = item.state === "open" || (item.state === "answered" && item.answer !== null && !item.answer.sure);
+        if (item.ownerId === op.id && open) ledger[id] = { ...item, ownerId: board.ownerId, ownerLeft: op.id };
+      }
+      return { ...board, left: [...(board.left ?? []), op.id], ledger };
+    }
     case "card.add":
       if (has(board.cards, op.card.id)) return board;
       if (op.card.kind === "thread" && !validParent(board, op.card.id, op.card.parentId)) return board;
@@ -612,7 +632,7 @@ export function applyOp(board: Board, op: Op): Board {
     }
     case "ledger.owner": {
       if (!has(board.ledger, op.id)) return board;
-      return { ...board, ledger: { ...board.ledger, [op.id]: { ...board.ledger[op.id], ownerId: op.ownerId } } };
+      return { ...board, ledger: { ...board.ledger, [op.id]: { ...board.ledger[op.id], ownerId: op.ownerId, ownerLeft: null } } };
     }
   }
 }
