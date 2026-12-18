@@ -1775,6 +1775,7 @@ impl CollabCore {
                     })),
             )
             .child(self.render_t3_status(cx))
+            .child(self.render_update_footer(cx))
     }
 
     fn nav_item(&self, view: BoardView, id: &'static str, label: &'static str, badge: usize, count: usize, cx: &mut Context<Self>) -> impl IntoElement {

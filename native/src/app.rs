@@ -249,6 +249,9 @@ pub struct CollabCore {
     /// The room refused this install's member id (another install holds it); the app stops retrying.
     pub member_refused: bool,
     pub update_required: bool,
+    /// A newer release found by the self-updater, and whether it is being installed.
+    pub update: Option<crate::update::Update>,
+    pub update_busy: bool,
     pub pending_ops: Vec<Op>,
     pub(crate) t3: Arc<T3>,
     pub connection: Connection,
@@ -481,6 +484,8 @@ impl CollabCore {
             room_error: None,
             member_refused: false,
             update_required: false,
+            update: None,
+            update_busy: false,
             pending_ops: vec![],
             t3,
             connection: Connection::Checking,
@@ -601,6 +606,7 @@ impl CollabCore {
         }
         app.refresh_service_state(cx);
         app.start_poll(wake_rx, cx);
+        app.start_update_checks(cx);
         app
     }
 

@@ -22,6 +22,7 @@ mod sharing;
 mod store;
 mod t3;
 mod ui;
+mod update;
 mod webview;
 mod worktree;
 

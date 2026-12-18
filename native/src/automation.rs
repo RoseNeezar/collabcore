@@ -9,6 +9,12 @@ use serde_json::{Value, json};
 use std::io::Write;
 
 pub fn start(window: AnyWindowHandle, app: Entity<CollabCore>, cx: &mut App) {
+    // An app relaunched by the updater (`open -n`) has /dev/null for stdin: it runs on without the protocol.
+    use std::os::unix::fs::MetadataExt;
+    let rdev = |p| std::fs::metadata(p).map(|m| m.rdev()).ok();
+    if rdev("/dev/stdin").is_some_and(|d| Some(d) == rdev("/dev/null")) {
+        return;
+    }
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
