@@ -10,7 +10,7 @@ import {
   verifyExchangeCode,
   type AuthEnv,
 } from "./auth";
-import { limitsEnabled } from "./limits";
+import { limitsEnabled, storedModeEnabled } from "./limits";
 import {
   ENCRYPTION_OVERHEAD_BYTES,
   SERVICE_VERSION,
@@ -172,6 +172,14 @@ async function createRoom(request: Request, env: Env): Promise<Response> {
     return reply(request, "invalid sharingMode", 400);
   }
   const sharingMode: SharingMode = rawMode ?? "none";
+  if (sharingMode === "stored" && !storedModeEnabled(env)) {
+    return replyJson(
+      request,
+      { error: "stored_mode_disabled", message: "Stored sharing is not enabled on this room. Use direct sharing." },
+      403,
+      { "Cache-Control": "no-store" },
+    );
+  }
   let directLookup: DirectLookup | undefined;
   if (parsed?.directLookup !== undefined) {
     if (sharingMode !== "direct") {

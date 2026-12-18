@@ -537,7 +537,7 @@ impl CollabCore {
             agent_fetching_context: HashMap::new(),
             agent_fetch_cancels: HashMap::new(),
             context_agent_notes: HashMap::new(),
-            create_sharing_mode: SharingMode::None,
+            create_sharing_mode: SharingMode::Direct,
             create_direct_lookup: DirectLookupChoice::Default,
             board_sharing_picker: None,
             upgrade_direct_lookup: DirectLookupChoice::Default,
@@ -628,6 +628,10 @@ impl CollabCore {
 
     pub fn auth_required(&self) -> bool {
         self.service_config.as_ref().is_some_and(|c| c.auth_required)
+    }
+
+    pub fn stored_mode_enabled(&self) -> bool {
+        self.service_config.as_ref().is_some_and(|c| c.stored_mode_enabled)
     }
 
     pub fn refresh_service_state(&mut self, cx: &mut Context<Self>) {

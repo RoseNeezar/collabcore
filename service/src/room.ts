@@ -28,7 +28,7 @@ import {
 } from "../../src/shared/board";
 import type { AccountLedger } from "./account";
 import { authRequired, verifySessionToken, type AuthEnv, type VerifiedAccount } from "./auth";
-import { idleCleanupEnabled, limitsEnabled, resolvePlanLimits } from "./limits";
+import { idleCleanupEnabled, limitsEnabled, resolvePlanLimits, storedModeEnabled } from "./limits";
 import { hashSecret, hashesMatch } from "./secret";
 import { effectsOf, proposalCheck } from "./gatekeeper";
 import { CONTENT_ID, ledgerItemError, mapItemError } from "./ingest-schema";
@@ -1929,6 +1929,10 @@ export class BoardRoom extends DurableObject<Env> {
             op: "proposal.add",
             proposal: { ...opToApply.proposal, added: added ?? [], removed: removed ?? [], state: check ? "bounced" : "open", check, replies: [] },
           };
+        }
+        if (opToApply.op === "board.sharing" && opToApply.mode === "stored" && !storedModeEnabled(this.env)) {
+          this.send(ws, { t: "refused", op: opToApply.op, id: idOf(opToApply), reason: "stored sharing is not enabled on this room" });
+          return;
         }
         if (opToApply.op === "board.sharing" && opToApply.mode === "stored" && this.ownerAccountId && this.env.ACCOUNTS) {
           const upgrade = await this.env.ACCOUNTS.getByName(this.ownerAccountId).upgradeBoardToStored(

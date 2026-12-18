@@ -50,6 +50,7 @@ export const PLAN_LIMITS: Record<PlanTier, PlanLimits> = {
 export interface LimitsEnv {
   AUTH_MODE?: string;
   LIMITS_ENABLED?: string;
+  STORED_MODE_ENABLED?: string;
   IDLE_CLEANUP_ENABLED?: string;
   LIMIT_FREE_STORED_BOARDS?: string;
   LIMIT_FREE_DIRECT_BOARDS?: string;
@@ -67,6 +68,11 @@ export function isTruthyFlag(v: string | undefined): boolean {
 
 export function limitsEnabled(env: LimitsEnv): boolean {
   return isTruthyFlag(env.LIMITS_ENABLED);
+}
+
+/** Stored (encrypted, kept in the room) sharing is off unless the room sets STORED_MODE_ENABLED="true". Existing stored boards keep working either way. */
+export function storedModeEnabled(env: LimitsEnv): boolean {
+  return env.STORED_MODE_ENABLED?.trim().toLowerCase() === "true";
 }
 
 export function idleCleanupEnabled(env: LimitsEnv): boolean {

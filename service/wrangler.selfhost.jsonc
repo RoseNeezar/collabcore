@@ -18,6 +18,8 @@
     // Set AUTH_MODE to "github" (and add the three GitHub OAuth secrets) if you want sign-in on your own room.
     "AUTH_MODE": "off",
     "LIMITS_ENABLED": "false",
+    // Stored, encrypted sharing is off unless this is "true". Boards already stored keep working either way.
+    "STORED_MODE_ENABLED": "false",
     "IDLE_CLEANUP_ENABLED": "false"
   },
   "ratelimits": [

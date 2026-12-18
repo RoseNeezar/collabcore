@@ -1256,7 +1256,9 @@ impl CollabCore {
     }
 
     fn render_pick(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mode_choices = [SharingMode::None, SharingMode::Direct, SharingMode::Stored];
+        let stored_enabled = self.stored_mode_enabled();
+        let mode_choices: Vec<SharingMode> =
+            [SharingMode::None, SharingMode::Direct, SharingMode::Stored].into_iter().filter(|m| *m != SharingMode::Stored || stored_enabled).collect();
         let auth_req = self.auth_required();
         let session = self.current_session().cloned();
         let needs_sign_in_to_create = auth_req && session.is_none();
@@ -1473,6 +1475,7 @@ impl CollabCore {
                             )),
                     ),
             )
+            .test_support()
     }
 
     /// The window's title bar: AppKit draws the traffic lights over its left end, and pressing anywhere else moves the window.
@@ -3326,16 +3329,18 @@ impl CollabCore {
                                                 cx,
                                             ))
                                         })
-                                        .child(self.render_sharing_choice(
-                                            "board-sharing-opt",
-                                            SharingMode::Stored,
-                                            sel == SharingMode::Stored,
-                                            |s, cx| {
-                                                s.board_sharing_picker = Some(SharingMode::Stored);
-                                                cx.notify();
-                                            },
-                                            cx,
-                                        ))
+                                        .when(self.stored_mode_enabled(), |d| {
+                                            d.child(self.render_sharing_choice(
+                                                "board-sharing-opt",
+                                                SharingMode::Stored,
+                                                sel == SharingMode::Stored,
+                                                |s, cx| {
+                                                    s.board_sharing_picker = Some(SharingMode::Stored);
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            ))
+                                        })
                                         .child(
                                             div()
                                                 .text_size(px(11.))

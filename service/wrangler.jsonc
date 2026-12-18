@@ -24,6 +24,7 @@
   "vars": {
     "AUTH_MODE": "github",
     "LIMITS_ENABLED": "true",
+    "STORED_MODE_ENABLED": "false",
     "IDLE_CLEANUP_ENABLED": "true"
   },
   "durable_objects": {

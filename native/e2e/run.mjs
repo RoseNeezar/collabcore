@@ -429,6 +429,8 @@ let driveMcp19;
 let fakeT319;
 let figmaMcp20;
 let linearMcp20;
+let demoNotion;
+let demoFigma;
 let launchedThreadId = null;
 const extraThreadsToArchive = [];
 const apps = [];
@@ -665,7 +667,7 @@ try {
   const roomPort = await freePort();
   const deadT3 = await freePort();
   const roomUrl = `http://127.0.0.1:${roomPort}`;
-  wrangler = spawn("npx", ["wrangler", "dev", "--config", "service/wrangler.selfhost.jsonc", "--ip", "127.0.0.1", "--port", String(roomPort), "--persist-to", path.join(tmp, "room"), "--show-interactive-dev-session=false"], {
+  wrangler = spawn("npx", ["wrangler", "dev", "--config", "service/wrangler.selfhost.jsonc", "--ip", "127.0.0.1", "--port", String(roomPort), "--persist-to", path.join(tmp, "room"), "--var", "STORED_MODE_ENABLED:true", "--show-interactive-dev-session=false"], {
     cwd: ROOT,
     env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" },
     stdio: ["ignore", openSync(path.join(tmp, "wrangler.log"), "a"), openSync(path.join(tmp, "wrangler.err.log"), "a")],
@@ -689,6 +691,7 @@ try {
   await A.click("continue");
   await A.until((s) => s.screen === "pick", 5000, "pick a board");
   await A.type("in-board", `Team board ${TAG}`);
+  await A.click("sharing-opt-none");
   await A.click("create-board");
   let a = await A.until((s) => s.screen === "board" && s.live, 20000, "board open");
   check(a.board === `Team board ${TAG}`, "A shows the board name");
@@ -1215,6 +1218,7 @@ try {
     await D.click("continue");
     await D.until((s) => s.screen === "pick", 5000, "D: pick board");
     await D.type("in-board", `Agent MCP board ${TAG}`);
+    await D.click("sharing-opt-none");
     await D.click("create-board");
     await D.until((s) => s.screen === "board" && s.live && s.t3 === "needs-auth", 20000, "D: board open, needs T3 auth");
     await D.click("t3-connect");
@@ -1480,6 +1484,7 @@ try {
   await C.click("continue");
   await C.until((s) => s.screen === "pick", 5000, "pick a board");
   await C.type("in-board", `Paste board ${TAG}`);
+  await C.click("sharing-opt-none");
   await C.click("create-board");
   await C.until((s) => s.screen === "board" && s.t3 === "needs-auth", 20000, "C: T3 Code not connected yet");
   await C.click("t3-connect");
@@ -1731,7 +1736,8 @@ try {
   await SA.click("continue");
   await SA.until((s) => s.screen === "pick", 5000, "SA pick board");
   await SA.type("in-board", `Stored board ${TAG}`);
-  // Leave default "Not shared" and upgrade once inside the board!
+  // Pick "Not shared" (Direct is the default) and upgrade once inside the board!
+  await SA.click("sharing-opt-none");
   await SA.click("create-board");
   let sa = await SA.until((s) => s.screen === "board" && s.live, 20000, "SA not-shared board open");
   check(sa.sharingMode === "none", "SA: new board starts as Not shared");
@@ -2110,6 +2116,7 @@ try {
     await PA.click("continue");
     await PA.until((s) => s.screen === "pick", 5000, "PA pick");
     await PA.type("in-board", "Resilience Board");
+    await PA.click("sharing-opt-none");
     await PA.click("create-board");
     let pa = await PA.until((s) => s.screen === "board" && s.live, 20000, "PA board live");
 
@@ -2712,6 +2719,8 @@ try {
         "--var",
         "LIMIT_FREE_STORED_BOARDS:1",
         "--var",
+        "STORED_MODE_ENABLED:true",
+        "--var",
         "LIMIT_FREE_DIRECT_BOARDS:5",
         "--var",
         "LIMIT_FREE_STORAGE_BYTES:262144000",
@@ -2742,6 +2751,8 @@ try {
         String(selfHostPort),
         "--persist-to",
         selfHostPersist,
+        "--var",
+        "STORED_MODE_ENABLED:true",
         "--show-interactive-dev-session=false",
       ],
       { cwd: ROOT, detached: true, stdio: "ignore", env: { ...process.env, CI: "1", WRANGLER_SEND_METRICS: "false" } },
@@ -2950,6 +2961,7 @@ try {
     await L.click("continue");
     await L.until((s) => s.screen === "pick", 5000, "pick a board");
     await L.type("in-board", `Plan board ${TAG}`);
+    await L.click("sharing-opt-none");
     await L.click("create-board");
     let l = await L.until((s) => s.screen === "board" && s.live, 20000, "board open");
     l = await connectT3(L);
@@ -4971,6 +4983,7 @@ try {
     await A.click("continue");
     await A.until((s) => s.screen === "pick", 5000, "pick a board");
     await A.type("in-board", `Lane 2 board ${TAG}`);
+    await A.click("sharing-opt-none");
     await A.click("create-board");
     let a = await A.until((s) => s.screen === "board" && s.live, 20000, "board open");
     await A.click("share-link");
@@ -5144,6 +5157,7 @@ try {
     await P.click("continue");
     await P.until((s) => s.screen === "pick", 5000, "pick a board");
     await P.type("in-board", `Handoff board ${TAG}`);
+    await P.click("sharing-opt-none");
     await P.click("create-board");
     await P.until((s) => s.screen === "board" && s.live, 20000, "board open");
     await connectT3(P);
@@ -5471,6 +5485,390 @@ try {
     check(archivedErr === "ok", `scenario 20: all ${all.length} helper threads are archived (${archivedErr})`);
   }
 
+  // ---- Scenario 21 (Stored mode flag): on a room with STORED_MODE_ENABLED off, the create screen and the "Turn on sharing"
+  // picker list no Stored option and Direct is preselected; on a room with it on, Stored is listed and Direct is still the default. ----
+  if (runs(21)) {
+    console.log("scenario 21: Stored mode flag off and on");
+    const flagShots = process.env.FLAG_SHOTS_DIR;
+    const flagPort = await freePort();
+    const flagUrl = `http://127.0.0.1:${flagPort}`;
+    // The self-host config has the flag off; no --var turns it on here.
+    const flagWrangler = spawn(
+      path.join(ROOT, "node_modules/.bin/wrangler"),
+      ["dev", "--config", path.join(ROOT, "service/wrangler.selfhost.jsonc"), "--ip", "127.0.0.1", "--port", String(flagPort), "--persist-to", path.join(tmp, "room-flag"), "--show-interactive-dev-session=false"],
+      { cwd: ROOT, detached: true, stdio: "ignore", env: { ...process.env, CI: "1", WRANGLER_SEND_METRICS: "false" } },
+    );
+    try {
+      await waitFor(() => fetch(`${flagUrl}/health`).then((r) => r.ok, () => false), 60000, "flag-off room /health");
+      const dataOff = path.join(tmp, "p21-off");
+      const dataOn = path.join(tmp, "p21-on");
+      extraDirs.push(dataOff, dataOn);
+      const OFF = new App("F21off", dataOff, { COLLABCORE_ROOM_URL: flagUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
+      const ON = new App("F21on", dataOn, { COLLABCORE_ROOM_URL: roomUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
+      apps.push(OFF, ON);
+      OFF.start();
+      ON.start();
+
+      await OFF.until((s) => s.screen === "name", 20000, "OFF first run");
+      await OFF.type("in-name", "Fay");
+      await OFF.click("continue");
+      let off = await OFF.until((s) => s.screen === "pick" && s.serviceConfig, 10000, "OFF pick screen with the room's config");
+      check(off.serviceConfig.storedModeEnabled === false, "flag off: the room's config says storedModeEnabled false");
+      check(
+        off.createSharingMode === "direct" && (await OFF.exists("sharing-opt-direct")) && (await OFF.exists("sharing-opt-none")) && !(await OFF.exists("sharing-opt-stored")),
+        "flag off: the create screen lists Not shared and Direct, no Stored, and Direct is preselected",
+      );
+      await OFF.snapTo(flagShots, "1-create-flag-off.png", true);
+
+      await OFF.type("in-board", "Flag off board");
+      await OFF.click("sharing-opt-none");
+      await OFF.click("create-board");
+      await OFF.until((s) => s.screen === "board" && s.live && s.sharingMode === "none", 20000, "OFF not-shared board open");
+      await OFF.click("view-context");
+      await OFF.click("board-sharing-enable");
+      off = await OFF.until((s) => s.boardSharingPicker === "direct", 5000, "OFF turn-on picker open");
+      check(
+        (await OFF.exists("board-sharing-opt-direct")) && !(await OFF.exists("board-sharing-opt-stored")),
+        "flag off: the Turn on sharing picker lists Direct and no Stored, with Direct preselected",
+      );
+      await OFF.snapTo(flagShots, "2-turn-on-flag-off.png", true);
+
+      await ON.until((s) => s.screen === "name", 20000, "ON first run");
+      await ON.type("in-name", "Gus");
+      await ON.click("continue");
+      const on = await ON.until((s) => s.screen === "pick" && s.serviceConfig, 10000, "ON pick screen with the room's config");
+      check(
+        on.serviceConfig.storedModeEnabled === true && on.createSharingMode === "direct" && (await ON.exists("sharing-opt-stored")),
+        "flag on: the create screen lists Stored, and Direct is still preselected",
+      );
+      await ON.snapTo(flagShots, "3-create-flag-on.png", true);
+    } finally {
+      try { process.kill(-flagWrangler.pid, "SIGTERM"); } catch {}
+    }
+  }
+
+  // ---- Demo (only with SCENARIOS=demo, never in the full run): one board, a lead (Maya) and a developer (Sam) on two app
+  // instances, one screenshot per step of the story into DEMO_SHOTS_DIR. ----
+  if (SCENARIOS?.has("demo")) {
+    const shots = process.env.DEMO_SHOTS_DIR || path.join(os.tmpdir(), "collabcore-demo-shots");
+    demoNotion = await startFakeMcpServer({ mode: "notion-tree" });
+    demoFigma = await startFakeMcpServer({ mode: "figma" });
+    const tree = demoNotion.control.tree;
+    const fig = demoFigma.control.figma;
+    // A small tree keeps the map short: the root, the Quotes area, its API page and two topic pages.
+    for (const t of ["Policies", "Payments", "Claims", "Identity", "Underwriting", "Quote expiry", "Broker notes", "Referral flow", "Quote PDF layout", "Rate table updates", "Quote API final spec", "Quote API - FINAL spec v2"]) {
+      tree.deletePage(tree.idByTitle(t));
+    }
+    const dataM = path.join(tmp, "demo-maya");
+    const dataS = path.join(tmp, "demo-sam");
+    extraDirs.push(dataM, dataS);
+    const worktreesFile = path.join(tmp, "demo-worktrees.json");
+    const prsFile = path.join(tmp, "demo-prs.json");
+    writeFileSync(worktreesFile, "{}");
+    writeFileSync(prsFile, "{}");
+    const testHooks = { COLLABCORE_TEST_WORKTREES: worktreesFile, COLLABCORE_TEST_PRS: prsFile };
+    const M = new App("Maya", dataM, { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_MCP_NOTION_URL: demoNotion.url, COLLABCORE_MCP_FIGMA_URL: demoFigma.url, ...testHooks });
+    const S = new App("Sam", dataS, { COLLABCORE_ROOM_URL: roomUrl, ...testHooks });
+    apps.push(M, S);
+    M.start();
+    S.start();
+    const cardOf = (x, id) => x.cards.find((c) => c.id === id);
+    const notices = (x, id) => cardOf(x, id)?.notices ?? [];
+    const mapBy = (x, source) => x.contextMaps.maps.find((mp) => mp.source === source);
+    const select = async (app, id) => {
+      await app.click(`rail-${id}`);
+      await app.until((x) => x.selected === id, 5000, `${id} selected`);
+    };
+    const snap = async (app, id, file) => {
+      await app.cmd("bounds root");
+      if (id) await app.reveal(id);
+      await app.snapTo(shots, file, true);
+    };
+    const tokenOf = (dir) => JSON.parse(readFileSync(path.join(dir, "auth.json"), "utf8")).tokens.access_token;
+    const threadText = async (dir, threadId) => JSON.stringify((await mcp(tokenOf(dir), "t3_thread_read", { threadId, limit: 50 }))?.result?.structuredContent?.items ?? []);
+    const git = (dir, ...args) => execFileSync("git", ["-C", dir, "-c", "user.name=e2e", "-c", "user.email=e2e@example.com", ...args], { encoding: "utf8" });
+    const put = (dir, file, text) => {
+      mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      writeFileSync(path.join(dir, file), text);
+    };
+    const connectSource = async (app, menu, srv, source) => {
+      await app.click("view-context");
+      await app.click("board-ctx-add");
+      await app.until((x) => x.contextMenu, 5000, "context menu");
+      await app.click(menu);
+      await app.until((x) => x.sourceConnect?.stage === "signing-in" && x.webview?.current?.startsWith(`${srv.origin}/authorize`), 20000, `${source} sign-in page`);
+      await app.webClick("Approve access", false, "source-connect-view");
+      const x = await app.until((y) => y.connectedSources?.includes(source) && !y.sourceConnect && !y.contextPicker?.loading, 20000, `${source} connected`);
+      if (x.contextPicker) await app.click("ctx-picker-cancel");
+      if ((await app.state()).contextForm) await app.click("ctx-form-cancel");
+    };
+    const buildMap = async (app, url, source, done, what) => {
+      await app.click("view-context");
+      await app.click("map-add");
+      await app.until((x) => x.contextMaps.formOpen, 5000, "map form");
+      await app.type("in-map-url", url);
+      await app.click("map-build");
+      const x = await app.until((y) => (done(y) && Object.keys(y.contextMaps.busy).length === 0) || Object.keys(y.contextMaps.errors).length > 0, 10 * 60000, what);
+      check(Object.keys(x.contextMaps.errors).length === 0, `demo: ${what} (${JSON.stringify(x.contextMaps.errors)})`);
+      return mapBy(x, source);
+    };
+    const launchOn = async (app, dir, cardId) => {
+      await select(app, cardId);
+      check(await app.exists("board-project-fixed"), `demo: ${app.name}'s launch follows the board's T3 Code project`);
+      await app.click("pick-model");
+      await app.click(`model-opt-${(await app.state()).modelKeys.indexOf(MODEL)}`);
+      await app.click("launch");
+      const x = await app.until((y) => cardOf(y, cardId)?.threadId, 30000, `${cardId} launched`);
+      const threadId = cardOf(x, cardId).threadId;
+      extraThreadsToArchive.push({ dataDir: dir, threadId });
+      return threadId;
+    };
+
+    console.log("demo 1: Maya creates the board");
+    await M.until((x) => x.screen === "name", 20000, "first run");
+    await M.type("in-name", "Maya");
+    await M.click("continue");
+    await M.until((x) => x.screen === "pick", 5000, "pick a board");
+    await M.type("in-board", "Car quote app");
+    await M.click("sharing-opt-stored");
+    await M.until((x) => x.createSharingMode === "stored", 5000, "stored sharing picked");
+    await M.click("create-board");
+    let m = await M.until((x) => x.screen === "board" && x.live && x.sharingMode === "stored", 20000, "board open");
+    check(m.cards.length === 0, "demo 1: Maya's new board is empty");
+    await snap(M, null, "01-maya-empty-board.png");
+    m = await connectT3(M);
+    check(m.questions.model === MODEL, `demo: Maya's helper jobs run on ${MODEL} (${m.questions.model})`);
+    // The board's own T3 Code project, so no shot shows the owner's project list.
+    await M.click("board-project-change");
+    await M.click(`board-project-opt-${m.projects.indexOf("No project")}`);
+    await M.until((x) => x.boardProject === "No project", 10000, "board project set");
+
+    console.log("demo 2: Maya adds the Notion spec tree and the Figma file");
+    await connectSource(M, "ctx-menu-notion", demoNotion, "notion");
+    const nMap = await buildMap(M, tree.rootUrl, "Notion", (y) => mapBy(y, "Notion")?.items.length === tree.list().length, "Notion map built");
+    await connectSource(M, "ctx-menu-figma", demoFigma, "figma");
+    const fMap = await buildMap(M, fig.fileUrl, "Figma", (y) => mapBy(y, "Figma")?.items.length === 4, "Figma frame map built");
+    check(nMap.items.length === 5 && fMap.items.length === 4, `demo 2: the context maps hold ${nMap.items.length} Notion pages and ${fMap.items.length} Figma frames`);
+    await snap(M, `map-${nMap.id}`, "02-maya-context-notion-map.png");
+    await snap(M, `map-${fMap.id}`, "03-maya-context-figma-map.png");
+    await M.click("view-screens");
+    await M.until((x) => x.screens.frames.length === 4 && x.screens.frames.every((f) => f.hasImage), 30000, "frames with images");
+    await snap(M, null, "04-maya-screens-from-figma.png");
+
+    console.log("demo 3: Maya plans the cards");
+    const quotesApi = tree.idByTitle("Quotes API");
+    const rating = tree.idByTitle("Rating factors");
+    const root = await newCard(M, "Car quote app", "Ship the car quote flow");
+    await M.click("spec-edit");
+    await M.type("in-spec", "Quotes use the Quotes API. Amounts are in cents.");
+    await M.click("spec-save");
+    await M.until((x) => cardOf(x, root)?.spec?.version === 1, 10000, "spec v1");
+    const form = await newCard(M, "Quote form", "Plan the vehicle and driver screens. Reply with a three-line plan only; do not edit files.", { parent: root });
+    const service = await newCard(M, "Quote service", "Plan POST /quotes. Reply with a three-line plan only; do not edit files.", { parent: root });
+    await newCard(M, "Payment step", "Card entry and payment", { parent: root });
+    const pickPage = async (cardId, itemId) => {
+      await select(M, cardId);
+      if (!(await M.exists(`scope-item-${itemId}`))) await M.click(`scope-pages-${nMap.id}`);
+      await M.click(`scope-item-${itemId}`);
+      await M.until((x) => cardOf(x, cardId)?.sources.includes(`${nMap.id}/${itemId}`), 10000, "scope saved");
+    };
+    const addEndpoint = async (cardId, name) => {
+      await select(M, cardId);
+      await M.type("in-endpoint", name);
+      await M.click("endpoint-add");
+      await M.until((x) => cardOf(x, cardId)?.endpoints.includes(name), 10000, `${name} on ${cardId}`);
+    };
+    for (const id of [quotesApi, rating]) await pickPage(form, id);
+    await pickPage(service, quotesApi);
+    await addEndpoint(form, "POST /quotes");
+    await addEndpoint(service, "POST /quotes");
+    await select(M, form);
+    await snap(M, "scope", "05-maya-card-scope-and-contract.png");
+    await M.click("panel-close");
+    await M.click("view-map");
+    m = await M.until((x) => x.cards.length === 4, 5000, "four cards");
+    await snap(M, null, "06-maya-cards-on-map.png");
+
+    console.log("demo 4: Sam joins from the share link");
+    await M.click("share-link");
+    const link = (await M.state()).clipboard;
+    check(!!link, "demo 4: Maya copies the board's share link");
+    await snap(M, null, "07-maya-copies-share-link.png");
+    await S.until((x) => x.screen === "name", 20000, "first run");
+    await S.type("in-name", "Sam");
+    await S.click("continue");
+    await S.until((x) => x.screen === "pick", 5000, "pick a board");
+    await S.type("in-link", link);
+    await S.click("join-board");
+    let s = await S.until((x) => x.screen === "board" && x.live && x.cards.length === 4, 20000, "Sam joined and sees the four cards");
+    const samId = s.me.id;
+    m = await M.until((x) => x.online.includes("Sam") && x.boardOwner === "Maya", 10000, "Maya sees Sam online");
+    check(JSON.stringify(s.cards.map((c) => c.title).sort()) === JSON.stringify(m.cards.map((c) => c.title).sort()), "demo 4: both machines show the same board");
+    await S.click("view-map");
+    await snap(S, null, "08-sam-joined-same-board.png");
+    await snap(M, null, "09-maya-sees-sam-online.png");
+    await select(M, form);
+    await M.click("assign-change");
+    await M.click(`assign-${samId}`);
+    await M.until((x) => cardOf(x, form)?.assignee === "Sam", 10000, "Quote form assigned to Sam");
+    s = await S.until((x) => cardOf(x, form)?.assignee === "Sam", 10000, "Sam sees the assignment");
+    await snap(M, "assignee-row", "10-maya-assigns-quote-form-to-sam.png");
+    s = await connectT3(S);
+    await S.click("view-for-you");
+    await S.until((x) => x.view === "for-you", 5000, "For you");
+    await snap(S, null, "11-sam-for-you-assigned.png");
+
+    console.log("demo 5: Sam starts his card; a real T3 Code thread gets the context");
+    // Two PR clones for the collision step; the test build reads card id -> folder in place of a thread's worktree.
+    const seed = path.join(tmp, "demo-seed");
+    mkdirSync(seed);
+    git(seed, "init", "-q", "-b", "main");
+    for (const f of ["src/quote.ts", "src/form.tsx", "src/service.ts", "README.md"]) put(seed, f, "base\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-q", "-m", "base");
+    for (const [name, files] of [["quote-form", ["src/quote.ts", "src/form.tsx"]], ["quote-service", ["src/quote.ts", "src/service.ts"]]]) {
+      git(seed, "checkout", "-q", "-b", name, "main");
+      for (const f of files) put(seed, f, `${name}\n`);
+      git(seed, "add", ".");
+      git(seed, "commit", "-q", "-m", name);
+    }
+    git(seed, "checkout", "-q", "main");
+    const bare = path.join(tmp, "demo-host", "github.com", "acme", "car-quote.git");
+    mkdirSync(bare, { recursive: true });
+    git(bare, "init", "-q", "--bare", "-b", "main");
+    git(seed, "push", "-q", bare, "main", "quote-form:refs/pull/12/head", "quote-service:refs/pull/13/head");
+    const clone = (name) => {
+      const dir = path.join(tmp, name);
+      execFileSync("git", ["clone", "-q", bare, dir]);
+      return dir;
+    };
+    writeFileSync(worktreesFile, JSON.stringify({ [form]: clone("demo-form"), [service]: clone("demo-service") }));
+    const formThread = await launchOn(S, dataS, form);
+    const handed = await waitFor(async () => ((await threadText(dataS, formThread)).includes("Amounts are in cents") ? true : null), 60000, "spec in Sam's thread");
+    check(handed, "demo 5: Sam's real T3 Code thread starts with the board's spec");
+    s = await S.until((x) => cardOf(x, form)?.specSent === 1, 30000, "spec v1 recorded at launch");
+    await sleep(3000);
+    await snap(S, null, "12-sam-started-thread-with-context.png");
+
+    console.log("demo 6: Maya sees the progress live");
+    m = await M.until((x) => ["Working", "Idle"].includes(cardOf(x, form)?.status), 60000, "Maya sees Sam's card start");
+    check(true, `demo 6: Maya sees Sam's card as "${cardOf(m, form).status}" without a reload`);
+    const serviceThread = await launchOn(M, dataM, service);
+    await M.click("panel-close");
+    await M.click("view-lanes");
+    await M.until((x) => x.view === "lanes" && cardOf(x, service)?.status !== "Not started", 60000, "lanes with both branches started");
+    await snap(M, null, "13-maya-lanes-both-branches-started.png");
+
+    console.log("demo 7: a question answered from an email screenshot");
+    const { files: eml } = makeEmlFixtures(path.join(tmp, "demo-eml"));
+    for (const f of [eml.answer, eml.png]) check((await M.cmd(`add-email ${f}`)).ok, `demo 7: Maya adds the email ${path.basename(f)}`);
+    await M.click("view-questions");
+    await M.click("q-check");
+    m = await M.until((y) => y.questions.checks === 1 && !y.questions.busy, 20 * 60000, "the source check");
+    for (let same = 0, prev = JSON.stringify(m.questions.items), t = Date.now(); same < 4 && Date.now() - t < 30000; ) {
+      await sleep(500);
+      m = await M.state();
+      const cur = JSON.stringify(m.questions.items);
+      same = cur === prev && m.questions.items.length > 0 ? same + 1 : 0;
+      prev = cur;
+    }
+    check(!m.questions.error, `demo 7: the check ran without an error (${m.questions.error})`);
+    const fromShot = m.questions.items.find((i) => /licence number moves to the payment step/i.test((i.answer?.attachment?.text ?? "").replace(/\s+/g, " ")));
+    check(fromShot && fromShot.state !== "open", `demo 7: the licence question is answered by the screenshot in the email (${JSON.stringify(fromShot?.ask?.quote)}, ${fromShot?.state})`);
+    await snap(M, null, "14-maya-question-ledger.png");
+    await snap(M, `q-${fromShot.id}`, "15-maya-answer-from-email-screenshot.png");
+
+    console.log("demo 8: the spec changes; Sam resends it to his thread");
+    await M.click("view-map");
+    await select(M, root);
+    await M.click("spec-edit");
+    await M.type("in-spec", " The licence number is asked at the payment step.");
+    await M.click("spec-save");
+    m = await M.until((x) => cardOf(x, root)?.spec?.version === 2, 10000, "spec v2");
+    check(m.cards.find((c) => c.id === root).spec.text.includes("payment step"), `demo 8: the spec is now v2 ("${cardOf(m, root).spec.text}")`);
+    s = await S.until((x) => cardOf(x, form)?.specBehind === 2, 15000, "Sam's card is behind the spec");
+    await select(S, form);
+    check((await S.exists(`notice-spec-${form}`)) && (await S.exists(`spec-resend-${form}`)), "demo 8: Sam's card shows the spec change with Resend");
+    await snap(S, `notice-spec-${form}`, "16-sam-spec-changed-resend.png");
+    await S.click(`spec-resend-${form}`);
+    s = await S.until((x) => cardOf(x, form)?.specSent === 2 && cardOf(x, form).specBehind === null, 30000, "spec resent");
+    const resent = await waitFor(async () => ((await threadText(dataS, formThread)).includes("payment step") ? true : null), 30000, "spec v2 in Sam's thread");
+    check(resent, "demo 8: Resend puts spec v2 into Sam's real thread");
+
+    console.log("demo 9: two branches change the same file");
+    const pr = (number, title) => ({ host: "github.com", repository: "acme/car-quote", number, url: `https://github.com/acme/car-quote/pull/${number}`, state: "open", title, baseBranch: "main" });
+    writeFileSync(prsFile, JSON.stringify({ [formThread]: [pr(12, "Quote form screens")], [serviceThread]: [pr(13, "POST /quotes service")] }));
+    s = await S.until((x) => cardOf(x, form)?.collisions.length === 1 && cardOf(x, service)?.collisions.length === 1, 180000, "Sam sees the collision");
+    m = await M.until((x) => cardOf(x, form)?.collisions.length === 1 && cardOf(x, service)?.collisions.length === 1, 30000, "Maya sees the collision");
+    check(cardOf(s, form).collisions[0].with === "Quote service" && cardOf(s, form).collisions[0].files.includes("src/quote.ts"), `demo 9: Sam's card warns that Quote service also changes src/quote.ts (${JSON.stringify(cardOf(s, form).collisions)})`);
+    await select(S, form);
+    check((await S.exists("notice-collision-0")) && (await S.exists("collision-0")), "demo 9: Sam sees the warning in his panel and inbox");
+    await snap(S, "notice-collision-0", "17-sam-collision-notice.png");
+    await M.click("view-lanes");
+    m = await M.until((x) => cardOf(x, form)?.status === "In review", 180000, "Sam's branch in review");
+    check(true, `demo 9: Maya sees Sam's open PR as "In review" (her own branch: "${cardOf(m, service).status}")`);
+    await snap(M, null, "18-maya-lanes-in-review.png");
+
+    console.log("demo 10: must review blocks done until Sam pulls it");
+    await S.click("view-map");
+    await select(S, form);
+    await S.click("proposal-new");
+    await S.until((x) => x.proposalForm === form, 5000, "proposal form");
+    await S.type("in-proposal-change", "POST /quotes stops taking the licence number");
+    await S.type("in-proposal-reason", "The ledger decision: the licence number moves to the payment step");
+    let picked = false;
+    for (let i = 0; i < 6 && !picked; i++) {
+      if (!(await S.exists(`proposal-target-${i}`))) continue;
+      await S.click(`proposal-target-${i}`);
+      picked = (await S.state()).proposalPick === 'Scoped(Contract, "POST /quotes")';
+    }
+    check(picked, "demo 10: Sam targets the POST /quotes contract");
+    await S.click("proposal-send");
+    s = await S.until((x) => (x.proposals ?? []).some((p) => p.from === form && p.state !== "draft"), 10000, "proposal sent");
+    const prop = s.proposals.find((p) => p.from === form);
+    check(prop.state === "open" && prop.to === root, `demo 10: Sam's proposal is open on the root card (${prop.state} ${prop.check ?? ""})`);
+    await M.click("view-map");
+    await select(M, root);
+    await M.until((x) => (x.proposals ?? []).some((p) => p.id === prop.id && p.state === "open"), 10000, "Maya sees the proposal");
+    await M.click(`proposal-approve-${prop.id}`);
+    await M.type("in-why", "Matches the decision in the question ledger");
+    await snap(M, `proposal-resolve-${prop.id}`, "19-maya-approves-proposal.png");
+    await M.click(`proposal-resolve-${prop.id}`);
+    m = await M.until((x) => (x.proposals ?? []).find((p) => p.id === prop.id)?.state === "approved", 10000, "approved");
+    s = await S.until((x) => cardOf(x, form)?.mustReview, 15000, "Sam's card must review");
+    await select(S, form);
+    check(await S.exists("done-blocked"), "demo 10: Mark done is blocked while the must-review notice waits");
+    await snap(S, "done-blocked", "20-sam-must-review-blocks-done.png");
+    for (const n of notices(s, form).filter((x) => x.kind === "must-review")) {
+      await S.click(`notice-pull-${n.id}`);
+      await S.until((x) => notices(x, form).find((y) => y.id === n.id)?.state === "pulled", 30000, "must review pulled");
+    }
+    s = await S.until((x) => !cardOf(x, form).mustReview, 10000, "must review cleared");
+    check(!(await S.exists("done-blocked")), "demo 10: after the pull, Mark done is open again");
+    await S.click("mark-done");
+    await S.until((x) => x.finishing === form, 5000, "finish form");
+    await S.type("in-summary", "Vehicle and driver screens planned; the licence number moved to the payment step");
+    await S.click("done-confirm");
+    s = await S.until((x) => cardOf(x, form)?.status === "Done", 10000, "Sam's card done");
+    m = await M.until((x) => cardOf(x, form)?.status === "Done", 10000, "Maya sees it done");
+    check(true, "demo 10: Sam marks Quote form done; Maya sees it done");
+    await snap(S, null, "21-sam-card-done.png");
+    await M.click("view-lanes");
+    await snap(M, null, "22-maya-lanes-quote-form-done.png");
+
+    console.log("demo: every helper thread is archived");
+    const all = [...m.questions.jobThreads, ...m.contextMaps.jobThreads];
+    const provedArchived = async () => {
+      for (const id of all) {
+        const t = (await mcp(tokenOf(dataM), "t3_thread_read", { threadId: id, limit: 1 }))?.result?.structuredContent?.thread;
+        if (!t || t.archived !== true) return `${id}: ${JSON.stringify(t ? { archived: t.archived } : null)}`;
+      }
+      return null;
+    };
+    const archivedErr = await waitFor(async () => ((await provedArchived()) === null ? "ok" : null), 30000, "helper threads archived").catch(async () => (await provedArchived()) ?? "ok");
+    check(archivedErr === "ok", `demo: all ${all.length} helper threads are archived (${archivedErr}); the two card threads are archived at the end`);
+  }
+
   console.log(`\nPASS: ${checks} checks`);
   }
 } catch (e) {
@@ -5503,6 +5901,8 @@ try {
   if (fakeT319) await fakeT319.close().catch(() => {});
   if (figmaMcp20) await figmaMcp20.close().catch(() => {});
   if (linearMcp20) await linearMcp20.close().catch(() => {});
+  if (demoNotion) await demoNotion.close().catch(() => {});
+  if (demoFigma) await demoFigma.close().catch(() => {});
   for (const dir of [dataA, dataB, dataC, ...extraDirs]) try { rmSync(webStore(dir), { recursive: true, force: true }); } catch {}
   if (pairingLinks.length) console.log(`pairing links made by the test (label "CollabCore test"): ${pairingLinks.join(", ")}; plus one made by the app in scenario 1 (label "CollabCore")`);
   if (!process.exitCode && !process.env.KEEP_DATA) rmSync(tmp, { recursive: true, force: true });

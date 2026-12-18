@@ -72,7 +72,7 @@ Each board chooses how attached files and fetched page text are shared with team
 
 - **Not shared.** Links and titles only. Files and fetched page text stay on each person's machine.
 - **Direct between teammates.** Content is sent straight from the owner's machine to a teammate while both are online, with nothing stored on a server. Choose the default lookup server, your own `host:port`, or same network only.
-- **Stored, encrypted.** Content is encrypted on your machine with the board's secret key before being uploaded, so teammates can get it even when you are offline. Unsharing or deleting an item removes the stored copy immediately.
+- **Stored, encrypted.** Content is encrypted on your machine with the board's secret key before being uploaded, so teammates can get it even when you are offline. Unsharing or deleting an item removes the stored copy immediately. This mode is off unless the room sets `STORED_MODE_ENABLED` to `"true"`; boards already stored keep working, and Direct is the default choice.
 
 ## Layout
 

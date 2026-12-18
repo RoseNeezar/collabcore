@@ -30,8 +30,9 @@ function startWrangler(opts = {}) {
   const config = opts.config ?? "service/wrangler.selfhost.jsonc";
   const dir = opts.persistDir ?? persistDir;
   const varArgs = [];
-  for (const [k, v] of Object.entries(opts.vars ?? {})) {
-    varArgs.push("--var", `${k}:${v}`);
+  // Stored sharing is off by default in the deployed config; most checks here use it, so the harness turns it on.
+  for (const [k, v] of Object.entries({ STORED_MODE_ENABLED: "true", ...(opts.vars ?? {}) })) {
+    if (v !== undefined) varArgs.push("--var", `${k}:${v}`);
   }
   const child = spawn(
     path.join(root, "node_modules/.bin/wrangler"),
@@ -1758,6 +1759,46 @@ async function main() {
   } finally {
     fakeGh.close();
     rmSync(hostedPersistDir, { recursive: true, force: true });
+  }
+
+  // 11. STORED_MODE_ENABLED off (the deployed default): stored is refused, direct works, old stored boards keep working.
+  await stopWrangler();
+  const flagDir = mkdtempSync(path.join(tmpdir(), "collabcore-flag-"));
+  try {
+    startWrangler({ persistDir: flagDir }); // the harness turns the flag on by default
+    await waitForHealth();
+    const onCfg = await (await fetch(`${BASE}/config`)).json();
+    const oldStored = await (await fetch(`${BASE}/rooms`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "Old stored", sharingMode: "stored" }) })).json();
+    check("11a flag on: /config says storedModeEnabled true and a stored board is created", onCfg.storedModeEnabled === true && typeof oldStored.id === "string" && oldStored.sharingMode === "stored", JSON.stringify({ onCfg, oldStored }));
+    await stopWrangler();
+    startWrangler({ persistDir: flagDir, vars: { STORED_MODE_ENABLED: undefined } }); // flag absent: the config file decides
+    await waitForHealth();
+    const offCfg = await (await fetch(`${BASE}/config`)).json();
+    check("11b flag off: /config says storedModeEnabled false", offCfg.storedModeEnabled === false, JSON.stringify(offCfg));
+    const post = (body) => fetch(`${BASE}/rooms`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const storedRes = await post({ name: "New stored", sharingMode: "stored" });
+    const storedBody = await storedRes.json().catch(() => ({}));
+    check("11c flag off: creating a stored board is refused with a clear reason", storedRes.status === 403 && storedBody.error === "stored_mode_disabled" && /not enabled/i.test(storedBody.message ?? ""), `${storedRes.status} ${JSON.stringify(storedBody)}`);
+    const directRes = await post({ name: "New direct", sharingMode: "direct" });
+    const directBody = await directRes.json().catch(() => ({}));
+    const noneRes = await post({ name: "New none" });
+    const noneBody = await noneRes.json().catch(() => ({}));
+    check("11d flag off: direct and not-shared boards are still created", directRes.status === 200 && directBody.sharingMode === "direct" && noneRes.status === 200 && noneBody.sharingMode === "none", `${directRes.status} ${noneRes.status}`);
+    const NW = await join(noneBody.id, noneBody.secret, alice);
+    openSockets.push(NW);
+    NW.send({ t: "op", op: { op: "board.sharing", mode: "stored" } });
+    const storedRefused = await NW.waitFor((m) => m.t === "refused" && m.op === "board.sharing", "stored sharing op refused");
+    check("11e flag off: the board.sharing op with mode stored is refused with a clear reason", /not enabled/i.test(storedRefused.reason ?? ""), JSON.stringify(storedRefused));
+    NW.send({ t: "op", op: { op: "board.sharing", mode: "direct" } });
+    await NW.waitFor((m) => m.t === "op" && m.op.op === "board.sharing" && m.op.mode === "direct", "direct sharing op applied");
+    check("11f flag off: the board.sharing op with mode direct still applies on a not-shared board", NW.snapshot.board.sharingMode === "none");
+    const OW = await join(oldStored.id, oldStored.secret, alice);
+    openSockets.push(OW);
+    OW.send({ t: "op", op: { op: "card.add", card } });
+    await OW.waitFor((m) => m.t === "op" && m.op.op === "card.add", "card.add on the old stored board");
+    check("11g flag off: a stored board made while the flag was on still opens and takes ops", OW.snapshot.board.sharingMode === "stored");
+  } finally {
+    rmSync(flagDir, { recursive: true, force: true });
   }
 }
 

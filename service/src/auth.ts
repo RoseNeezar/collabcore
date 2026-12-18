@@ -1,4 +1,4 @@
-import { idleCleanupEnabled, limitsEnabled, resolvePlanLimits, type LimitsEnv } from "./limits";
+import { idleCleanupEnabled, limitsEnabled, resolvePlanLimits, storedModeEnabled, type LimitsEnv } from "./limits";
 import { randomToken } from "./secret";
 
 export interface AuthEnv extends LimitsEnv {
@@ -76,6 +76,7 @@ export function publicServiceConfig(env: AuthEnv, serviceVersion: string) {
     authProvider: mode === "github" ? "github" : "none",
     authConfigured: authConfigured(env),
     limitsEnabled: limitsEnabled(env),
+    storedModeEnabled: storedModeEnabled(env),
     idleCleanupEnabled: idleCleanupEnabled(env),
     limits: {
       tier: limits.tier,

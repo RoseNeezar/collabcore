@@ -55,6 +55,9 @@ pub struct ServiceConfig {
     pub auth_configured: bool,
     #[serde(default)]
     pub limits_enabled: bool,
+    /// Rooms older than this field, or with the flag off, do not offer Stored sharing.
+    #[serde(default)]
+    pub stored_mode_enabled: bool,
     #[serde(default)]
     pub idle_cleanup_enabled: bool,
     #[serde(default)]
@@ -76,6 +79,7 @@ impl ServiceConfig {
             auth_provider: "none".into(),
             auth_configured: true,
             limits_enabled: false,
+            stored_mode_enabled: false,
             idle_cleanup_enabled: false,
             limits: ServiceLimits::default(),
             legacy: true,
