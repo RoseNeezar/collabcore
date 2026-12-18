@@ -20,8 +20,8 @@ pub(crate) const MUTED: u32 = 0x9aa1ae;
 const DOT: u32 = 0x252933;
 /// Warnings: shared files, must-review notices.
 pub(crate) const WARN: u32 = 0xe0a458;
-const HEADER_H: f32 = 40.;
-const RAIL_W: f32 = 248.;
+pub(crate) const HEADER_H: f32 = 40.;
+pub(crate) const RAIL_W: f32 = 248.;
 
 pub fn c(x: u32) -> Hsla {
     rgb(x).into()
@@ -668,6 +668,8 @@ impl Render for CollabCore {
             .line_height(relative(1.4))
             .child(self.render_header(cx))
             .child(div().flex_1().min_h_0().flex().child(body))
+            .when(self.nav.sources_open && self.board.is_some() && matches!(self.view, BoardView::Map | BoardView::Lanes), |d| d.child(self.render_sources_drawer(cx)))
+            .when(self.nav.header_menu, |d| d.child(self.render_header_menu(cx)))
             .when(self.dialog.is_some(), |d| d.child(self.render_dialog(cx)))
             .when_some(self.context_menu.clone(), |d, menu| d.child(self.render_context_menu(menu, window, cx)))
             .when_some(self.context_picker.clone(), |d, picker| d.child(self.render_context_picker(picker, cx)))
@@ -1481,7 +1483,6 @@ impl CollabCore {
     /// The window's title bar: AppKit draws the traffic lights over its left end, and pressing anywhere else moves the window.
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let on_board = self.board.is_some();
-        let room_btn_label = if self.is_using_custom_room() { "Own room" } else { "Room" };
         div()
             .id("header")
             .flex_none()
@@ -1520,13 +1521,6 @@ impl CollabCore {
                     .when(on_board, |d| {
                         d.child(div().id("here-now").text_size(px(12.)).text_color(c(MUTED)).child(self.here_now()).test_support())
                             .child(button(
-                                "switch-boards",
-                                "Boards",
-                                Kind::Ghost,
-                                false,
-                                cx.listener(|s, _, _, cx| s.leave_current_room(cx)),
-                            ))
-                            .child(button(
                                 "share-link",
                                 if self.copied { "Link copied" } else { "Copy invite link" },
                                 Kind::Secondary,
@@ -1535,11 +1529,14 @@ impl CollabCore {
                             ))
                     })
                     .child(button(
-                        "room-settings-btn",
-                        room_btn_label,
+                        "header-more",
+                        "⋯",
                         Kind::Ghost,
                         false,
-                        cx.listener(|s, _, window, cx| s.open_room_settings(window, cx)),
+                        cx.listener(|s, _, _, cx| {
+                            s.nav.header_menu = true;
+                            cx.notify()
+                        }),
                     )),
             )
     }
@@ -1549,12 +1546,29 @@ impl CollabCore {
         let vp = window.viewport_size();
         let pane_w = card.as_ref().map(|card| pane_width(f32::from(vp.width), self.drives(card)));
         let centre = match self.view {
-            BoardView::ForYou => self.render_for_you(cx).into_any_element(),
-            BoardView::Lanes => self.render_lanes(cx).into_any_element(),
+            BoardView::ForYou => {
+                let page = self.render_for_you(cx).into_any_element();
+                self.render_inbox_page(page, cx)
+            }
+            BoardView::Lanes => div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_none().px(px(16.)).pt(px(10.)).child(self.render_map_bar(cx)))
+                .child(div().flex_1().min_h_0().flex().child(self.render_lanes(cx)))
+                .into_any_element(),
             BoardView::Context => self.render_context_view(cx).into_any_element(),
-            BoardView::Decisions => self.render_decisions(cx),
+            BoardView::Decisions => {
+                let page = self.render_decisions(cx);
+                self.render_inbox_page(page, cx)
+            }
             BoardView::Screens => self.render_screens(cx),
-            BoardView::Questions => self.render_questions(cx),
+            BoardView::Questions => {
+                let page = self.render_questions(cx);
+                self.render_inbox_page(page, cx)
+            }
             BoardView::Map => {
                 let canvas = size(vp.width - px(RAIL_W + pane_w.unwrap_or(0.)), vp.height - px(HEADER_H));
                 if self.fit_if_needed(vp, Bounds::new(point(px(0.), px(0.)), canvas)) {
@@ -1727,18 +1741,7 @@ impl CollabCore {
                 .child(word)
                 .test_support()
         };
-        let shared_ctx = self.board.as_ref().map(|b| b.board_contexts().len()).unwrap_or(0);
-        let nav = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(self.nav_item(BoardView::Map, "view-map", "Map", 0, 0, cx))
-            .child(self.nav_item(BoardView::Lanes, "view-lanes", "Lanes", 0, 0, cx))
-            .child(self.nav_item(BoardView::ForYou, "view-for-you", "For you", self.needs_you_count(), 0, cx))
-            .child(self.nav_item(BoardView::Context, "view-context", "Context", 0, shared_ctx, cx))
-            .child(self.nav_item(BoardView::Screens, "view-screens", "Screens", 0, self.screen_frames().len(), cx))
-            .child(self.nav_item(BoardView::Questions, "view-questions", "Questions", 0, self.board.as_ref().map_or(0, crate::ledger::open_count), cx))
-            .child(self.nav_item(BoardView::Decisions, "view-decisions", "Decisions", 0, self.board.as_ref().map_or(0, |b| b.decisions.len()), cx));
+        let nav = self.render_nav(cx);
         let people: Vec<AnyElement> = self.people().iter().map(|m| self.rail_person(m, cx)).collect();
         div()
             .id("rail")
@@ -1756,9 +1759,7 @@ impl CollabCore {
                 div()
                     .px(px(10.))
                     .child(div().id("board-name").text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).truncate().child(name).test_support())
-                    .child(status_row)
-                    .child(self.render_board_project(cx))
-                    .children(self.render_import_sync(cx)),
+                    .child(status_row),
             )
             .child(nav)
             .child(
@@ -1778,30 +1779,7 @@ impl CollabCore {
             .child(self.render_t3_status(cx))
     }
 
-    fn nav_item(&self, view: BoardView, id: &'static str, label: &'static str, badge: usize, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let on = self.view == view;
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .h(px(32.))
-            .px(px(10.))
-            .rounded(px(7.))
-            .cursor_pointer()
-            .text_color(c(if on { TEXT } else { MUTED }))
-            .when(on, |d| d.bg(c(RAISED)))
-            .when(!on, |d| d.hover(|s| s.text_color(c(TEXT))))
-            .child(label)
-            .when(badge > 0, |d| d.child(div().px(px(7.)).rounded(px(9.)).bg(c(TEXT)).text_color(c(GROUND)).text_size(px(11.5)).font_weight(FontWeight::BOLD).child(badge.to_string())))
-            .when(badge == 0 && count > 0, |d| d.child(div().text_size(px(11.5)).text_color(c(MUTED)).child(count.to_string())))
-            .on_click(cx.listener(move |s, _, _, cx| s.set_view(view, cx)))
-            .test_support()
-    }
-
     fn rail_person(&self, m: &Member, cx: &mut Context<Self>) -> AnyElement {
-        let threads = self.threads_of(&m.id);
         div()
             .flex()
             .flex_col()
@@ -1836,27 +1814,6 @@ impl CollabCore {
                         .test_support(),
                 )
             })
-            .children(threads.into_iter().map(|card| {
-                let status = status_of(&card);
-                let selected = self.selected.as_ref() == Some(&card.id);
-                let id = card.id.clone();
-                div()
-                    .id(SharedString::from(format!("rail-{}", card.id)))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(26.))
-                    .pl(px(38.))
-                    .pr(px(10.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(c(RAISED)))
-                    .when(!selected, |d| d.hover(|s| s.bg(c(PANEL))))
-                    .child(glyph(shape_of(status), 9., status_ink(status)))
-                    .child(div().min_w_0().truncate().when(card.closed.is_some(), |d| d.text_color(c(MUTED))).child(card.title.clone()))
-                    .on_click(cx.listener(move |s, _, window, cx| s.select(Some(id.clone()), Some(window), cx)))
-                    .test_support()
-            }))
             .into_any_element()
     }
 
@@ -2318,7 +2275,8 @@ impl CollabCore {
             .child(dots(zoom, pan))
             .child(edge_layer)
             .children(card_elements)
-            .child(div().absolute().top(px(14.)).left(px(16.)).child(h_label(label)))
+            .child(div().absolute().top(px(10.)).left(px(16.)).flex().items_center().gap(px(12.)).child(self.render_map_bar(cx)).child(h_label(label)))
+            .children(self.render_skill_banner(cx).map(|b| div().absolute().top(px(10.)).right(px(16.)).occlude().child(b)))
             .child(
                 div()
                     .absolute()
@@ -2670,7 +2628,7 @@ impl CollabCore {
     }
 
     /// The board's T3 Code project under the board name. Only the board owner can change it.
-    fn render_board_project(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_board_project(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.board.as_ref().and_then(|b| b.project.as_ref()).map(|p| p.title.clone());
         let owner = self.is_board_owner();
         let line = div()
@@ -3002,19 +2960,12 @@ impl CollabCore {
         if !self.connection.connected() {
             return s.child(div().text_color(c(MUTED)).child("Connect your T3 Code (bottom left) to start or attach a thread."));
         }
-        let tabs = div()
-            .flex()
-            .gap(px(6.))
-            .child(button("tab-launch", "Launch new", if self.tab == Tab::Launch { Kind::Secondary } else { Kind::Ghost }, false, cx.listener(|s, _, _, cx| {
+        let s = s.when(self.tab == Tab::Attach, |s| {
+            s.child(div().flex().child(link("tab-launch", "Back to launch", cx.listener(|s, _, _, cx| {
                 s.tab = Tab::Launch;
                 cx.notify()
-            })))
-            .child(button("tab-attach", "Attach existing", if self.tab == Tab::Attach { Kind::Secondary } else { Kind::Ghost }, false, cx.listener(|s, _, _, cx| {
-                s.tab = Tab::Attach;
-                s.picker = None;
-                cx.notify()
-            })));
-        let s = s.child(tabs);
+            }))))
+        });
         match self.tab {
             Tab::Launch => {
                 let project = self.chosen_project();
@@ -3026,7 +2977,7 @@ impl CollabCore {
                     (true, Some(p)) => s.child(block("Project", div().id("board-project-fixed").child(format!("{} (the board's project)", p.name)).test_support())),
                     (_, project) => s.child(self.picker_field(Picker::Project, "Project", project.map(|p| p.name).unwrap_or_default(), projects, cx)),
                 })
-                    .child(self.picker_field(Picker::Model, "Model", model.as_ref().map(|m| m.label.clone()).unwrap_or_default(), models, cx))
+                    .child(self.model_line(model.as_ref().map(|m| m.label.clone()).unwrap_or_default(), models, cx))
                     .child(div().text_color(c(MUTED)).text_size(px(12.)).child("The goal and what it is part of become the first message."))
                     .child(div().flex().child(button(
                         "launch",
@@ -3061,6 +3012,41 @@ impl CollabCore {
                 s.child(block("Find a thread", text_input("in-search", &self.inputs.search))).child(list)
             }
         }
+    }
+
+    /// "Model: Haiku 5.5 · Change"; Change opens the same list the picker had.
+    fn model_line(&self, value: String, options: Vec<String>, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.picker == Some(Picker::Model);
+        let list = open.then(|| {
+            scroll_box("model-options", 220.).children(options.into_iter().enumerate().map(|(i, label)| {
+                menu_row(format!("model-opt-{i}"), 6.)
+                    .child(label)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.model = s.models.get(i).cloned();
+                        s.picker = None;
+                        cx.notify()
+                    }))
+                    .test_support()
+            }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(12.5))
+                    .child(div().text_color(c(MUTED)).child("Model:"))
+                    .child(div().id("model-name").truncate().child(value).test_support())
+                    .child(link("pick-model", if open { "Close" } else { "Change" }, cx.listener(|s, _, _, cx| {
+                        s.picker = if s.picker == Some(Picker::Model) { None } else { Some(Picker::Model) };
+                        cx.notify()
+                    }))),
+            )
+            .children(list)
     }
 
     fn picker_field(&self, which: Picker, label: &'static str, value: String, options: Vec<String>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3105,7 +3091,10 @@ impl CollabCore {
     fn render_actions(&self, card: &ThreadCard, cx: &mut Context<Self>) -> impl IntoElement {
         let row = div().flex().flex_wrap().items_center().gap(px(6.));
         let (id, child_of) = (card.id.clone(), card.id.clone());
-        let new_child = button("new-child", "New child thread", Kind::Secondary, false, cx.listener(move |s, _, window, cx| s.open_dialog(Some(child_of.clone()), window, cx)));
+        let new_child = button("new-child", "New child thread", Kind::Ghost, false, cx.listener(move |s, _, window, cx| {
+            s.nav.card_menu = false;
+            s.open_dialog(Some(child_of.clone()), window, cx)
+        }));
         if card.closed.is_some() {
             row.child(button("reopen", "Reopen", Kind::Secondary, false, cx.listener(|s, _, _, cx| s.reopen(cx)))).child(new_child)
         } else if self.asking.is_some() {
@@ -3128,17 +3117,50 @@ impl CollabCore {
                 })))
         } else {
             let blocked = self.must_review(&card.id);
+            // Before launch the main action is "Launch in T3 Code" above; after it, "Mark done".
+            let started = card.t3.is_some();
+            let can_attach = !started && self.connection.connected() && self.tab != Tab::Attach;
+            let menu = self.nav.card_menu.then(|| {
+                div()
+                    .id("card-menu")
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .p(px(4.))
+                    .border_1()
+                    .border_color(c(LINE))
+                    .rounded(px(8.))
+                    .child(new_child)
+                    .child(button("ask-review", "Ask for a review", Kind::Ghost, false, cx.listener(|s, _, window, cx| {
+                        s.nav.card_menu = false;
+                        s.open_ask(None, window, cx)
+                    })))
+                    .when(can_attach, |d| {
+                        d.child(button("tab-attach", "Attach existing thread", Kind::Ghost, false, cx.listener(|s, _, _, cx| {
+                            s.nav.card_menu = false;
+                            s.tab = Tab::Attach;
+                            s.picker = None;
+                            cx.notify()
+                        })))
+                    })
+                    .child(button("drop", "Drop", Kind::Ghost, false, cx.listener(|s, _, window, cx| {
+                        s.nav.card_menu = false;
+                        s.dropping = true;
+                        s.asking = None;
+                        s.inputs.reason.update(cx, |r, cx| r.focus(window, cx));
+                        cx.notify()
+                    })))
+                    .test_support()
+            });
             row.when(blocked, |r| r.child(div().id("done-blocked").w_full().text_size(px(11.5)).text_color(c(WARN)).child(crate::app::MUST_REVIEW_FIRST).test_support()))
-                .child(button("mark-done", "Mark done", Kind::Primary, blocked, cx.listener(move |s, _, window, cx| s.start_finish(id.clone(), window, cx))))
-                .child(new_child)
-                .child(button("ask-review", "Ask for a review", Kind::Secondary, false, cx.listener(|s, _, window, cx| s.open_ask(None, window, cx))))
+                .child(button("mark-done", "Mark done", if started { Kind::Primary } else { Kind::Secondary }, blocked, cx.listener(move |s, _, window, cx| s.start_finish(id.clone(), window, cx))))
                 .child(div().flex_1())
-                .child(button("drop", "Drop", Kind::Ghost, false, cx.listener(|s, _, window, cx| {
-                    s.dropping = true;
-                    s.asking = None;
-                    s.inputs.reason.update(cx, |r, cx| r.focus(window, cx));
+                .child(button("card-more", "⋯", Kind::Ghost, false, cx.listener(|s, _, _, cx| {
+                    s.nav.card_menu = !s.nav.card_menu;
                     cx.notify()
                 })))
+                .children(menu)
         }
     }
 
@@ -3235,13 +3257,7 @@ impl CollabCore {
                                             .child("Shared with every thread on this board. Files stay on one thread."),
                                     ),
                             )
-                            .child(button(
-                                "board-ctx-add",
-                                "Add context",
-                                Kind::Secondary,
-                                false,
-                                cx.listener(|s, _, _, cx| s.toggle_context_menu(ContextMenuTarget::Board, false, cx)),
-                            )),
+                            .child(div().text_size(px(12.)).text_color(c(MUTED)).child("Paste a link on the map to add more.")),
                     )
                     .child(self.render_maps(cx))
                     .child(

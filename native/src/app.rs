@@ -347,6 +347,8 @@ pub struct CollabCore {
     pub screens: crate::screens::ScreensUi,
     pub questions: crate::ledger::QuestionsUi,
     pub paste: crate::paste::PasteUi,
+    pub nav: crate::nav_ui::NavUi,
+    pub skill: crate::skill::SkillUi,
 }
 
 fn input(window: &mut Window, cx: &mut Context<CollabCore>, placeholder: &str) -> Entity<InputState> {
@@ -516,7 +518,7 @@ impl CollabCore {
             pending_select: None,
             pending_edit_load: false,
             dialog: None,
-            view: BoardView::ForYou,
+            view: BoardView::Map,
             header_drag: false,
             tab: Tab::Launch,
             picker: None,
@@ -577,6 +579,8 @@ impl CollabCore {
             screens: crate::screens::ScreensUi::default(),
             questions: Default::default(),
             paste: Default::default(),
+            nav: Default::default(),
+            skill: Default::default(),
         };
         app.imp = crate::import::ImportUi::load(&app.cfg.data_dir);
         app.maps.pull = crate::pull_server::start(&app.cfg.data_dir);
@@ -2000,6 +2004,13 @@ impl CollabCore {
         self.context_menu = None;
         self.context_form = None;
         self.context_picker = None;
+        self.nav.header_menu = false;
+        if !matches!(view, BoardView::Map | BoardView::Lanes) {
+            self.nav.sources_open = false;
+        }
+        if crate::nav_ui::is_inbox(view) {
+            self.nav.inbox = Some(view);
+        }
         self.view = view;
         cx.notify();
     }
@@ -4094,6 +4105,11 @@ impl CollabCore {
             );
             obj.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
             obj.insert("paste".into(), self.paste_state());
+            obj.insert("skill".into(), self.skill_state());
+            obj.insert(
+                "sourceGroups".into(),
+                self.source_groups().iter().map(|(g, rows)| json!({ "group": g, "ids": rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>() })).collect(),
+            );
             obj.insert("import".into(), self.import_state(cx));
             obj.insert(
                 "lastDirectTransfer".into(),

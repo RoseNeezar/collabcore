@@ -80,7 +80,7 @@ class App {
   start() {
     this.log = createWriteStream(path.join(this.data, "..", `${this.name}.log`), { flags: "a" });
     this.proc = spawn(this.bin ?? BIN, [], {
-      env: { ...process.env, ...this.env, COLLABCORE_DATA: this.data, COLLABCORE_AUTOMATION: "1", COLLABCORE_NO_OPEN_URL: "1", COLLABCORE_NO_CLIPBOARD: "1" },
+      env: { ...process.env, COLLABCORE_AGENT_HOME: path.join(this.data, "agent-home"), ...this.env, COLLABCORE_DATA: this.data, COLLABCORE_AUTOMATION: "1", COLLABCORE_NO_OPEN_URL: "1", COLLABCORE_NO_CLIPBOARD: "1" },
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.proc.stderr.pipe(this.log);
@@ -110,6 +110,18 @@ class App {
       id === "launch" ||
       id === "tab-attach" ||
       id === "tab-launch";
+    if (id.startsWith("lane-card-")) {
+      const box = await this.cmd("bounds lanes");
+      for (let i = 0; box.ok && i < 20; i++) {
+        const r = await this.cmd(`bounds ${id}`);
+        const [sx, sy, sw, sh] = (await this.cmd("bounds lanes")).bounds;
+        if (!r.ok) return;
+        const [x, y, w, h] = r.bounds;
+        if (y >= sy && y + h <= sy + sh && x >= sx && x + w <= sx + sw) return;
+        await this.cmd(`scroll ${sx + sw / 2} ${sy + sh / 2} ${x < sx ? sx - x + 8 : x + w > sx + sw ? sx + sw - (x + w) - 8 : 0} ${y < sy ? sy - y + 8 : y + h > sy + sh ? sy + sh - (y + h) - 8 : 0}`);
+      }
+      return;
+    }
     const containers = inPaneBody
       ? [
           ...(id.startsWith("model-opt-") ? ["model-options"] : []),
@@ -149,10 +161,58 @@ class App {
       }
     }
   }
+  // The nav merge moved some controls behind a menu, a tab or the Sources drawer.
+  // When an id is not on screen, open its home first (plan §6: every old id stays reachable).
+  openers(id) {
+    if (id === "view-context" || id === "view-screens") return ["view-map", "sources-pill"];
+    if (id === "view-for-you" || id === "view-questions" || id === "view-decisions") return ["view-inbox"];
+    if (id === "view-lanes") return ["view-map"];
+    if (id === "new-thread-empty" || id.startsWith("fy-")) return ["view-inbox", "view-for-you"];
+    if (id === "board-ctx-add") return ["view-map"];
+    if (id.startsWith("ctx-refresh-") || id.startsWith("board-ctx-row-")) return ["view-context"];
+    if ((id.startsWith("map-") && id !== "map-tree" && id !== "map-bar") || id.startsWith("pull-")) return ["view-context"];
+    if (["switch-boards", "room-settings-btn", "imp-sync", "imp-sync-line", "board-project-change", "board-project-none"].includes(id) || id.startsWith("board-project-opt-"))
+      return ["header-more"];
+    if (["new-child", "ask-review", "drop", "tab-attach"].includes(id)) return ["card-more"];
+    if (id.startsWith("scope-map-") || id.startsWith("scope-pages-") || id.startsWith("scope-item-")) return ["scope-edit"];
+    return [];
+  }
+  async open(id) {
+    if (id.startsWith("rail-")) {
+      return this.cardTarget(id.slice(5));
+    }
+    const here = async () => (await this.cmd(`bounds ${id}`)).ok;
+    if (await here()) return id;
+    for (const o of this.openers(id)) {
+      if (await here()) break;
+      const t = await this.open(o);
+      await this.reveal(t);
+      await this.cmd(`click ${t}`);
+    }
+    return id;
+  }
+  // The old rail row opened a card from any view. Its stand-in is the card on the map; when that card is
+  // outside the visible canvas, the same card in "By person" (a scrolling list) opens it instead.
+  async cardTarget(cardId) {
+    const card = `card-${cardId}`;
+    if (!(await this.cmd(`bounds ${card}`)).ok) await this.cmd("click view-map");
+    const b = (await this.cmd(`bounds ${card}`)).bounds;
+    const cv = (await this.cmd("bounds canvas")).bounds;
+    if (b && cv) {
+      const [x, y, w, h] = b;
+      const [cx, cy, cw, ch] = cv;
+      if (x >= cx && y >= cy + 50 && x + w <= cx + cw && y + h <= cy + ch - 110) return card;
+    }
+    await this.cmd("click view-lanes");
+    return `lane-card-${cardId}`;
+  }
   async click(id) {
     const r = await waitFor(async () => {
-      await this.reveal(id);
-      const r = await this.cmd(`click ${id}`);
+      const target = await this.open(id);
+      await this.reveal(target);
+      const r = await this.cmd(`click ${target}`);
+      // A map card stands in for the old rail row: done only once the card is open.
+      if (r.ok && id.startsWith("rail-") && (await this.state()).selected !== id.slice(5)) return false;
       return r.ok && r;
     }, 15000, `${this.name} can click ${id}`);
     return r;
@@ -162,6 +222,8 @@ class App {
     await this.cmd(`input ${text}`);
   }
   async exists(id) {
+    if (id.startsWith("rail-")) id = `card-${id.slice(5)}`;
+    if (this.openers(id)[0] === "header-more") await this.open(id);
     return (await this.cmd(`bounds ${id}`)).ok;
   }
   card(s, title) {
@@ -709,13 +771,16 @@ try {
   await A.webClick("Approve", true);
   a = await A.until((s) => s.t3 === "connected" || s.t3.startsWith("failed"), 30000, "connected after approving");
   check(a.t3 === "connected" && !(await A.exists("connect")), `A: approving Supervised connects T3 Code (${a.t3}) and closes the connect screen`);
+  check(a.view === "map" && (await A.exists("paste-url")) && (await A.exists("new-thread")), "A: opens on the Map with the paste bar and New thread");
+  await A.click("view-for-you");
+  a = await A.until((s) => s.view === "for-you", 5000, "A on For you");
   check(
-    a.view === "for-you" && a.headline === "Nothing needs you right now" && (await A.exists("headline")) && (await A.exists("new-thread-empty")),
-    `A: opens on For you ("${a.headline}") with a New thread button on the empty board`,
+    a.headline === "Nothing needs you right now" && (await A.exists("headline")) && (await A.exists("new-thread-empty")),
+    `A: Inbox opens on Needs you ("${a.headline}") with a New thread button on the empty board`,
   );
   check(
-    (await A.exists("view-map")) && (await A.exists("view-lanes")) && (await A.exists("view-for-you")) && a.people.length === 1 && a.people[0].name === "Ava" && a.people[0].presence === "you",
-    "A: rail has Map, Lanes, For you and lists Ava as you",
+    (await A.exists("view-map")) && (await A.exists("view-inbox")) && (await A.exists("view-for-you")) && a.people.length === 1 && a.people[0].name === "Ava" && a.people[0].presence === "you",
+    "A: the sidebar has Map and Inbox (on Needs you) and lists Ava as you",
   );
 
   await A.click("share-link");
@@ -766,6 +831,8 @@ try {
   }, 20000, "teammate card with status");
   check(true, `B sees Ava's card, goal and status "${B.card(b, PARENT).status}"`);
   const parentStatus = B.card(b, PARENT).status;
+  await B.click("view-for-you");
+  b = await B.until((s) => s.view === "for-you", 5000, "B on For you");
   const parentRow = b.forYou.find((g) => g.group === parentStatus)?.rows.find((r) => r.title === PARENT);
   check(b.view === "for-you" && parentRow?.reason.includes("Ava") && parentRow?.action === "View" && (await B.exists(`fy-${parentId}`)), `B: For you lists Ava's thread under "${parentStatus}" with a View button`);
   await B.click("view-lanes");
@@ -1428,7 +1495,7 @@ try {
   const page = (card) => card.link.replace(/^t3code:\/\/threads\//, `${T3_ORIGIN}/`);
   a = await A.state();
   const [parentCard, childCard] = [A.card(a, PARENT), A.card(a, CHILD)];
-  check(a.view === "for-you", "A: opens on For you again after the restart");
+  check(a.view === "map", "A: opens on the Map again after the restart");
   await A.click("view-map");
   a = await A.until((s) => s.view === "map", 5000, "map view after the restart");
   const rects = async () => Promise.all(a.cards.map(async (c) => (await A.cmd(`bounds card-${c.id}`)).bounds));
@@ -1448,17 +1515,15 @@ try {
   check(top - cy0 >= 60 && top - cy0 <= 100, `A: opening Map puts the tree's top row ${Math.round(top - cy0)}px under the canvas top (label, then about 48px)`);
   check(Math.abs((left + right) / 2 - (cx0 + cw / 2)) < 3 && left >= cx0 && right <= cx0 + cw, `A: the tree is centred in the ${cw}px canvas (x ${Math.round(left)}..${Math.round(right)})`);
   check(hits.length === 0 && bottom <= newThread[1], `A: no card reaches the New thread button (lowest card edge ${Math.round(bottom)}, button top ${Math.round(newThread[1])})`);
-  await A.click("view-for-you");
-  a = await A.until((s) => s.view === "for-you", 5000, "for you view again");
   await A.click(`rail-${parentCard.id}`);
   a = await A.until((s) => s.webview?.requested === page(parentCard) && s.webview.shown && s.webview.current?.startsWith(page(parentCard)), 20000, "parent's T3 Code page shown");
   check(!a.webview.current.includes("/pair") && !(await A.exists("pane-connect")), "A: after a restart the web view is still signed in (no pairing page)");
   const view = (await A.cmd("bounds thread-view")).bounds;
   const win = (await A.cmd("bounds root")).bounds;
-  const centre = (await A.cmd("bounds for-you")).bounds;
+  const centre = (await A.cmd("bounds canvas")).bounds;
   check(
     view[2] >= 359 && view[0] >= centre[0] + centre[2] && Math.abs(view[0] + view[2] - win[2]) < 2,
-    `A: own attached card shows ${a.webview.requested} (page now at ${a.webview.current}) in a ${view[2]}x${view[3]} view from the end of For you (x ${centre[0] + centre[2]}) to the window edge (${win[2]})`,
+    `A: own attached card shows ${a.webview.requested} (page now at ${a.webview.current}) in a ${view[2]}x${view[3]} view from the end of the map (x ${centre[0] + centre[2]}) to the window edge (${win[2]})`,
   );
   const panel = (await A.cmd("bounds panel")).bounds;
   const summary = (await A.cmd("bounds pane-summary")).bounds;
@@ -1587,7 +1652,7 @@ try {
     const sumB = (await DA.cmd("bounds pane-summary")).bounds;
     const actB = (await DA.cmd("bounds pane-actions")).bounds;
     const markB = (await DA.cmd("bounds mark-done")).bounds;
-    const dropB = (await DA.cmd("bounds drop")).bounds;
+    const dropB = (await DA.cmd("bounds card-more")).bounds; // Drop sits behind ⋯
     check(
       panelB &&
         sumB &&
@@ -1598,7 +1663,7 @@ try {
         markB[1] >= actB[1] &&
         markB[1] + markB[3] <= actB[1] + actB[3] + 1 &&
         dropB[1] + dropB[3] <= panelB[1] + panelB[3] + 1,
-      "DA: owner pane action row (Mark done, Drop) stays pinned and unclipped below shared items",
+      "DA: owner pane action row (Mark done, ⋯) stays pinned and unclipped below shared items",
     );
   }
 
@@ -2135,7 +2200,8 @@ try {
     proxyResil.setDropNew(true);
     proxyResil.killActive();
     pa = await PA.until((s) => s.screen === "board" && !s.live, 10000, "PA detects mid-session drop");
-    check((await PA.exists("offline-banner")) && (await PA.exists("rail-status")), "B1: offline state shows shape + word banner and rail status");
+    const b1 = [await PA.cmd("bounds offline-banner"), await PA.cmd("bounds rail-status")];
+    check(b1.every((r) => r.ok), `B1: offline state shows shape + word banner and rail status (${JSON.stringify(b1)} view ${pa.view})`);
     // Create a card while offline -> queued locally, never lost, never duplicated on return!
     await PA.click("view-map");
     await PA.click("new-thread");
@@ -5633,10 +5699,33 @@ try {
       check(await P.exists("paste-url"), "paste: the map has a paste bar");
       await P.snapTo(shots22, "1-map-paste-bar.png", true);
 
+      // Agent skill: offered once T3 Code connects; the test's agent home is a temp folder, never the real ~.
+      const home22 = path.join(data22, "agent-home");
+      let p = await P.until((s) => s.skill?.offer === "add", 5000, "skill offer");
+      check((await P.exists("skill-banner")) && (await P.exists("skill-add")) && (await P.exists("skill-not-now")), "skill: after T3 Code connects the map offers to add the agent skill");
+      await P.snapTo(shots22, "0-skill-banner.png", true);
+      await P.click("board-project-change");
+      await P.click(`board-project-opt-${p.projects.indexOf("No project")}`);
+      await P.until((s) => s.boardProject === "No project", 10000, "P: board project set");
+      await P.click("skill-add");
+      p = await P.until((s) => s.skill?.offer === null && s.skill.files.every((f) => f === "Current"), 5000, "skill written");
+      const skillFiles = [".claude/skills/collabcore/SKILL.md", ".agents/skills/collabcore/SKILL.md"].map((f) => path.join(home22, f));
+      const skillText = skillFiles.map((f) => (existsSync(f) ? readFileSync(f, "utf8") : ""));
+      check(
+        skillText.every((t) => t.startsWith("---\nname: collabcore\n") && /<!-- collabcore-version: \S+ · sha256: [0-9a-f]{16} -->/.test(t)) && !(await P.cmd("bounds skill-banner")).ok,
+        "skill: Add skill writes SKILL.md for Claude Code and Codex in the agent home, with a version and hash line",
+      );
+      await waitFor(async () => t322.control.calls.some((c) => c.name === "t3_mcp_server_update" && c.arguments.name === "collabcore" && c.arguments.server?.url), 10000, "pull server registered");
+      check(true, "skill: Add skill also registers the board's collabcore MCP server for the project");
+      // An edited skill is never overwritten.
+      writeFileSync(skillFiles[0], skillText[0].replace("# CollabCore board", "# My board notes"));
+      p = await P.until((s) => s.skill?.files[0] === "Edited", 5000, "edited skill seen");
+      check(p.skill.offer === null, "skill: a skill the person edited is left alone and not offered again");
+
       // Notion, not connected: the agent has no Notion connector, so step 2 asks to sign in.
       const NOTION_A = "https://www.notion.so/Auth-rollout-fedcba9876543210fedcba9876543210";
       await paste(NOTION_A);
-      let p = await settle("Notion paste settles");
+      p = await settle("Notion paste settles");
       check(p.paste.step === "sign-in" && p.paste.line === "Notion isn't connected." && /no Notion connector/.test(p.paste.why || ""), `paste: Notion not connected shows Sign in after the agent had no connector ("${p.paste.line}", "${p.paste.why}")`);
       check(launches().length === 1, `paste: the agent was asked once, and a no-connector reply did not climb the ladder (${launches().length} launches)`);
       await P.snapTo(shots22, "2-step-sign-in.png", true);
@@ -5731,7 +5820,47 @@ try {
       check(p.paste.step === "chrome-failed" && /Privacy & Security › Automation/.test(p.paste.line), `chrome: error -1743 explains how to allow Automation ("${p.paste.line}")`);
       await P.snapTo(shots22, "8-step-chrome-denied.png", true);
       await P.click("paste-keep");
-      await settle("denied kept");
+      p = await settle("denied kept");
+
+      // Sources drawer: every pasted item under its source.
+      await P.click("paste-dismiss").catch(() => {});
+      await P.cmd("click sources-pill");
+      p = await P.until((s) => s.sourceGroups?.length >= 3, 5000, "sources drawer");
+      const groupOf = (url) => p.sourceGroups.find((g) => g.ids.includes(ctxBy(p, url)?.id))?.group;
+      const want = { [NOTION_A]: "Notion", [NOTION_B]: "Notion", [LADDER]: "Figma", [AUTH]: "Figma", [PUBLIC]: "Links", [PRIVATE]: "Links" };
+      const wrong = Object.entries(want).filter(([u, g]) => groupOf(u) !== g);
+      const shown = [];
+      for (const g of ["notion", "figma", "links"]) shown.push(await P.exists(`sources-group-${g}`));
+      check(
+        wrong.length === 0 && shown.every(Boolean) && (await P.exists(`sources-item-${ctxBy(p, PUBLIC).id}`)) && (await P.exists("view-context")) && (await P.exists("view-screens")),
+        `sources: the drawer groups items by source (${p.sourceGroups.map((g) => `${g.group} ${g.ids.length}`).join(", ")}) and holds Context and Screens`,
+      );
+      await P.snapTo(shots22, "9-sources-drawer.png", true);
+      await P.click("sources-close");
+
+      // New nav: Map and Inbox in the sidebar; the rare actions in the header ⋯ menu.
+      check((await P.exists("view-map")) && (await P.exists("view-inbox")) && !(await P.cmd("bounds view-questions")).ok, "nav: the sidebar has Map and Inbox; Questions sits inside Inbox");
+      await P.click("view-inbox");
+      check((await P.exists("view-for-you")) && (await P.exists("view-questions")) && (await P.exists("view-decisions")), "nav: Inbox has the Needs you, Questions and Decisions tabs");
+      await P.snapTo(shots22, "10-inbox.png", true);
+      await P.click("view-map");
+      await P.cmd("click header-more");
+      check((await P.cmd("bounds switch-boards")).ok && (await P.cmd("bounds room-settings-btn")).ok, "nav: Boards and Room are in the header ⋯ menu");
+      await P.snapTo(shots22, "11-header-menu.png", true);
+      await P.cmd("click canvas");
+
+      // Card panel: one main button, the rest behind ⋯.
+      await P.click("new-thread");
+      await P.type("in-title", "Nav check");
+      await P.click("dlg-add");
+      p = await P.until((s) => s.cards?.some((c) => c.title === "Nav check"), 10000, "card made");
+      const navCard = P.card(p, "Nav check");
+      if (p.selected !== navCard.id) await P.click(`rail-${navCard.id}`);
+      await P.until((s) => s.selected === navCard.id, 5000, "card open");
+      check((await P.exists("launch")) && !(await P.cmd("bounds drop")).ok && (await P.exists("pick-model")), "card: Launch is the main action; Drop waits behind ⋯; the model is a Change link");
+      await P.cmd("click card-more");
+      check((await P.cmd("bounds drop")).ok && (await P.cmd("bounds ask-review")).ok && (await P.cmd("bounds new-child")).ok, "card: ⋯ holds New child thread, Ask for a review and Drop");
+      await P.snapTo(shots22, "12-card-panel.png", true);
     } finally {
       await notion22.close();
       await t322.close();

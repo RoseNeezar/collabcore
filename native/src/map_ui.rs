@@ -364,7 +364,32 @@ impl CollabCore {
         }
         let can = self.can_plan(card);
         let sources = &card.scope.sources;
-        let mut col = div().id("scope").flex().flex_col().gap(px(6.)).child(h_label("Context this branch covers"));
+        let n = sources.len();
+        let summary = format!("Context: {n} source{}", if n == 1 { "" } else { "s" });
+        if can && !self.nav.scope_open {
+            return Some(
+                div()
+                    .id("scope")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().text_size(px(12.5)).child(summary))
+                    .child(crate::ui::link("scope-edit", "Edit", cx.listener(|s, _, _, cx| {
+                        s.nav.scope_open = true;
+                        cx.notify()
+                    })))
+                    .test_support()
+                    .into_any_element(),
+            );
+        }
+        let mut col = div().id("scope").flex().flex_col().gap(px(6.)).child(
+            div().flex().items_center().justify_between().child(h_label("Context this branch covers")).when(can, |d| {
+                d.child(crate::ui::link("scope-edit", "Done", cx.listener(|s, _, _, cx| {
+                    s.nav.scope_open = false;
+                    cx.notify()
+                })))
+            }),
+        );
         if !can {
             let n = sources.len();
             col = col.child(div().text_size(px(12.)).text_color(c(MUTED)).child(if n == 0 { "Nothing picked yet.".to_string() } else { format!("{n} maps or pages picked.") }));
