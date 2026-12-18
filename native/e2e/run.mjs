@@ -79,7 +79,7 @@ class App {
   }
   start() {
     this.log = createWriteStream(path.join(this.data, "..", `${this.name}.log`), { flags: "a" });
-    this.proc = spawn(BIN, [], {
+    this.proc = spawn(this.bin ?? BIN, [], {
       env: { ...process.env, ...this.env, COLLABCORE_DATA: this.data, COLLABCORE_AUTOMATION: "1", COLLABCORE_NO_OPEN_URL: "1", COLLABCORE_NO_CLIPBOARD: "1" },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -5867,6 +5867,95 @@ try {
     };
     const archivedErr = await waitFor(async () => ((await provedArchived()) === null ? "ok" : null), 30000, "helper threads archived").catch(async () => (await provedArchived()) ?? "ok");
     check(archivedErr === "ok", `demo: all ${all.length} helper threads are archived (${archivedErr}); the two card threads are archived at the end`);
+  }
+
+  // ---- update: an installed .app finds a newer release, replaces its own bundle on disk and relaunches from it ----
+  if (runs("update")) {
+    const root = mkdtempSync(path.join(os.tmpdir(), "cc-update-"));
+    const shots = process.env.UPDATE_SHOTS_DIR;
+    // A bundle around this run's automation binary; only Info.plist carries the version under test.
+    const makeBundle = (dir, version) => {
+      const app = path.join(dir, "CollabCore.app");
+      mkdirSync(path.join(app, "Contents/MacOS"), { recursive: true });
+      execFileSync("/bin/cp", [BIN, path.join(app, "Contents/MacOS/CollabCore")]);
+      writeFileSync(
+        path.join(app, "Contents/Info.plist"),
+        `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>CollabCore</string>
+<key>CFBundleIdentifier</key><string>dev.collabcore.app.e2e-update</string>
+<key>CFBundleExecutable</key><string>CollabCore</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>${version}</string>
+<key>CFBundleVersion</key><string>${version}</string>
+</dict></plist>
+`,
+      );
+      execFileSync("codesign", ["--force", "--sign", "-", app]);
+      return app;
+    };
+    const plistVersion = (app) => execFileSync("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", path.join(app, "Contents/Info.plist")], { encoding: "utf8" }).trim();
+    const installed = makeBundle(path.join(root, "Applications"), "0.0.1");
+    const exe = path.join(installed, "Contents/MacOS/CollabCore");
+    const released = makeBundle(path.join(root, "release"), "9.9.9");
+    const zip = path.join(root, "CollabCore-arm64.zip");
+    execFileSync("ditto", ["-c", "-k", "--keepParent", released, zip]);
+    const agents = [];
+    const server = http.createServer((req, res) => {
+      agents.push(req.headers["user-agent"]);
+      const port = server.address().port;
+      if (req.url === "/latest") {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ tag_name: "v9.9.9", assets: [{ name: "CollabCore-arm64.zip", browser_download_url: `http://127.0.0.1:${port}/CollabCore-arm64.zip` }] }));
+      } else if (req.url === "/CollabCore-arm64.zip") {
+        res.end(readFileSync(zip));
+      } else {
+        res.statusCode = 404;
+        res.end();
+      }
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const pidsOf = () => {
+      try {
+        return execFileSync("pgrep", ["-f", exe], { encoding: "utf8" }).split("\n").filter(Boolean).map(Number);
+      } catch {
+        return [];
+      }
+    };
+    let fresh = [];
+    try {
+      const dataU = path.join(tmp, "pupdate");
+      mkdirSync(dataU, { recursive: true });
+      const U = new App("Upd", dataU, { COLLABCORE_ROOM_URL: roomUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}`, COLLABCORE_UPDATE_URL: `http://127.0.0.1:${server.address().port}/latest` });
+      U.bin = exe;
+      apps.push(U);
+      U.start();
+      check(plistVersion(installed) === "0.0.1", "update: the installed bundle starts at 0.0.1");
+      await waitFor(() => U.exists("update-restart"), 30000, "update control shows");
+      check(await U.exists("update-line"), "update: the header shows 'Update available (v9.9.9)' and 'Restart to update'");
+      check(agents.length > 0 && agents.every((a) => a === "CollabCore-updater"), `update: requests send only the generic User-Agent (${[...new Set(agents)]})`);
+      if (shots) await U.snapTo(shots, "update-available.png", true);
+      const oldPid = U.proc.pid;
+      await U.click("update-restart");
+      await Promise.race([U.exited, sleep(60000)]);
+      check(U.proc.exitCode !== null || U.proc.signalCode !== null, "update: the old process quits after the swap");
+      check(plistVersion(installed) === "9.9.9", "update: the bundle on disk is now 9.9.9");
+      check(!readdirSync(path.dirname(installed)).some((f) => f.startsWith(".CollabCore-update-")), "update: the staging folder is cleaned up");
+      fresh = await waitFor(() => {
+        const p = pidsOf().filter((p) => p !== oldPid);
+        return p.length ? p : null;
+      }, 20000, "a new process from the updated bundle");
+      check(fresh.length === 1, `update: a new CollabCore process runs from the updated bundle (pid ${fresh})`);
+    } finally {
+      for (const p of [...fresh, ...pidsOf()]) {
+        try {
+          process.kill(p, "SIGTERM");
+        } catch {}
+      }
+      server.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 
   console.log(`\nPASS: ${checks} checks`);
