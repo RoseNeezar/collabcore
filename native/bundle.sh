@@ -3,8 +3,10 @@
 set -eu
 HERE="$(dirname "$0")"
 APP="$HERE/dist/CollabCore.app"
+# One version for the binary and Info.plist: VERSION from the caller (CI), else Cargo.toml.
+VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/Cargo.toml" | head -1)}"
 # Keeps this machine's home path out of the shipped binary and guarantees the automation feature is off.
-RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo +1.100.1 build --release --no-default-features --manifest-path "$HERE/Cargo.toml"
+COLLABCORE_VERSION="$VERSION" RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo +1.100.1 build --release --no-default-features --manifest-path "$HERE/Cargo.toml"
 /bin/rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$HERE/target/release/collabcore" "$APP/Contents/MacOS/CollabCore"
@@ -17,7 +19,7 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/icon.icns"
 
-cat > "$APP/Contents/Info.plist" <<'EOF'
+cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -28,8 +30,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleExecutable</key><string>CollabCore</string>
   <key>CFBundleIconFile</key><string>icon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2.0</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
