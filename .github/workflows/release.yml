@@ -1,0 +1,54 @@
+# Every push to master ships a release: the app's updater and `brew upgrade` both take the latest one.
+name: Release
+
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-14
+    env:
+      VERSION: 0.3.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+
+      - name: Build CollabCore.app
+        run: bash native/bundle.sh
+
+      - name: Zip
+        working-directory: native/dist
+        run: |
+          ditto -c -k --keepParent CollabCore.app CollabCore-arm64.zip
+          cp CollabCore-arm64.zip "CollabCore-$VERSION-arm64.zip"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" \
+            native/dist/CollabCore-arm64.zip \
+            "native/dist/CollabCore-$VERSION-arm64.zip" \
+            --target "$GITHUB_SHA" \
+            --title "CollabCore $VERSION" \
+            --generate-notes \
+            --latest
