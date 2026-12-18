@@ -51,7 +51,7 @@ The desktop app is native (Rust and GPUI) and runs on Apple silicon Macs (macOS 
 brew install --cask roseneezar/collabcore/collabcore
 ```
 
-Then open CollabCore from Applications. To update, run `brew upgrade --cask collabcore`.
+Then open CollabCore from Applications. The app updates itself: every push to `master` publishes a release, the app checks for it at launch and every 6 hours, and **Restart to update** in the header installs it. The version shows next to the title. To update through Homebrew instead, run `brew upgrade --cask --greedy collabcore`.
 
 To build from source instead (requires Rust toolchain `1.100.1`):
 
