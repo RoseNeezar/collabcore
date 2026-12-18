@@ -423,11 +423,37 @@ pub struct Project {
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct Model {
     pub instance_id: String,
     pub model: String,
     pub label: String,
+    /// The catalog's effort-like option for this model ("effort", "variant", "thought_level", ...), and its values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+}
+
+/// A saved model still matches the catalog's when only its effort list changed.
+impl PartialEq for Model {
+    fn eq(&self, other: &Self) -> bool {
+        self.instance_id == other.instance_id && self.model == other.model && self.label == other.label
+    }
+}
+
+impl Model {
+    /// `modelSelection.options` for one effort level, when this model offers that level.
+    fn effort_option(&self, level: &str) -> Option<Value> {
+        let id = self.effort_id.as_deref()?;
+        self.efforts.iter().any(|e| e == level).then(|| json!({ id: level }))
+    }
+
+    /// The model's own name without the provider, e.g. "Haiku 5.5" from "Claude Haiku 5.5 · Claude".
+    pub fn short_label(&self) -> String {
+        let name = self.label.split(" · ").next().unwrap_or(&self.label);
+        name.strip_prefix("Claude ").unwrap_or(name).to_string()
+    }
 }
 
 /// Asks T3 Code's own command (`~/.t3/bin/t3`) for a short-lived pairing link; None when it is missing, fails, takes
@@ -798,7 +824,13 @@ pub fn load_projects(t3: &T3) -> Result<(Vec<Project>, Vec<Model>), T3Error> {
             p["models"].as_array().cloned().unwrap_or_default().into_iter().map(move |m| {
                 let id = m["id"].as_str().unwrap_or_default().to_string();
                 let label = format!("{} · {display}", m["label"].as_str().unwrap_or(&id));
-                Model { instance_id: instance.clone(), model: id, label }
+                // The first option whose values look like effort levels is the one the ladder turns up.
+                let effort = m["options"].as_array().into_iter().flatten().find(|o| {
+                    o["values"].as_array().is_some_and(|v| v.iter().any(|x| x.as_str() == Some("high")))
+                });
+                let effort_id = effort.and_then(|o| o["id"].as_str()).map(String::from);
+                let efforts = effort.and_then(|o| o["values"].as_array()).into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+                Model { instance_id: instance.clone(), model: id, label, effort_id, efforts }
             })
         })
         .collect();
@@ -865,12 +897,93 @@ pub fn send_message(t3: &T3, thread_id: &str, message: &str, client_request_id: 
 }
 
 /// Which T3 Code agent (provider instance + model + optional project) should perform a context fetch.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AgentTarget {
     pub provider_instance_id: String,
     pub model: String,
     pub project_id: Option<String>,
     pub display_name: String,
+    /// The model's short name for "Read with …" lines; empty when unknown (a card's own thread).
+    pub label: String,
+    /// `modelSelection.options`, e.g. {"effort": "low"}.
+    pub options: Option<Value>,
+}
+
+/// Words that mark a provider's small, cheap models.
+const SMALL_MODEL_WORDS: [&str; 8] = ["haiku", "mini", "flash", "lite", "nano", "luna", "hydrogen", "small"];
+
+fn is_small(m: &Model) -> bool {
+    let name = format!("{} {}", m.model, m.label).to_lowercase();
+    SMALL_MODEL_WORDS.iter().any(|w| name.contains(w))
+}
+
+/// The model ladder for helper jobs, inside the provider the user picked: a small model at low effort,
+/// then a medium model at medium effort, then the same at high effort. Steps the catalog can't offer drop out.
+pub fn ladder(models: &[Model], from: &AgentTarget) -> Vec<AgentTarget> {
+    let same: Vec<&Model> = models.iter().filter(|m| m.instance_id == from.provider_instance_id).collect();
+    let rung = |m: &Model, level: &str| AgentTarget {
+        provider_instance_id: m.instance_id.clone(),
+        model: m.model.clone(),
+        project_id: from.project_id.clone(),
+        display_name: from.display_name.clone(),
+        label: m.short_label(),
+        options: m.effort_option(level),
+    };
+    let small = same.iter().filter(|m| is_small(m)).max_by(|a, b| a.model.cmp(&b.model));
+    let medium = same
+        .iter()
+        .filter(|m| m.model.contains("sonnet"))
+        .max_by(|a, b| a.model.cmp(&b.model))
+        .or_else(|| same.iter().find(|m| m.model == from.model && !is_small(m)))
+        .or_else(|| same.iter().find(|m| !is_small(m)));
+    let mut out = Vec::new();
+    if let Some(m) = small {
+        out.push(rung(m, "low"));
+    }
+    if let Some(m) = medium {
+        out.push(rung(m, "medium"));
+        out.push(rung(m, "high"));
+    }
+    out.dedup_by(|a, b| a.model == b.model && a.options == b.options);
+    if out.is_empty() {
+        out.push(from.clone());
+    }
+    out.truncate(3);
+    out
+}
+
+/// A helper job's result failed in a way a bigger model may fix. Setup problems (no connector proof,
+/// approval needed, cancelled) never count: a bigger model won't fix them.
+pub fn result_failed(out: &AgentJobOutcome) -> bool {
+    match out {
+        AgentJobOutcome::Failed(_) => true,
+        AgentJobOutcome::Output(v) => v["hardToRead"].as_bool() == Some(true),
+        _ => false,
+    }
+}
+
+/// Runs one helper job up the ladder: the next rung only when `failed` says the result itself failed,
+/// at most 3 runs. A T3 Code error (sign-in, network) stops at once. Returns the outcome and the rung that made it.
+pub fn run_agent_job_laddered(
+    t3: &T3,
+    rungs: &[AgentTarget],
+    job: &AgentJob,
+    cancel: &AtomicBool,
+    on_thread: &mut dyn FnMut(&str),
+    failed: &dyn Fn(&AgentJobOutcome) -> bool,
+) -> Result<(AgentJobOutcome, usize), T3Error> {
+    let n = rungs.len().clamp(1, 3);
+    let mut i = 0;
+    loop {
+        // Each rung is its own helper thread: T3 Code would answer a reused request key with the first thread.
+        let key = if i == 0 { job.request_key.to_string() } else { format!("{}:r{i}", job.request_key) };
+        let step = AgentJob { request_key: &key, ..*job };
+        let out = run_agent_job(t3, &rungs[i.min(rungs.len() - 1)], &step, cancel, on_thread)?;
+        if i + 1 >= n || !failed(&out) {
+            return Ok((out, i));
+        }
+        i += 1;
+    }
 }
 
 /// Plain human-friendly name for a T3 Code provider instance (no internal IDs in UI copy).
@@ -918,7 +1031,7 @@ pub fn thread_agent_target(t3: &T3, thread_id: &str) -> Result<AgentTarget, T3Er
         .filter(|s| !s.is_empty())
         .map(String::from);
     let display_name = agent_display_name(&provider_instance_id);
-    Ok(AgentTarget { provider_instance_id, model, project_id, display_name })
+    Ok(AgentTarget { provider_instance_id, model, project_id, display_name, ..Default::default() })
 }
 
 pub fn archive_thread(t3: &T3, thread_id: &str) {
@@ -934,6 +1047,8 @@ pub enum AgentFetchOutcome {
     Fetched {
         doc: NormalizedContext,
         agent_name: String,
+        /// Which model read it, e.g. "Sonnet 5.5 (retry)"; empty when unknown.
+        read_by: String,
         #[allow(dead_code)]
         connector_name: Option<String>,
     },
@@ -1143,6 +1258,9 @@ pub fn run_agent_job(
         "outputSchema": job.schema,
         "clientRequestId": job.request_key,
     });
+    if let Some(options) = &target.options {
+        launch_args["modelSelection"]["options"] = options.clone();
+    }
     if let Some(pid) = target.project_id.as_deref().filter(|s| !s.is_empty()) {
         launch_args["projectId"] = json!(pid);
         launch_args["workspaceStrategy"] = json!({ "type": "root" });
@@ -1248,7 +1366,7 @@ pub fn run_agent_job(
 
 pub fn fetch_context_via_agent(
     t3: &T3,
-    target: &AgentTarget,
+    rungs: &[AgentTarget],
     url: &str,
     fallback_title: Option<&str>,
     request_key: &str,
@@ -1260,6 +1378,7 @@ pub fn fetch_context_via_agent(
     let source = ContextSource::from_url(url);
     let adapter = adapter_for(source);
     let fallback_connector = default_connector_name(url, source);
+    let Some(target) = rungs.first() else { return Err(T3Error::Failed("No model to read with".into())) };
     let agent_name = target.display_name.clone();
 
     let prompt = format!(
@@ -1306,7 +1425,21 @@ pub fn fetch_context_via_agent(
         request_key,
         images: &[],
     };
-    let obj = match run_agent_job(t3, target, &job, cancel, &mut |_| {})? {
+    // A reply that read nothing ("ok" with no text, or "error") climbs the ladder; no_connector and auth_required don't.
+    let empty = |out: &AgentJobOutcome| {
+        result_failed(out)
+            || matches!(out, AgentJobOutcome::Output(v) if {
+                let st = v["status"].as_str().unwrap_or("error").trim().to_ascii_lowercase();
+                st == "error" || (st == "ok" && v["text"].as_str().is_none_or(|t| t.trim().is_empty()))
+            })
+    };
+    let (out, rung) = run_agent_job_laddered(t3, rungs, &job, cancel, &mut |_| {}, &empty)?;
+    let read_by = match rungs[rung].label.as_str() {
+        "" => String::new(),
+        l if rung > 0 => format!("{l} (retry)"),
+        l => l.to_string(),
+    };
+    let obj = match out {
         AgentJobOutcome::Output(v) => v,
         AgentJobOutcome::NoConnectorProof => {
             return Ok(AgentFetchOutcome::NoConnector { connector_name: fallback_connector, agent_name });
@@ -1354,6 +1487,7 @@ pub fn fetch_context_via_agent(
             Ok(AgentFetchOutcome::Fetched {
                 doc,
                 agent_name,
+                read_by,
                 connector_name: Some(connector),
             })
         }

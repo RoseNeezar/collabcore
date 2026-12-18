@@ -115,7 +115,7 @@ pub struct AgentContextNote {
     pub agent: Option<String>,
 }
 
-enum AgentFetchPlan {
+pub(crate) enum AgentFetchPlan {
     CardThread { thread_id: String },
     ChosenModel(t3::AgentTarget),
 }
@@ -219,6 +219,7 @@ pub struct Inputs {
     pub q_note: Entity<InputState>,
     pub q_decision: Entity<InputState>,
     pub region_endpoint: Entity<InputState>,
+    pub paste_url: Entity<InputState>,
 }
 
 pub struct CollabCore {
@@ -345,6 +346,7 @@ pub struct CollabCore {
     pub imp: crate::import::ImportUi,
     pub screens: crate::screens::ScreensUi,
     pub questions: crate::ledger::QuestionsUi,
+    pub paste: crate::paste::PasteUi,
 }
 
 fn input(window: &mut Window, cx: &mut Context<CollabCore>, placeholder: &str) -> Entity<InputState> {
@@ -392,6 +394,7 @@ impl CollabCore {
             q_note: input(window, cx, "Anything to add (optional)"),
             q_decision: input(window, cx, "e.g. The summary layout is final. Agreed on the Tuesday call."),
             region_endpoint: input(window, cx, "e.g. POST /quotes"),
+            paste_url: input(window, cx, "Paste a link: Notion, Figma, Drive, any page"),
         };
         let mut subs = Vec::new();
         for state in [
@@ -421,6 +424,7 @@ impl CollabCore {
             &inputs.imp_search,
             &inputs.q_note,
             &inputs.q_decision,
+            &inputs.paste_url,
         ] {
             subs.push(cx.subscribe_in(state, window, |this: &mut Self, state, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -572,6 +576,7 @@ impl CollabCore {
             imp: crate::import::ImportUi::default(),
             screens: crate::screens::ScreensUi::default(),
             questions: Default::default(),
+            paste: Default::default(),
         };
         app.imp = crate::import::ImportUi::load(&app.cfg.data_dir);
         app.maps.pull = crate::pull_server::start(&app.cfg.data_dir);
@@ -1006,6 +1011,8 @@ impl CollabCore {
             self.send_ask(cx);
         } else if id == self.inputs.context_url.entity_id() || id == self.inputs.context_title.entity_id() {
             self.submit_context_link(cx);
+        } else if id == self.inputs.paste_url.entity_id() {
+            self.submit_paste(cx);
         } else if id == self.inputs.context_search.entity_id() {
             self.search_context_picker(cx);
         } else if id == self.inputs.room_url.entity_id() {
@@ -2059,6 +2066,9 @@ impl CollabCore {
             return self.open_context_form(source, target, None, None, None, Some(window), cx);
         };
         if let Err(e) = self.web_view(window, cx) {
+            if self.paste_owns_connect(source) {
+                return self.paste_sign_in_failed(format!("Couldn't open sign-in ({e})."), cx);
+            }
             return self.open_context_form(
                 source,
                 target,
@@ -2128,6 +2138,9 @@ impl CollabCore {
                             return;
                         }
                         s.source_connect = None;
+                        if s.paste_owns_connect(source) {
+                            return s.paste_sign_in_failed(format!("Couldn't connect to {display} ({e})."), cx);
+                        }
                         let reason = format!("Couldn't connect to {display} ({e}). Paste a link instead.");
                         s.open_context_form(source, target, Some(reason), None, None, None, cx);
                     });
@@ -2159,15 +2172,22 @@ impl CollabCore {
                         s.context_auth.insert(key.clone(), final_auth);
                         let _ = store::write(&s.cfg.data_dir, "context-auth.json", &s.context_auth);
                         s.toast(format!("Connected to {display}"), cx);
-                        if can_search {
+                        if s.paste_owns_connect(source) {
+                            // The pasted link waits on this sign-in: read it now.
+                            s.paste_read(cx);
+                        } else if can_search {
                             s.open_context_picker(source, target, None, cx);
                         } else {
                             s.open_context_form(source, target, None, None, None, None, cx);
                         }
                     }
                     Err(McpError::Cancelled) => {
+                        if s.paste_owns_connect(source) {
+                            s.paste_sign_in_cancelled(cx);
+                        }
                         cx.notify();
                     }
+                    Err(e) if s.paste_owns_connect(source) => s.paste_sign_in_failed(format!("Couldn't connect to {display} ({e})."), cx),
                     Err(e) => {
                         let reason = format!("Couldn't connect to {display} ({e}). Paste a link instead.");
                         s.open_context_form(source, target, Some(reason), None, None, None, cx);
@@ -2179,6 +2199,7 @@ impl CollabCore {
     }
 
     pub fn cancel_source_connect(&mut self, cx: &mut Context<Self>) {
+        self.paste_sign_in_cancelled(cx);
         self.source_connect_cancel.store(true, Ordering::Relaxed);
         webview::set_oauth_mode(false, None);
         webview::allow_redirect(None);
@@ -2435,7 +2456,7 @@ impl CollabCore {
         }
     }
 
-    fn validate_link_scope(&self, url: &str, scope: &ContextScope) -> Result<(), String> {
+    pub(crate) fn validate_link_scope(&self, url: &str, scope: &ContextScope) -> Result<(), String> {
         if let Some(b) = &self.board {
             match scope {
                 ContextScope::Thread { card_id } => {
@@ -2470,7 +2491,7 @@ impl CollabCore {
 
     /// Commits a normalized context document: caches fetched text privately on disk (0o600)
     /// and syncs metadata only (source, url, title, docKind, via, fetchedAt) to the room.
-    fn attach_normalized_context(&mut self, doc: NormalizedContext, scope: ContextScope, cx: &mut Context<Self>) -> Result<String, String> {
+    pub(crate) fn attach_normalized_context(&mut self, doc: NormalizedContext, scope: ContextScope, cx: &mut Context<Self>) -> Result<String, String> {
         if !is_https_url(&doc.url) {
             return Err("Link must start with https://".into());
         }
@@ -2636,7 +2657,7 @@ impl CollabCore {
         None
     }
 
-    fn resolve_agent_fetch_plan(&self, scope: &ContextScope, allow_fallback_model: bool) -> Option<AgentFetchPlan> {
+    pub(crate) fn resolve_agent_fetch_plan(&self, scope: &ContextScope, allow_fallback_model: bool) -> Option<AgentFetchPlan> {
         if !self.can_send_to_agent() {
             return None;
         }
@@ -2646,6 +2667,7 @@ impl CollabCore {
                 model: m.model.clone(),
                 project_id: self.chosen_project().map(|p| p.id),
                 display_name: t3::agent_display_name(&m.instance_id),
+                ..Default::default()
             })
         };
         match scope {
@@ -2717,12 +2739,13 @@ impl CollabCore {
         let req_key = format!("collabcore:fetch:{item_id}:{}", Utc::now().timestamp_millis());
         let fallback_title = custom_title.clone();
         let url_clone = url.clone();
+        let models = self.models.clone();
         let task = cx.background_executor().spawn(async move {
             let target = match plan {
                 AgentFetchPlan::CardThread { thread_id } => t3::thread_agent_target(&t3, &thread_id)?,
                 AgentFetchPlan::ChosenModel(t) => t,
             };
-            t3::fetch_context_via_agent(&t3, &target, &url_clone, fallback_title.as_deref(), &req_key, &cancel)
+            t3::fetch_context_via_agent(&t3, &t3::ladder(&models, &target), &url_clone, fallback_title.as_deref(), &req_key, &cancel)
         });
 
         cx.spawn(async move |this, cx| {
@@ -2742,7 +2765,8 @@ impl CollabCore {
                 }
                 match res {
                     Ok(t3::AgentFetchOutcome::Cancelled) => {}
-                    Ok(t3::AgentFetchOutcome::Fetched { mut doc, agent_name, .. }) => {
+                    Ok(t3::AgentFetchOutcome::Fetched { mut doc, agent_name, read_by, .. }) => {
+                        let agent_name = if read_by.is_empty() { agent_name } else { read_by };
                         if let Some(t) = custom_title.filter(|t| !t.trim().is_empty()) {
                             doc.title = t;
                         }
@@ -3104,7 +3128,7 @@ impl CollabCore {
         }
         match item {
             ContextItem::File { id, .. } => self.local_files.contains_key(id),
-            ContextItem::Link { id, via, .. } => *via == Some(ContextVia::Mcp) && self.local_text_ids.contains(id),
+            ContextItem::Link { id, via, .. } => ContextVia::has_text(*via) && self.local_text_ids.contains(id),
         }
     }
 
@@ -4069,6 +4093,7 @@ impl CollabCore {
                 json!(self.saved_rooms.iter().map(|r| json!({ "id": r.id, "name": r.name, "service": r.service })).collect::<Vec<_>>()),
             );
             obj.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+            obj.insert("paste".into(), self.paste_state());
             obj.insert("import".into(), self.import_state(cx));
             obj.insert(
                 "lastDirectTransfer".into(),
@@ -4090,7 +4115,7 @@ impl CollabCore {
 fn read_owned_item_bytes(item: &ContextItem, data_dir: &Path, local_files: &LocalFiles) -> Option<Vec<u8>> {
     match item {
         ContextItem::Link { id, via, .. } => {
-            if *via != Some(ContextVia::Mcp) {
+            if !ContextVia::has_text(*via) {
                 return None;
             }
             store::read_context_text(data_dir, id)
@@ -4120,7 +4145,7 @@ pub fn format_context_entry(
 ) -> String {
     match item {
         ContextItem::Link { id, title, url, source, doc_kind, via, fetched_at, .. } => {
-            if *via == Some(ContextVia::Mcp) {
+            if ContextVia::has_text(*via) {
                 if let Some(text) = store::read_context_text(data_dir, id).filter(|t| !t.trim().is_empty()) {
                     let kind_label = doc_kind.as_deref().unwrap_or("item");
                     let fetched = fetched_at

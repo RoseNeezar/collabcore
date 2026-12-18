@@ -5547,6 +5547,198 @@ try {
     }
   }
 
+  // ---- Scenario 22 (Paste a link on the map): CollabCore tells the source from the link and reads it the cheapest
+  // way that works: the app's own Notion connection; the agent's connector (climbing the model ladder only when the
+  // reply read nothing, never on a sign-in problem); one plain GET for a public page (no model); a sign-in when it can
+  // sign in itself; and last, after a yes, the one page from Chrome (a stand-in osascript here, never the real Chrome).
+  if (runs(22)) {
+    console.log("scenario 22: paste a link on the map");
+    const shots22 = process.env.PASTE_SHOTS_DIR;
+    const notion22 = await startFakeMcpServer({ mode: "notion" });
+    const effort = { id: "effort", values: ["low", "medium", "high"] };
+    const t322 = await startFakeT3Server({
+      models: [
+        { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", options: [effort] },
+        { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", options: [effort] },
+      ],
+    });
+    const connectorRan = [{ type: "dynamic_tool", status: "completed", text: JSON.stringify({ toolName: "mcp__figma__get_design_context" }) }];
+    // The helper's reply depends on the link and the model: Notion has no connector in this agent; the Figma "ladder"
+    // file reads nothing on the small model and reads on the medium one; the Figma "auth" file needs a sign-in.
+    t322.control.agent = ({ message, modelSelection }) => {
+      const small = modelSelection.model.includes("haiku");
+      if (message.includes("notion.so")) return { output: { status: "no_connector", connectorName: "Notion" } };
+      if (message.includes("/design/LADDER")) {
+        return small
+          ? { output: { status: "ok", title: "Ladder file", text: "" }, activity: connectorRan }
+          : { output: { status: "ok", title: "Ladder file", docKind: "design", text: "FIGMA_LADDER_TEXT the quote screen has three states.", connectorName: "Figma" }, activity: connectorRan };
+      }
+      if (message.includes("/design/AUTH")) return { output: { status: "auth_required", connectorName: "Figma", reason: "Sign in to Figma" } };
+      return { output: { status: "error", reason: "unexpected link" } };
+    };
+    const launches = () => t322.control.calls.filter((c) => c.name === "t3_thread_launch");
+    const guideText = "The team guide explains how quotes move from draft to sent. ".repeat(14) + "PUBLIC_PAGE_TEXT_UNIQUE";
+    const pages22 = http.createServer((req, res) => {
+      if (req.url === "/guide") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        return res.end(`<html><head><title>Team guide</title><script>var SCRIPT_SHOULD_NOT_APPEAR=1</script></head><body><h1>Team guide</h1><p>${guideText}</p></body></html>`);
+      }
+      res.writeHead(401, { "Content-Type": "text/html" });
+      res.end("<html><body>Sign in</body></html>");
+    });
+    await new Promise((r) => pages22.listen(0, "127.0.0.1", r));
+    const pagesOrigin = `http://127.0.0.1:${pages22.address().port}`;
+    // The stand-in osascript records its arguments and prints "title\ntext", or fails the way macOS does when Automation is off.
+    const osaLog = path.join(tmp, "p22-osascript.log");
+    const osa = path.join(tmp, "p22-osascript");
+    writeFileSync(
+      osa,
+      `#!${process.execPath}\nconst fs = require("fs");\nconst args = process.argv.slice(2);\nfs.appendFileSync(${JSON.stringify(osaLog)}, JSON.stringify(args) + "\\n");\nconst url = args[args.length - 1];\nif (url.includes("denied")) { process.stderr.write("execution error: Not authorized to send Apple events to Google Chrome. (-1743)\\n"); process.exit(1); }\nprocess.stdout.write("Private design doc\\nCHROME_PAGE_TEXT_UNIQUE signed-in content of the page\\n");\n`,
+      { mode: 0o755 },
+    );
+    const data22 = path.join(tmp, "p22");
+    extraDirs.push(data22);
+    mkdirSync(data22, { recursive: true });
+    writeFileSync(path.join(data22, "auth.json"), JSON.stringify({ tokens: { access_token: "fake-t3-token", scope: "orchestration:read orchestration:operate" } }));
+    const P = new App("P22", data22, {
+      COLLABCORE_ROOM_URL: roomUrl,
+      T3_ORIGIN: t322.origin,
+      COLLABCORE_MCP_NOTION_URL: notion22.url,
+      COLLABCORE_TEST_FETCH_ORIGIN: pagesOrigin,
+      COLLABCORE_OSASCRIPT: osa,
+    });
+    apps.push(P);
+    P.start();
+    const ctxBy = (s, url) => s.contexts.find((c) => c.url === url);
+    let pasted = null;
+    // Settled: the step is not running, and a filed link is back from the room.
+    const settle = (what, ms = 30000) =>
+      P.until((s) => s.paste && s.paste.url === pasted && s.paste.step !== "reading" && s.paste.step !== "signing-in" && (!s.paste.line.startsWith("Filed") || ctxBy(s, pasted)), ms, what);
+    const paste = async (url) => {
+      pasted = url;
+      await P.type("paste-url", url);
+      await P.click("paste-add");
+      await P.until((x) => x.paste?.url === url, 5000, `paste of ${url} started`);
+    };
+    try {
+      await P.until((s) => s.screen === "name", 20000, "P first run");
+      await P.type("in-name", "Pia");
+      await P.click("continue");
+      await P.until((s) => s.screen === "pick", 10000, "P pick");
+      await P.type("in-board", "Paste board");
+      await P.click("sharing-opt-none");
+      await P.click("create-board");
+      await P.until((s) => s.screen === "board" && s.live && s.t3 === "connected" && s.models === 2, 30000, "P board open, stand-in T3 Code connected with two models");
+      await P.click("view-map");
+      check(await P.exists("paste-url"), "paste: the map has a paste bar");
+      await P.snapTo(shots22, "1-map-paste-bar.png", true);
+
+      // Notion, not connected: the agent has no Notion connector, so step 2 asks to sign in.
+      const NOTION_A = "https://www.notion.so/Auth-rollout-fedcba9876543210fedcba9876543210";
+      await paste(NOTION_A);
+      let p = await settle("Notion paste settles");
+      check(p.paste.step === "sign-in" && p.paste.line === "Notion isn't connected." && /no Notion connector/.test(p.paste.why || ""), `paste: Notion not connected shows Sign in after the agent had no connector ("${p.paste.line}", "${p.paste.why}")`);
+      check(launches().length === 1, `paste: the agent was asked once, and a no-connector reply did not climb the ladder (${launches().length} launches)`);
+      await P.snapTo(shots22, "2-step-sign-in.png", true);
+      await P.click("paste-sign-in");
+      await P.until((s) => s.sourceConnect?.stage === "signing-in" && s.webview?.current?.startsWith(`${notion22.origin}/authorize`), 20000, "Notion sign-in page");
+      await P.webClick("Approve access", false, "source-connect-view");
+      // A web view click now and then lands before the page settles; one more click if the sign-in is still open.
+      if (!(await P.until((s) => !s.sourceConnect, 8000, "sign-in closed").catch(() => false))) {
+        console.log("  note: the approve click did not land; clicking again");
+        await P.webClick("Approve access", false, "source-connect-view");
+      }
+      p = await settle("Notion read after sign-in");
+      const a = ctxBy(p, NOTION_A);
+      check(p.paste.step === "done" && p.paste.line === "Filed under Notion · read with Notion" && a?.source === "Notion" && a.via === "mcp" && a.hasLocalText, `paste: after Sign in the page is read with the app's Notion connection and filed under Notion ("${p.paste.line}")`);
+      check(readFileSync(path.join(data22, "context-cache", `${a.id}.md`), "utf8").includes("UNIQUE_PASTE_BODY_V1"), "paste: the Notion page text is kept on this machine");
+      await P.snapTo(shots22, "3-step-done-notion.png", true);
+
+      // Notion, connected: one step, no agent.
+      const NOTION_B = "https://www.notion.so/Checkout-spec-0123456789abcdef0123456789abcdef";
+      const before = launches().length;
+      await paste(NOTION_B);
+      p = await settle("connected Notion paste");
+      check(p.paste.line === "Filed under Notion · read with Notion" && ctxBy(p, NOTION_B)?.via === "mcp" && launches().length === before, `paste: with Notion connected the link is read through MCP in one step and no agent runs ("${p.paste.line}", via ${ctxBy(p, NOTION_B)?.via}, ${launches().length - before} launches)`);
+
+      // Figma through the agent: the small model reads nothing, so the medium model reads it.
+      const LADDER = "https://www.figma.com/design/LADDER/Quote-screens";
+      await paste(LADDER);
+      p = await settle("Figma ladder paste", 60000);
+      const runs22 = launches().slice(before);
+      check(
+        runs22.length === 2 &&
+          runs22[0].arguments.modelSelection.model === "claude-haiku-5-5" && runs22[0].arguments.modelSelection.options?.effort === "low" &&
+          runs22[1].arguments.modelSelection.model === "claude-sonnet-5-5" && runs22[1].arguments.modelSelection.options?.effort === "medium",
+        `ladder: an empty reply from Haiku at low effort climbs to Sonnet at medium (${runs22.map((r) => `${r.arguments.modelSelection.model}/${r.arguments.modelSelection.options?.effort}`).join(", ")})`,
+      );
+      check(p.paste.line === "Filed under Figma · read with Sonnet 5.5 (retry)" && ctxBy(p, LADDER)?.source === "Figma", `ladder: the status line says which model read it ("${p.paste.line}")`);
+      await P.snapTo(shots22, "4-step-done-ladder.png", true);
+
+      // Figma that needs a sign-in in the agent: no climb, and CollabCore can't sign in to Figma itself, so step 3.
+      const AUTH = "https://www.figma.com/design/AUTH/Locked-file";
+      const beforeAuth = launches().length;
+      await paste(AUTH);
+      p = await settle("Figma auth paste");
+      check(launches().length === beforeAuth + 1 && p.paste.step === "chrome" && /needs a sign-in/.test(p.paste.why || ""), `ladder: an auth_required reply does not climb (${launches().length - beforeAuth} run) and goes to the Chrome step`);
+      await P.snapTo(shots22, "5-step-chrome.png", true);
+      await P.click("paste-keep");
+      p = await settle("keep as link");
+      check(p.paste.line === "Filed under Figma · kept as a link" && ctxBy(p, AUTH)?.via === "link", "paste: Keep as link files the bare link under Figma");
+
+      // A public page: one GET, no model. Pasted with Cmd+V on the map.
+      const PUBLIC = "https://docs.example.com/guide";
+      const beforePublic = launches().length;
+      await P.click("canvas"); // a click on the map ends typing in the paste bar
+      pasted = PUBLIC;
+      await P.cmd(`clipboard ${PUBLIC}`);
+      await P.cmd("key cmd-v");
+      p = await settle("public page paste");
+      const pub = ctxBy(p, PUBLIC);
+      const pubText = pub ? readFileSync(path.join(data22, "context-cache", `${pub.id}.md`), "utf8") : "";
+      check(
+        p.paste.line === "Filed under Links · read without a model" && pub?.via === "web" && pub.title === "Team guide" && pubText.includes("PUBLIC_PAGE_TEXT_UNIQUE") && !pubText.includes("SCRIPT_SHOULD_NOT_APPEAR") && launches().length === beforePublic,
+        `paste: Cmd+V with a public page reads it with one GET and no model job ("${p.paste.line}", title "${pub?.title}")`,
+      );
+
+      // A page behind a sign-in: the GET gets 401, then Chrome after a yes.
+      const PRIVATE = "https://intranet.example.com/doc";
+      await paste(PRIVATE);
+      p = await settle("private page paste");
+      check(p.paste.step === "chrome" && p.paste.why === "The page needs a sign-in.", `paste: a 401 page goes to "Read it from Chrome · Keep as link" ("${p.paste.why}")`);
+      await P.click("paste-chrome");
+      p = await P.until((s) => s.paste?.step === "consent", 5000, "consent");
+      check(/Can I use your Chrome to read this one page\?/.test(p.paste.line) && !existsSync(osaLog), "chrome: CollabCore asks first and runs nothing before the yes");
+      await P.snapTo(shots22, "6-step-consent.png", true);
+      await P.click("paste-use-chrome");
+      p = await settle("chrome read");
+      const priv = ctxBy(p, PRIVATE);
+      const argv = readFileSync(osaLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      check(
+        p.paste.line === "Filed under Links · read from Chrome" && priv?.via === "browser" && priv.title === "Private design doc" &&
+          readFileSync(path.join(data22, "context-cache", `${priv.id}.md`), "utf8").includes("CHROME_PAGE_TEXT_UNIQUE"),
+        `chrome: the page text from Chrome is filed under Links ("${p.paste.line}")`,
+      );
+      check(argv.length === 1 && argv[0].at(-1) === PRIVATE && argv[0].slice(0, -1).every((a) => !a.includes(PRIVATE)), "chrome: the URL goes to osascript as an argument, never inside the script");
+      await P.snapTo(shots22, "7-step-done-chrome.png", true);
+
+      // Automation denied: a plain message saying where to turn it on.
+      await paste("https://intranet.example.com/denied");
+      await settle("denied paste");
+      await P.click("paste-chrome");
+      await P.click("paste-use-chrome");
+      p = await settle("denied chrome read");
+      check(p.paste.step === "chrome-failed" && /Privacy & Security › Automation/.test(p.paste.line), `chrome: error -1743 explains how to allow Automation ("${p.paste.line}")`);
+      await P.snapTo(shots22, "8-step-chrome-denied.png", true);
+      await P.click("paste-keep");
+      await settle("denied kept");
+    } finally {
+      await notion22.close();
+      await t322.close();
+      await new Promise((r) => pages22.close(r));
+    }
+  }
+
   // ---- Demo (only with SCENARIOS=demo, never in the full run): one board, a lead (Maya) and a developer (Sam) on two app
   // instances, one screenshot per step of the story into DEMO_SHOTS_DIR. ----
   if (SCENARIOS?.has("demo")) {

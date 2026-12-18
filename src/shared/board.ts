@@ -226,7 +226,7 @@ export const PROTOCOL_VERSION = 3;
 
 export type ContextSource = "notion" | "google-drive" | "figma" | "slack" | "github" | "linear" | "link";
 
-export type ContextVia = "mcp" | "link";
+export type ContextVia = "mcp" | "link" | "browser" | "web";
 
 export type ContextScope = { kind: "board" } | { kind: "thread"; cardId: CardId };
 
@@ -238,7 +238,7 @@ export type ContextLink = {
   source: ContextSource;
   /** Source-specific normalized kind, e.g. "page", "doc", "design", "channel", "issue", "pr", "link". */
   docKind?: string;
-  /** How this item was resolved ("mcp" when fetched via adapter, "link" for URL-only). */
+  /** How this item was resolved ("mcp" via a connector, "browser" from the user's Chrome, "web" by a plain GET, "link" for URL-only). */
   via?: ContextVia;
   /** RFC 3339 timestamp of the last successful MCP fetch (text itself stays local). */
   fetchedAt?: string;

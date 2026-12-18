@@ -588,8 +588,12 @@ export async function startFakeMcpServer(opts = {}) {
  * It answers initialize, t3_project_list and t3_mcp_server_update, records every tools/call, and answers {} to the rest.
  * `control.refuseServerUpdate` makes t3_mcp_server_update fail the way T3 Code refuses a caller that is not full-access.
  */
-export async function startFakeT3Server() {
-  const control = { calls: [], refuseServerUpdate: false };
+export async function startFakeT3Server(opts = {}) {
+  // opts.models: the model catalog orchestrator_capabilities lists (provider "claudeAgent"); none by default.
+  // control.agent({ message, modelSelection }): the helper thread's reply, { output, activity } (output: the
+  // agent's t3_submit_output object; activity: t3_thread_read items). Unset, a launched helper returns nothing.
+  const control = { calls: [], refuseServerUpdate: false, agent: null };
+  const helpers = new Map();
   const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, "http://127.0.0.1");
     const json = (status, obj, headers = {}) => {
@@ -624,6 +628,21 @@ export async function startFakeT3Server() {
       return ok({ servers: s ? { [args.name]: { enabled: true, url: s.url, headers: Object.fromEntries(Object.keys(s.headers || {}).map((k) => [k, { stored: true }])) } } : {} });
     }
     if (name === "t3_project_list") return ok({ projects: [{ id: "fake-project", title: "No project", workspaceRoot: "/tmp", archivedAt: null }] });
+    if (name === "orchestrator_capabilities" && opts.models) {
+      return ok({ providers: [{ providerInstanceId: "claudeAgent", displayName: "Claude", constraints: [], models: opts.models }] });
+    }
+    if (name === "t3_thread_launch" && control.agent) {
+      const threadId = `fake-helper-${helpers.size + 1}`;
+      helpers.set(threadId, control.agent(args) || {});
+      return ok({ threadId });
+    }
+    if (name === "t3_thread_wait" && helpers.has(args.threadId)) {
+      const h = helpers.get(args.threadId);
+      return ok({ status: "completed", timedOut: false, ...(h.output ? { output: h.output } : {}) });
+    }
+    if (name === "t3_thread_read" && helpers.has(args.threadId)) {
+      return ok(args.view === "activity" ? { items: helpers.get(args.threadId).activity || [] } : { thread: { pendingRequestCount: 0 } });
+    }
     return ok({});
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));

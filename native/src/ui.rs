@@ -267,7 +267,7 @@ pub(crate) fn modal_card(title: &'static str, w: f32, pad: f32, gap: f32, title_
 }
 
 /// A small muted text action that brightens on hover.
-fn link(id: &'static str, label: &'static str, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> impl IntoElement {
+pub(crate) fn link(id: &'static str, label: &'static str, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> impl IntoElement {
     div().id(id).cursor_pointer().text_size(px(11.5)).text_color(c(MUTED)).hover(|s| s.text_color(c(TEXT))).child(label).on_click(on_click).test_support()
 }
 
@@ -1563,7 +1563,7 @@ impl CollabCore {
                 if self.center_selected && card.is_some() {
                     self.center_on_selected(canvas);
                 }
-                self.render_canvas(cx).into_any_element()
+                self.render_canvas(window, cx).into_any_element()
             }
         };
         let pane = match card.zip(pane_w) {
@@ -2244,7 +2244,7 @@ impl CollabCore {
             .into_any_element()
     }
 
-    fn render_canvas(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cards = self.threads_on_board();
         {
             let mut g = self.geometry.borrow_mut();
@@ -2305,7 +2305,11 @@ impl CollabCore {
             .h_full()
             .overflow_hidden()
             .bg(c(GROUND))
-            .on_mouse_down(MouseButton::Left, cx.listener(|s, e: &MouseDownEvent, _, _| s.gesture = Some(Gesture::Pan { last: e.position, moved: false })))
+            .on_mouse_down(MouseButton::Left, cx.listener(|s, e: &MouseDownEvent, window, cx| {
+                // A click on the map ends typing, so Cmd+V pastes a link onto the map.
+                window.blur(cx);
+                s.gesture = Some(Gesture::Pan { last: e.position, moved: false });
+            }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| s.on_move(e.position, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|s, _, window, cx| s.on_up(window, cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, window, cx| s.on_up(window, cx)))
@@ -2323,10 +2327,7 @@ impl CollabCore {
                     .right_0()
                     .flex()
                     .justify_center()
-                    .child(div().id("tools").occlude().flex().child(button("new-thread", "New thread", Kind::Primary, false, cx.listener(|s, _, window, cx| {
-                        let parent = s.selected.clone();
-                        s.open_dialog(parent, window, cx)
-                    })))),
+                    .child(self.render_paste_bar(window, cx)),
             )
             .test_support()
     }
@@ -3508,7 +3509,7 @@ impl CollabCore {
                 if let Some(dk) = doc_kind.as_deref().filter(|k| !k.is_empty() && *k != "link") {
                     parts.push(dk.to_string());
                 }
-                let is_mcp = *via == Some(ContextVia::Mcp);
+                let is_mcp = ContextVia::has_text(*via);
                 if let Some(agent) = agent_fetching.as_deref() {
                     parts.push(format!("reading with {agent}…"));
                 } else if is_owner && is_shared {

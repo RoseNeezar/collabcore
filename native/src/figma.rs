@@ -429,7 +429,7 @@ fn list_via_agent(r: &JobRunner, url: &str) -> Result<Tree, MapError> {
 /// Blocking; run it off the UI thread.
 pub fn run_figma_ingest(mut job: IngestJob) -> Result<IngestResult, (MapError, Option<SourceAuthState>)> {
     let cancel = AtomicBool::new(false);
-    let runner = JobRunner { t3: &job.t3, target: &job.target, cancel: &cancel, started: job.started.clone(), threads: job.threads.clone() };
+    let runner = JobRunner { t3: &job.t3, target: &job.target, rungs: &job.rungs, cancel: &cancel, started: job.started.clone(), threads: job.threads.clone() };
     let old_version = job.existing.as_ref().and_then(|m| m.version.clone());
     let unchanged = |title: String| IngestResult { title, upsert: vec![], remove: vec![], raws: vec![], auth: None, error: None, pages: 0, version: None, unchanged: true, cut: None, stale: vec![] };
     let mut auth = None;

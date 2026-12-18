@@ -103,7 +103,7 @@ impl SharingMode {
     pub fn description(self) -> &'static str {
         match self {
             Self::None => "Links and titles only. Files and page text stay on each person's machine.",
-            Self::Direct => "Sent straight between machines while online. Nothing stored on a server.",
+            Self::Direct => "Files go straight between machines while you're both online. Board text stays in the room.",
             Self::Stored => "Encrypted on your machine before saving so teammates can get it anytime.",
         }
     }
@@ -416,6 +416,17 @@ pub enum ContextSource {
 pub enum ContextVia {
     Mcp,
     Link,
+    /// Read from the user's signed-in Chrome (one tab, opened and closed by CollabCore).
+    Browser,
+    /// A public page read with a plain HTTP GET (no cookies, no model).
+    Web,
+}
+
+impl ContextVia {
+    /// True when CollabCore holds the page's text, not only its URL.
+    pub fn has_text(via: Option<Self>) -> bool {
+        matches!(via, Some(Self::Mcp | Self::Browser | Self::Web))
+    }
 }
 
 impl ContextSource {

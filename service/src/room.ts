@@ -425,7 +425,7 @@ function isValidDocKind(v: unknown): boolean {
 }
 
 function isValidContextVia(v: unknown): boolean {
-  return v === "mcp" || v === "link";
+  return v === "mcp" || v === "link" || v === "browser" || v === "web";
 }
 
 function isValidContextPatch(v: unknown): boolean {
@@ -778,7 +778,7 @@ function refusal(board: Board, op: Op, by: MemberId): string | null {
       if (!has(board.contexts, op.id)) return "no such context item";
       const prev = board.contexts[op.id];
       if (prev.addedBy !== by) return "only the adder may share";
-      if (prev.kind === "link" && prev.via !== "mcp") return "link was not fetched";
+      if (prev.kind === "link" && (prev.via === undefined || prev.via === "link")) return "link was not fetched";
       if (op.shared) {
         const cap = prev.kind === "file" ? MAX_FILE_BYTES : MAX_SHARED_TEXT_BYTES;
         return no(
@@ -1537,7 +1537,7 @@ export class BoardRoom extends DurableObject<Env> {
     const item = this.board.contexts[itemId];
     if (action === "put") {
       if (item.addedBy !== memberId) return { ok: false, status: 403, reason: "not_item_owner" };
-      if (item.kind === "link" && item.via !== "mcp") return { ok: false, status: 403, reason: "link_not_mcp" };
+      if (item.kind === "link" && (item.via === undefined || item.via === "link")) return { ok: false, status: 403, reason: "link_not_mcp" };
       const stats = this.storageStats(itemId);
       const isNew = stats.existingBytes === 0;
       if (isNew && stats.objectCount >= MAX_ROOM_STORAGE_OBJECTS) {

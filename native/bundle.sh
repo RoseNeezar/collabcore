@@ -34,6 +34,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>CollabCore reads the text of pages you paste, in your signed-in Chrome.</string>
 </dict>
 </plist>
 EOF

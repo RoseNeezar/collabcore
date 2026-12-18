@@ -11,6 +11,7 @@ mod ledger;
 mod ledger_ui;
 mod map_ui;
 mod maps;
+mod paste;
 mod mcp;
 mod proposal_ui;
 mod proposals;
@@ -51,6 +52,8 @@ fn main() {
             t.font_size = px(13.);
         });
         cx.on_window_closed(|cx, _| cx.quit()).detach();
+        // Cmd+V on the map pastes a link; a focused text field keeps its own Cmd+V (its binding is more specific).
+        cx.bind_keys([KeyBinding::new("cmd-v", paste::PasteLink, None)]);
         // e2e runs share the machine with a person at work: no Dock icon, no activation, no key window.
         #[cfg(feature = "automation")]
         let quiet = std::env::var_os("COLLABCORE_AUTOMATION").is_some();
@@ -73,6 +76,8 @@ fn main() {
             ..Default::default()
         };
         let (_window, _view) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| app::CollabCore::new(cfg, window, cx))).expect("open window");
+        let paste_view = _view.clone();
+        cx.on_action(move |_: &paste::PasteLink, cx| paste_view.update(cx, |s, cx| s.paste_shortcut(cx)));
         #[cfg(feature = "automation")]
         if std::env::var_os("COLLABCORE_AUTOMATION").is_some() {
             automation::start(_window, _view, cx);

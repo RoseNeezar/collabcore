@@ -585,6 +585,7 @@ pub struct CheckJob {
     data_dir: PathBuf,
     t3: Arc<T3>,
     target: Option<AgentTarget>,
+    rungs: Vec<AgentTarget>,
     figma: Option<McpSession>,
     notion: Option<McpSession>,
     linear: Option<McpSession>,
@@ -848,7 +849,7 @@ pub fn run_check(mut job: CheckJob) -> CheckResult {
             None => res.errors.push("Connect T3 Code first: new messages are read by your own agent.".into()),
             Some(target) => {
                 let cancel = AtomicBool::new(false);
-                let runner = JobRunner { t3: &job.t3, target, cancel: &cancel, started: job.started.clone(), threads: job.threads.clone() };
+                let runner = JobRunner { t3: &job.t3, target, rungs: &job.rungs, cancel: &cancel, started: job.started.clone(), threads: job.threads.clone() };
                 res.collect = fresh.iter().map(|m| m.key.clone()).collect();
                 match collect(&runner, &mut fresh) {
                     Err(e) => res.errors.push(format!("Reading new messages failed: {e}")),
@@ -1251,6 +1252,7 @@ impl CollabCore {
             model: model.model.clone(),
             project_id: self.board.as_ref().and_then(|b| b.project.as_ref()).map(|p| p.id.clone()),
             display_name: t3::agent_display_name(&model.instance_id),
+            ..Default::default()
         }
     }
 
@@ -1268,6 +1270,7 @@ impl CollabCore {
             data_dir: self.cfg.data_dir.clone(),
             t3: self.t3.clone(),
             target: model.as_ref().map(|m| self.agent_target(m)),
+            rungs: model.as_ref().map(|m| t3::ladder(&self.models, &self.agent_target(m))).unwrap_or_default(),
             figma: self.direct_session(ContextSource::Figma),
             notion: self.direct_session(ContextSource::Notion),
             linear: self.direct_session(ContextSource::Linear).filter(|_| self.context_auth.get("linear").is_some_and(|a| a.access_token().is_some())),
@@ -1586,7 +1589,7 @@ impl CollabCore {
         let model_name = target.model.clone();
         let task = cx.background_executor().spawn(async move {
             let cancel = AtomicBool::new(false);
-            let runner = JobRunner { t3: &t3, target: &target, cancel: &cancel, started, threads };
+            let runner = JobRunner { t3: &t3, target: &target, rungs: &[], cancel: &cancel, started, threads };
             let ext = if path.ends_with(".pdf") { "application/pdf" } else { "image/png" };
             let att = Att { id: att_id, path: PathBuf::from(path), mime: ext.into(), name: String::new(), reading: None };
             let mut msgs = vec![Msg { key: mkey, text: p.quote.clone(), author: p.author.clone(), at: p.at.clone(), source: Some(ProofSource::Email), atts: vec![att], ..Default::default() }];

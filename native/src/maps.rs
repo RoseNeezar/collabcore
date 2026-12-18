@@ -427,6 +427,8 @@ pub(crate) fn job_error(o: AgentJobOutcome, connector: &str) -> Result<Value, Ma
 pub struct JobRunner<'a> {
     pub t3: &'a T3,
     pub target: &'a AgentTarget,
+    /// The model ladder to climb when a result fails; empty runs `target` alone.
+    pub rungs: &'a [AgentTarget],
     pub cancel: &'a AtomicBool,
     pub started: Arc<AtomicUsize>,
     pub threads: Arc<Mutex<Vec<String>>>,
@@ -438,10 +440,12 @@ impl JobRunner<'_> {
         let job = AgentJob { title, prompt, schema, deadline: Duration::from_secs(secs), require_connector, request_key: &key, images };
         let started = self.started.clone();
         let threads = self.threads.clone();
-        t3::run_agent_job(self.t3, self.target, &job, self.cancel, &mut |id| {
+        let rungs = if self.rungs.is_empty() { std::slice::from_ref(self.target) } else { self.rungs };
+        t3::run_agent_job_laddered(self.t3, rungs, &job, self.cancel, &mut |id| {
             started.fetch_add(1, Ordering::Relaxed);
             threads.lock().unwrap().push(id.to_string());
-        })
+        }, &t3::result_failed)
+        .map(|(out, _)| out)
         .map_err(|e| MapError::Failed(format!("{e:?}")))
     }
 }
@@ -577,11 +581,8 @@ pub fn read_items(r: &JobRunner, source: MapSource, pages: &[Page]) -> (HashMap<
                         .replace("{{MAX_TEXT_CHARS}}", "20000")
                         .replace("{{ITEMS_JSON}}", &serde_json::to_string_pretty(&items).unwrap_or_default());
                     let title = format!("Summarise map: {connector} {}/{}", i + 1, batches.len());
-                    // One retry: a helper thread can fail for reasons that pass.
-                    let mut res = r.run(&title, &text, &schema, 300, need_connector, &files).and_then(|o| job_error(o, connector));
-                    if matches!(res, Err(MapError::Failed(_))) {
-                        res = r.run(&title, &text, &schema, 300, need_connector, &files).and_then(|o| job_error(o, connector));
-                    }
+                    // A failed run climbs the model ladder inside `run` (at most 3 runs).
+                    let res = r.run(&title, &text, &schema, 300, need_connector, &files).and_then(|o| job_error(o, connector));
                     let mut out = results.lock().unwrap();
                     let obj = match res {
                         Ok(obj) => obj,
@@ -703,6 +704,7 @@ pub struct IngestJob {
     pub direct: Option<McpSession>,
     pub t3: Arc<T3>,
     pub target: AgentTarget,
+    pub rungs: Vec<AgentTarget>,
     pub me: String,
     pub data_dir: PathBuf,
     pub stored: bool,
@@ -732,7 +734,7 @@ pub struct IngestResult {
 /// Crawl, compare, summarise what changed, and build the items to send. Blocking; run it off the UI thread.
 pub fn run_ingest(mut job: IngestJob) -> Result<IngestResult, (MapError, Option<SourceAuthState>)> {
     let cancel = AtomicBool::new(false);
-    let runner = JobRunner { t3: &job.t3, target: &job.target, cancel: &cancel, started: job.started.clone(), threads: job.threads.clone() };
+    let runner = JobRunner { t3: &job.t3, target: &job.target, rungs: &job.rungs, cancel: &cancel, started: job.started.clone(), threads: job.threads.clone() };
     let connector = source_word(job.source);
     let mut auth = None;
     let (title, Crawl { pages, cut: cut_at }) = if let Some(mcp) = job.direct.as_mut() {
@@ -1044,8 +1046,11 @@ impl CollabCore {
             model: model.model.clone(),
             project_id: self.board.as_ref().and_then(|b| b.project.as_ref()).map(|p| p.id.clone()),
             display_name: t3::agent_display_name(&model.instance_id),
+            ..Default::default()
         };
+        let rungs = t3::ladder(&self.models, &target);
         let job = IngestJob {
+            rungs,
             map_id: map_id.clone(),
             url: url.clone(),
             source,

@@ -94,6 +94,17 @@ fn run(line: &str, window: AnyWindowHandle, app: &Entity<CollabCore>, cx: &mut A
                 window.input(arg, cx);
                 json!({"ok": true})
             }
+            // key <keystroke>: one key press through the window's key bindings, e.g. "key cmd-v".
+            "key" => match Keystroke::parse(Box::leak(arg.trim().to_string().into_boxed_str())) {
+                Ok(ks) => json!({"ok": true, "handled": window.dispatch_keystroke(ks, cx)}),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            },
+            // clipboard <text>: what Cmd+V reads while COLLABCORE_NO_CLIPBOARD keeps the real clipboard out of tests.
+            "clipboard" => {
+                let text = arg.to_string();
+                app.update(cx, |s, _| s.paste.test_clipboard = Some(text));
+                json!({"ok": true})
+            }
             "drag" => {
                 let n: Vec<f32> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
                 if n.len() != 4 {
