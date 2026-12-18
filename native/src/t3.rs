@@ -449,6 +449,11 @@ impl Model {
         self.efforts.iter().any(|e| e == level).then(|| json!({ id: level }))
     }
 
+    /// The highest effort the model offers: a small model reads badly at low effort, so its rung runs at its top.
+    fn top_effort_option(&self) -> Option<Value> {
+        ["max", "xhigh", "high"].iter().find_map(|l| self.effort_option(l))
+    }
+
     /// The model's own name without the provider, e.g. "Haiku 5.5" from "Claude Haiku 5.5 · Claude".
     pub fn short_label(&self) -> String {
         let name = self.label.split(" · ").next().unwrap_or(&self.label);
@@ -917,17 +922,17 @@ fn is_small(m: &Model) -> bool {
     SMALL_MODEL_WORDS.iter().any(|w| name.contains(w))
 }
 
-/// The model ladder for helper jobs, inside the provider the user picked: a small model at low effort,
+/// The model ladder for helper jobs, inside the provider the user picked: a small model at its highest effort,
 /// then a medium model at medium effort, then the same at high effort. Steps the catalog can't offer drop out.
 pub fn ladder(models: &[Model], from: &AgentTarget) -> Vec<AgentTarget> {
     let same: Vec<&Model> = models.iter().filter(|m| m.instance_id == from.provider_instance_id).collect();
-    let rung = |m: &Model, level: &str| AgentTarget {
+    let rung = |m: &Model, options: Option<Value>| AgentTarget {
         provider_instance_id: m.instance_id.clone(),
         model: m.model.clone(),
         project_id: from.project_id.clone(),
         display_name: from.display_name.clone(),
         label: m.short_label(),
-        options: m.effort_option(level),
+        options,
     };
     let small = same.iter().filter(|m| is_small(m)).max_by(|a, b| a.model.cmp(&b.model));
     let medium = same
@@ -938,11 +943,11 @@ pub fn ladder(models: &[Model], from: &AgentTarget) -> Vec<AgentTarget> {
         .or_else(|| same.iter().find(|m| !is_small(m)));
     let mut out = Vec::new();
     if let Some(m) = small {
-        out.push(rung(m, "low"));
+        out.push(rung(m, m.top_effort_option()));
     }
     if let Some(m) = medium {
-        out.push(rung(m, "medium"));
-        out.push(rung(m, "high"));
+        out.push(rung(m, m.effort_option("medium")));
+        out.push(rung(m, m.effort_option("high")));
     }
     out.dedup_by(|a, b| a.model == b.model && a.options == b.options);
     if out.is_empty() {

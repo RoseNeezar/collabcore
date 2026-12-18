@@ -5639,7 +5639,7 @@ try {
     console.log("scenario 22: paste a link on the map");
     const shots22 = process.env.PASTE_SHOTS_DIR;
     const notion22 = await startFakeMcpServer({ mode: "notion" });
-    const effort = { id: "effort", values: ["low", "medium", "high"] };
+    const effort = { id: "effort", values: ["low", "medium", "high", "xhigh"] };
     const t322 = await startFakeT3Server({
       models: [
         { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", options: [effort] },
@@ -5775,9 +5775,9 @@ try {
       const runs22 = launches().slice(before);
       check(
         runs22.length === 2 &&
-          runs22[0].arguments.modelSelection.model === "claude-haiku-5-5" && runs22[0].arguments.modelSelection.options?.effort === "low" &&
+          runs22[0].arguments.modelSelection.model === "claude-haiku-5-5" && runs22[0].arguments.modelSelection.options?.effort === "xhigh" &&
           runs22[1].arguments.modelSelection.model === "claude-sonnet-5-5" && runs22[1].arguments.modelSelection.options?.effort === "medium",
-        `ladder: an empty reply from Haiku at low effort climbs to Sonnet at medium (${runs22.map((r) => `${r.arguments.modelSelection.model}/${r.arguments.modelSelection.options?.effort}`).join(", ")})`,
+        `ladder: an empty reply from Haiku at its top effort (xhigh) climbs to Sonnet at medium (${runs22.map((r) => `${r.arguments.modelSelection.model}/${r.arguments.modelSelection.options?.effort}`).join(", ")})`,
       );
       check(p.paste.line === "Filed under Figma · read with Sonnet 5.5 (retry)" && ctxBy(p, LADDER)?.source === "Figma", `ladder: the status line says which model read it ("${p.paste.line}")`);
       await P.snapTo(shots22, "4-step-done-ladder.png", true);
