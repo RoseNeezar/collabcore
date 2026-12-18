@@ -1,9 +1,8 @@
 //! Self-update. At launch and every 6 hours the app asks GitHub for the latest release; when it is newer, the rail
 //! shows "Restart to update", which swaps the running .app bundle for the new one and relaunches it.
 use crate::app::CollabCore;
-use crate::ui::{Kind, MUTED, TEXT, button, c};
+use crate::ui::{Kind, TEXT, button, c};
 use gpui_kit::TestSupportExt;
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -168,20 +167,23 @@ impl CollabCore {
         .detach();
     }
 
-    /// The rail footer: the running version, and the update control when one is waiting.
-    pub fn render_update_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The header control, on every screen, while a newer release is waiting.
+    pub fn render_update_control(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let u = self.update.as_ref()?;
         let label = if self.update_busy { "Updating…" } else { "Restart to update" };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .px(px(10.))
-            .text_size(px(11.5))
-            .text_color(c(MUTED))
-            .when_some(self.update.as_ref(), |col, u| {
-                col.child(div().id("update-line").text_color(c(TEXT)).child(format!("Update available (v{})", u.version)).test_support())
-                    .child(div().flex().child(button("update-restart", label, Kind::Secondary, self.update_busy, cx.listener(|s, _, _, cx| s.restart_to_update(cx)))))
-            })
-            .child(div().id("app-version").child(format!("CollabCore v{}", own_version())).test_support())
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().id("update-line").text_size(px(12.)).text_color(c(TEXT)).child(format!("Update available (v{})", u.version)).test_support())
+                .child(button("update-restart", label, Kind::Secondary, self.update_busy, cx.listener(|s, _, _, cx| s.restart_to_update(cx))))
+                .into_any_element(),
+        )
     }
+}
+
+/// The small running-version tag beside the header title.
+pub fn version_label() -> impl IntoElement {
+    div().id("app-version").ml(px(6.)).text_size(px(11.)).font_weight(FontWeight::NORMAL).child(format!("v{}", own_version())).test_support()
 }

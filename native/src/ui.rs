@@ -1506,7 +1506,7 @@ impl CollabCore {
                 }
             }))
             .child(div().w(px(52.)))
-            .child(div().text_color(c(MUTED)).font_weight(FontWeight::MEDIUM).child("CollabCore"))
+            .child(div().flex().items_center().text_color(c(MUTED)).font_weight(FontWeight::MEDIUM).child("CollabCore").child(crate::update::version_label()))
             .child(
                 div()
                     .id("header-actions")
@@ -1516,6 +1516,7 @@ impl CollabCore {
                     .justify_end()
                     .gap(px(8.))
                     .min_w(px(52.))
+                    .children(self.render_update_control(cx))
                     .when(on_board, |d| {
                         d.child(div().id("here-now").text_size(px(12.)).text_color(c(MUTED)).child(self.here_now()).test_support())
                             .child(button(
@@ -1775,7 +1776,6 @@ impl CollabCore {
                     })),
             )
             .child(self.render_t3_status(cx))
-            .child(self.render_update_footer(cx))
     }
 
     fn nav_item(&self, view: BoardView, id: &'static str, label: &'static str, badge: usize, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
