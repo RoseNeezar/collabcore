@@ -144,21 +144,28 @@ impl CollabCore {
         Some(
             div()
                 .id("skill-banner")
+                .mx(px(10.))
+                .mb(px(10.))
                 .flex()
-                .items_center()
-                .gap(px(10.))
+                .flex_col()
+                .gap(px(8.))
                 .px(px(12.))
-                .py(px(6.))
+                .py(px(10.))
                 .text_size(px(12.5))
                 .rounded(px(9.))
                 .bg(c(PANEL))
                 .border_1()
                 .border_color(c(LINE))
-                .child(div().flex().flex_col().child(line).child(
+                .child(div().flex().flex_col().gap(px(2.)).child(line).child(
                     div().text_size(px(11.)).text_color(c(MUTED)).child(format!("Skill {VERSION} · {} · to ~/.claude and ~/.agents", hash(BODY))),
                 ))
-                .child(button("skill-add", if update { "Update" } else { "Add skill" }, Kind::Primary, false, cx.listener(|s, _, _, cx| s.add_skill(cx))))
-                .child(button("skill-not-now", "Not now", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.skill_not_now(cx))))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(button("skill-add", if update { "Update" } else { "Add skill" }, Kind::Primary, false, cx.listener(|s, _, _, cx| s.add_skill(cx))))
+                        .child(button("skill-not-now", "Not now", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.skill_not_now(cx)))),
+                )
                 .test_support()
                 .into_any_element(),
         )

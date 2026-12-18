@@ -1776,6 +1776,7 @@ impl CollabCore {
                         button("leave-board", "Leave this board", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.leave_board(cx))).into_any_element()
                     })),
             )
+            .children(self.render_skill_banner(cx))
             .child(self.render_t3_status(cx))
     }
 
@@ -2276,7 +2277,6 @@ impl CollabCore {
             .child(edge_layer)
             .children(card_elements)
             .child(div().absolute().top(px(10.)).left(px(16.)).flex().items_center().gap(px(12.)).child(self.render_map_bar(cx)).child(h_label(label)))
-            .children(self.render_skill_banner(cx).map(|b| div().absolute().top(px(10.)).right(px(16.)).occlude().child(b)))
             .child(
                 div()
                     .absolute()

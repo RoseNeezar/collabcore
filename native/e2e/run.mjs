@@ -188,6 +188,9 @@ class App {
       const t = await this.open(o);
       await this.reveal(t);
       await this.cmd(`click ${t}`);
+      // Let the next frame draw before looking for what the click opened.
+      await sleep(150);
+      await this.cmd("bounds root");
     }
     return id;
   }
@@ -207,6 +210,16 @@ class App {
     return `lane-card-${cardId}`;
   }
   async click(id) {
+    // The old rail row opened a card without leaving the page; go back to that page after the card opens.
+    const before = id.startsWith("rail-") ? (await this.state()).view : null;
+    const r = await this.clickOnce(id);
+    if (before && before !== "map" && before !== "lanes") {
+      const now = (await this.state()).view;
+      if (now !== before) await this.clickOnce(`view-${before}`);
+    }
+    return r;
+  }
+  async clickOnce(id) {
     const r = await waitFor(async () => {
       const target = await this.open(id);
       await this.reveal(target);
@@ -214,7 +227,12 @@ class App {
       // A map card stands in for the old rail row: done only once the card is open.
       if (r.ok && id.startsWith("rail-") && (await this.state()).selected !== id.slice(5)) return false;
       return r.ok && r;
-    }, 15000, `${this.name} can click ${id}`);
+    }, 15000, `${this.name} can click ${id}`).catch(async (e) => {
+      const s = await this.state().catch(() => ({}));
+      console.log(`  ${this.name} could not click ${id}: view ${s.view}, selected ${s.selected}, dialog ${s.dialog}, bounds ${JSON.stringify(await this.cmd(`bounds ${id}`))}`);
+      if (process.env.FAIL_SHOTS_DIR) await this.snapTo(process.env.FAIL_SHOTS_DIR, `fail-${this.name}-${id}.png`, true).catch(() => {});
+      throw e;
+    });
     return r;
   }
   async type(id, text) {
