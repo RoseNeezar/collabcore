@@ -213,7 +213,10 @@ impl CollabCore {
                 let m = map.id.clone();
                 d.on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
                     for p in paths.paths() {
-                        if let Err(e) = s.add_screen_image(p.clone(), Some(m.clone()), cx) {
+                        let is_image = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"));
+                        if !is_image {
+                            s.drop_context_file(p.clone(), cx);
+                        } else if let Err(e) = s.add_screen_image(p.clone(), Some(m.clone()), cx) {
                             s.toast(e, cx);
                         }
                     }

@@ -134,7 +134,6 @@ class App {
           id.startsWith("ctx-picker-") ||
           id.startsWith("ctx-pick-") ||
           id.startsWith("ctx-form-") ||
-          id.startsWith("ctx-scope-") ||
           id.startsWith("source-connect-")
         ? []
         : id.startsWith("map-") || id.startsWith("pull-")
@@ -627,7 +626,6 @@ try {
     );
     await SB.click(`rail-${storedCard.id}`);
     await SB.until((s) => s.selected === storedCard.id, 5000, "LiveSB opened card");
-    await SB.click(`ctx-get-${storedFileRes.id}`);
     sb = await SB.until(
       (s) => s.contexts.find((c) => c.id === storedFileRes.id)?.fetchState === "ready",
       25000,
@@ -707,12 +705,10 @@ try {
     const directFileRes = await DA.cmd(`add-file ${directPath}`);
     check(directFileRes.ok, "LiveDA: attached file for direct sharing");
     await DA.until((s) => s.contexts.some((c) => c.id === directFileRes.id), 15000, "LiveDA file synced");
-    await DA.click(`ctx-share-${directFileRes.id}`);
     await DB.until((s) => s.contexts.find((c) => c.id === directFileRes.id)?.shared, 15000, "LiveDB sees direct shared file");
 
     await DB.click(`rail-${directCard.id}`);
     await DB.until((s) => s.selected === directCard.id, 5000, "LiveDB opened card");
-    await DB.click(`ctx-get-${directFileRes.id}`);
     db = await DB.until(
       (s) => {
         const c = s.contexts.find((x) => x.id === directFileRes.id);
@@ -911,7 +907,7 @@ try {
   writeFileSync(sampleFile, "%PDF-1.4\n% CollabCore context e2e test file\n" + "x".repeat(4096));
 
   // Connect Notion through the app's own WKWebView OAuth flow against fake-mcp
-  await A.click("ctx-add-btn");
+  await A.click("board-ctx-add");
   await A.until((s) => s.contextMenu, 5000, "A: context menu opened");
   await A.click("ctx-menu-notion");
   await A.until(
@@ -934,7 +930,6 @@ try {
   await A.adapterSnap("2-picker.png");
 
   // Pick Checkout spec for whole board from the picker (no URL pasting!)
-  await A.click("ctx-picker-scope-board");
   await A.click("ctx-pick-0");
   a = await A.until((s) => s.contexts.some((c) => c.kind === "link" && c.title === "Checkout spec" && c.scope === "board"), 15000, "picked Notion page added");
   const notionCtx = a.contexts.find((c) => c.title === "Checkout spec");
@@ -1636,10 +1631,9 @@ try {
   da = await DA.until((s) => s.cards.some((c) => c.title === "Direct sharing thread"), 10000, "DA thread created");
   const directCard = da.cards.find((c) => c.title === "Direct sharing thread");
 
-  await DA.click("ctx-add-btn");
+  await DA.click("board-ctx-add");
   await DA.click("ctx-menu-notion");
   await DA.until((s) => s.contextPicker?.source === "notion" && !s.contextPicker.loading && s.contextPicker.hits.length >= 2, 15000, "DA picker loaded");
-  await DA.click("ctx-picker-scope-board");
   await DA.click("ctx-pick-0");
   da = await DA.until((s) => s.contexts.some((c) => c.via === "mcp" && c.hasLocalText), 15000, "DA fetched Notion item");
   const directNotion = da.contexts.find((c) => c.via === "mcp");
@@ -1651,15 +1645,17 @@ try {
   check(directFileRes.ok, "DA: added file for direct sharing");
   da = await DA.until((s) => s.contexts.some((c) => c.id === directFileRes.id), 10000, "DA file synced");
   const directFile = da.contexts.find((c) => c.id === directFileRes.id);
-  check(!directNotion.shared && !directFile.shared, "DA: items are not shared by default");
-
-  // DA shares both items
-  await DA.click(`ctx-share-${directNotion.id}`);
-  await DA.click(`ctx-share-${directFile.id}`);
   da = await DA.until(
     (s) => s.contexts.find((c) => c.id === directNotion.id)?.shared && s.contexts.find((c) => c.id === directFile.id)?.shared,
     10000,
     "DA shared both items",
+  );
+  check(
+    !(await DA.exists(`ctx-share-${directNotion.id}`)) &&
+      !(await DA.exists(`ctx-share-${directFile.id}`)) &&
+      !(await DA.exists(`ctx-unshare-${directNotion.id}`)) &&
+      !(await DA.exists(`ctx-unshare-${directFile.id}`)),
+    "DA: a Direct board shares added items with no Share click",
   );
   await DA.sharingSnap("2-owner-shared-item.png");
   if (OWNER_FIXED_SHOT) {
@@ -1693,12 +1689,7 @@ try {
   );
   await DB.click(`rail-${directCard.id}`);
   db = await DB.until((s) => s.selected === directCard.id, 5000, "DB opened Ava's thread");
-  check((await DB.exists(`ctx-get-${directNotion.id}`)) && (await DB.exists(`ctx-get-${directFile.id}`)), "DB: sees Get action for both shared items");
-  await DB.sharingSnap("3-teammate-get-action.png");
-
-  // DB gets both items directly peer-to-peer from DA
-  await DB.click(`ctx-get-${directNotion.id}`);
-  await DB.click(`ctx-get-${directFile.id}`);
+  // DB gets both items directly peer-to-peer from DA with no click
   db = await DB.until(
     (s) =>
       s.contexts.find((c) => c.id === directNotion.id)?.fetchState === "ready" &&
@@ -1706,6 +1697,11 @@ try {
     20000,
     "DB fetched both items directly from DA",
   );
+  check(
+    !(await DB.exists(`ctx-get-${directNotion.id}`)) && !(await DB.exists(`ctx-get-${directFile.id}`)),
+    "DB: both shared items arrived on their own, with no Get click and no Get button",
+  );
+  await DB.sharingSnap("3-teammate-get-action.png");
   const daNotionCache = path.join(dataDA, "context-cache", `${directNotion.id}.md`);
   const dbNotionCache = path.join(dataDB, "context-cache", `${directNotion.id}.md`);
   const dbDirectFile = db.contexts.find((c) => c.id === directFile.id);
@@ -1751,12 +1747,13 @@ try {
     "Room WebSocket auth uses Authorization Bearer header and never puts ?secret= in URL",
   );
 
-  // Hash mismatch rejection: DA adds another file, shares it, then we publish a mismatched hash and DB rejects it
+  // Hash mismatch rejection: DA adds another file, DB fetches it on its own, then we publish a mismatched hash and DB rejects it
   const tamperPath = path.join(tmp, "tamper.pdf");
   const tamperBytes = Buffer.from("%PDF-1.4\n% TAMPER_TEST_PAYLOAD\n%%EOF\n");
   writeFileSync(tamperPath, tamperBytes);
   const tamperRes = await DA.cmd(`add-file ${tamperPath}`);
-  await DA.until((s) => s.contexts.some((c) => c.id === tamperRes.id), 10000, "tamper file added");
+  await DA.until((s) => s.contexts.find((c) => c.id === tamperRes.id)?.shared, 10000, "tamper file added and shared");
+  await DB.until((s) => s.contexts.find((c) => c.id === tamperRes.id)?.fetchState === "ready", 20000, "DB fetched tamper file under its real hash");
   const { roomId: directRoomId, secret: directSecret } = parseRoomLink(da.shareLink);
   await sendRawWsOp(roomPort, directRoomId, directSecret, da.me, {
     op: "context.share",
@@ -1765,34 +1762,29 @@ try {
     sharedSize: tamperBytes.length,
     sharedHash: "0".repeat(64),
   }, memberSecretOf(DA));
-  await DB.click(`rail-${directCard.id}`);
-  await DB.until((s) => s.contexts.find((c) => c.id === tamperRes.id)?.shared, 10000, "DB sees tampered item shared");
-  await DB.click(`ctx-get-${tamperRes.id}`);
   db = await DB.until((s) => s.contexts.find((c) => c.id === tamperRes.id)?.fetchError?.includes("discarded"), 15000, "DB rejected hash mismatch");
   const dbTamperCtx = db.contexts.find((c) => c.id === tamperRes.id);
+  await DB.click(`rail-${directCard.id}`);
   check(
-    dbTamperCtx.fetchState === "available" && !dbTamperCtx.localPath && !existsSync(path.join(dataDB, "context-files", tamperRes.id)),
-    `DB: hash mismatch rejected and discarded ("${dbTamperCtx.fetchError}")`,
+    dbTamperCtx.fetchState === "available" &&
+      JSON.parse(readFileSync(path.join(dataDB, "fetched-context.json"), "utf8"))[tamperRes.id] !== "0".repeat(64) &&
+      (await DB.exists(`ctx-get-${tamperRes.id}`)),
+    `DB: hash mismatch rejected and discarded, one Retry control left ("${dbTamperCtx.fetchError}")`,
   );
 
-  // Add a clean shared file before quitting DA so DB's offline screenshot shows only the offline line (no mismatch toast)
-  const offlinePath = path.join(tmp, "rollout-notes.pdf");
-  writeFileSync(offlinePath, Buffer.from("%PDF-1.4\n% OFFLINE_CHECK\n%%EOF\n"));
-  const offlineRes = await DA.cmd(`add-file ${offlinePath}`);
-  await DA.until((s) => s.contexts.some((c) => c.id === offlineRes.id), 10000, "offline test file added");
-  await DA.click(`ctx-share-${offlineRes.id}`);
-  await DB.until((s) => s.contexts.find((c) => c.id === offlineRes.id)?.shared, 10000, "DB sees offline test file shared");
+  // The tampered item stays un-fetched on DB, so it shows the offline line once DA quits (wait out the mismatch toast first)
+  await sleep(6500);
 
   // Quit DA -> DB sees the exact offline line for un-fetched shared item
   await DA.stop();
   db = await DB.until(
-    (s) => !s.online.includes("Ava") && s.contexts.find((c) => c.id === offlineRes.id)?.fetchState === "unavailable",
+    (s) => !s.online.includes("Ava") && s.contexts.find((c) => c.id === tamperRes.id)?.fetchState === "unavailable",
     15000,
     "DB sees Ava offline",
   );
-  const offlineReason = db.contexts.find((c) => c.id === offlineRes.id)?.fetchReason;
+  const offlineReason = db.contexts.find((c) => c.id === tamperRes.id)?.fetchReason;
   check(
-    offlineReason === "Ava is offline. You can get this when they are back." && (await DB.exists(`ctx-unavail-${offlineRes.id}`)),
+    offlineReason === "Ava is offline. You can get this when they are back." && (await DB.exists(`ctx-unavail-${tamperRes.id}`)),
     `DB: offline line reads "${offlineReason}"`,
   );
   await DB.sharingSnap("4-teammate-offline-line.png");
@@ -1850,10 +1842,9 @@ try {
   sa = await SA.until((s) => s.cards.some((c) => c.title === "Stored sharing thread"), 10000, "SA thread created");
   const storedCard = sa.cards.find((c) => c.title === "Stored sharing thread");
 
-  await SA.click("ctx-add-btn");
+  await SA.click("board-ctx-add");
   await SA.click("ctx-menu-notion");
   await SA.until((s) => s.contextPicker?.source === "notion" && !s.contextPicker.loading && s.contextPicker.hits.length >= 2, 15000, "SA picker loaded");
-  await SA.click("ctx-picker-scope-board");
   await SA.click("ctx-pick-0");
   sa = await SA.until((s) => s.contexts.some((c) => c.via === "mcp" && c.hasLocalText), 15000, "SA fetched Notion item");
   const storedNotion = sa.contexts.find((c) => c.via === "mcp");
@@ -1926,8 +1917,6 @@ try {
   let sb = await SB.until((s) => s.screen === "board" && s.live && !s.online.includes("Ava"), 20000, "SB joined stored board while Ava offline");
   await SB.click(`rail-${storedCard.id}`);
   await SB.until((s) => s.selected === storedCard.id, 5000, "SB opened Ava's thread while offline");
-  await SB.click(`ctx-get-${storedNotion.id}`);
-  await SB.click(`ctx-get-${storedFile.id}`);
   sb = await SB.until(
     (s) =>
       s.contexts.find((c) => c.id === storedNotion.id)?.fetchState === "ready" &&
@@ -2144,7 +2133,6 @@ try {
     writeFileSync(dlFile, "DIRECT_CUSTOM_LOOKUP_PAYLOAD");
     const dlAdd = await DL1.cmd(`add-file ${dlFile}`);
     await DL1.until((s) => s.contexts.some((c) => c.id === dlAdd.id), 10000, "DL1 file added");
-    await DL1.click(`ctx-share-${dlAdd.id}`);
     await DL1.until((s) => s.contexts.find((c) => c.id === dlAdd.id)?.shared === true, 10000, "DL1 file shared");
 
     const DL2 = new App("DL2", dataDL2, { COLLABCORE_ROOM_URL: roomUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
@@ -2158,7 +2146,6 @@ try {
     await DL2.click("join-board");
     await DL2.until((s) => s.screen === "board" && s.live, 20000, "DL2 joined");
     await DL2.click(`rail-${dl1.cards[0].id}`);
-    await DL2.click(`ctx-get-${dlAdd.id}`);
     const dl2 = await DL2.until((s) => s.contexts.find((c) => c.id === dlAdd.id)?.fetchState === "ready", 20000, "DL2 fetched via custom lookup");
     check(
       stunSrv.hits() >= 1 && dl2.lastDirectTransfer?.lookupServer === stunSrv.addr && dl2.lastDirectTransfer?.stunSucceeded === true,

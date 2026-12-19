@@ -2535,7 +2535,26 @@ impl CollabCore {
             }
             None => div().id("pane-body").flex_1().min_h_0().overflow_y_scroll().p(px(16.)).child(self.render_t3_section(cx)).into_any_element(),
         };
-        div().id("panel").occlude().w(width).flex_none().h_full().flex().flex_col().border_l_1().border_color(c(LINE)).child(head).child(summary).child(actions).child(below).test_support()
+        div()
+            .id("panel")
+            .occlude()
+            .w(width)
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(c(LINE))
+            .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
+                for p in paths.paths() {
+                    s.drop_context_file(p.clone(), cx);
+                }
+            }))
+            .child(head)
+            .child(summary)
+            .child(actions)
+            .child(below)
+            .test_support()
     }
 
     /// A teammate's thread: only the summary their app shares. Their chat never leaves their machine.
@@ -3491,7 +3510,9 @@ impl CollabCore {
         };
         let is_owner = mine && item.added_by() == self.my_id();
         let is_shared = item.is_shared();
-        let can_share = is_owner && self.can_share_item(item);
+        let can_share = is_owner
+            && self.can_share_item(item)
+            && self.board.as_ref().is_none_or(|b| b.sharing_mode != SharingMode::Direct);
         let sharing_busy = self.sharing_context.contains(&id);
         let teammate_fetch = if !is_owner && is_shared {
             Some(self.context_fetch_state(item))
@@ -3503,11 +3524,11 @@ impl CollabCore {
             Some(FetchAvailability::Unavailable(reason)) => Some(reason.clone()),
             _ => None,
         };
-        let teammate_can_get = matches!(teammate_fetch, Some(FetchAvailability::Available));
         let teammate_fetching = matches!(teammate_fetch, Some(FetchAvailability::Fetching));
         let fetch_error = (!is_owner && teammate_unavail.is_none())
             .then(|| self.context_fetch_errors.get(&id).cloned())
             .flatten();
+        let teammate_can_retry = matches!(teammate_fetch, Some(FetchAvailability::Available)) && fetch_error.is_some();
         let agent_fetching = is_owner.then(|| self.agent_fetching_context.get(&id).cloned()).flatten();
         let agent_note = is_owner.then(|| self.context_agent_notes.get(&id).cloned()).flatten();
         let local_preview = (is_owner || teammate_ready)
@@ -3583,7 +3604,7 @@ impl CollabCore {
         let get_id = id.clone();
         let refresh_id = id.clone();
         let del_id = id.clone();
-        let has_actions = can_send || can_share || teammate_can_get || teammate_fetching || can_refresh || can_remove;
+        let has_actions = can_send || can_share || teammate_can_retry || teammate_fetching || can_refresh || can_remove;
         div()
             .id(SharedString::from(format!("{prefix}-ctx-row-{id}")))
             .flex()
@@ -3667,7 +3688,10 @@ impl CollabCore {
                                         .flex()
                                         .items_center()
                                         .gap(px(8.))
-                                        .when(teammate_can_get || teammate_fetching, |row| {
+                                        .when(teammate_fetching, |row| {
+                                            row.child(div().text_size(px(11.5)).text_color(c(MUTED)).child("Getting…"))
+                                        })
+                                        .when(teammate_can_retry, |row| {
                                             let gid = get_id.clone();
                                             row.child(
                                                 div()
@@ -3681,12 +3705,10 @@ impl CollabCore {
                                                     .text_size(px(11.))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(c(TEXT))
-                                                    .when(!teammate_fetching, |el| el.cursor_pointer().hover(|s| s.border_color(c(TEXT))))
-                                                    .when(teammate_fetching, |el| el.opacity(0.5))
-                                                    .child(if teammate_fetching { "Getting…" } else { "Get" })
-                                                    .when(!teammate_fetching, |el| {
-                                                        el.on_click(cx.listener(move |s, _, _, cx| s.get_shared_context(gid.clone(), cx)))
-                                                    })
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.border_color(c(TEXT)))
+                                                    .child("Retry")
+                                                    .on_click(cx.listener(move |s, _, _, cx| s.get_shared_context(gid.clone(), cx)))
                                                     .test_support(),
                                             )
                                         })
@@ -4384,27 +4406,6 @@ impl CollabCore {
         let display = adapter.display_name();
         let source = picker.source;
         let busy = picker.loading || picker.picking.is_some();
-        let scope_btn = |id: &'static str, label: &'static str, active: bool, whole: bool| {
-            div()
-                .id(id)
-                .flex_1()
-                .h(px(30.))
-                .px(px(10.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(c(if active { TEXT } else { LINE }))
-                .when(active, |d| d.bg(c(RAISED)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(c(if active { TEXT } else { MUTED }))
-                .cursor_pointer()
-                .on_click(cx.listener(move |s, _, _, cx| s.set_picker_scope(whole, cx)))
-                .child(label)
-                .test_support()
-        };
 
         let list_el = if picker.loading && picker.hits.is_empty() {
             div()
@@ -4566,19 +4567,8 @@ impl CollabCore {
                         )
                     })
                     .child(scroll_box("ctx-picker-list", 240.).child(list_el).test_support())
-                    .map(|d| {
-                        if picker.thread_id.is_some() {
-                            d.child(block(
-                                "Applies to",
-                                div()
-                                    .flex()
-                                    .gap(px(8.))
-                                    .child(scope_btn("ctx-picker-scope-thread", "Only this thread", !picker.whole_board, false))
-                                    .child(scope_btn("ctx-picker-scope-board", "Whole board", picker.whole_board, true)),
-                            ))
-                        } else {
-                            d.child(div().text_size(px(12.)).text_color(c(MUTED)).child("Shared with every thread on this board."))
-                        }
+                    .when(picker.thread_id.is_none(), |d| {
+                        d.child(div().text_size(px(12.)).text_color(c(MUTED)).child("Shared with every thread on this board."))
                     })
                     .child(
                         div()
@@ -4610,27 +4600,6 @@ impl CollabCore {
             (!d.is_empty()).then_some(d)
         } else {
             None
-        };
-        let scope_btn = |id: &'static str, label: &'static str, active: bool, whole: bool| {
-            div()
-                .id(id)
-                .flex_1()
-                .h(px(30.))
-                .px(px(10.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(c(if active { TEXT } else { LINE }))
-                .when(active, |d| d.bg(c(RAISED)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(c(if active { TEXT } else { MUTED }))
-                .cursor_pointer()
-                .on_click(cx.listener(move |s, _, _, cx| s.set_context_scope(whole, cx)))
-                .child(label)
-                .test_support()
         };
         div()
             .id("ctx-form-scrim")
@@ -4729,19 +4698,8 @@ impl CollabCore {
                             d.child(div().text_size(px(11.5)).text_color(c(MUTED)).child(format!("Defaults to: {dt}")))
                         })
                     })
-                    .map(|d| {
-                        if form.thread_id.is_some() {
-                            d.child(block(
-                                "Applies to",
-                                div()
-                                    .flex()
-                                    .gap(px(8.))
-                                    .child(scope_btn("ctx-scope-thread", "Only this thread", !form.whole_board, false))
-                                    .child(scope_btn("ctx-scope-board", "Whole board", form.whole_board, true)),
-                            ))
-                        } else {
-                            d.child(div().text_size(px(12.)).text_color(c(MUTED)).child("Shared with every thread on this board."))
-                        }
+                    .when(form.thread_id.is_none(), |d| {
+                        d.child(div().text_size(px(12.)).text_color(c(MUTED)).child("Shared with every thread on this board."))
                     })
                     .child(
                         div()

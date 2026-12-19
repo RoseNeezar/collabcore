@@ -124,7 +124,6 @@ pub(crate) enum AgentFetchPlan {
 pub struct ContextForm {
     pub source: ContextSource,
     pub thread_id: Option<String>,
-    pub whole_board: bool,
     pub fallback_reason: Option<String>,
     pub resolving: bool,
 }
@@ -146,7 +145,6 @@ pub struct SourceConnect {
 pub struct ContextPicker {
     pub source: ContextSource,
     pub thread_id: Option<String>,
-    pub whole_board: bool,
     pub loading: bool,
     pub picking: Option<String>,
     pub hits: Vec<ContextSearchHit>,
@@ -1338,7 +1336,7 @@ impl CollabCore {
                             .collect(),
                         _ => vec![],
                     };
-                    if let Op::ContextShare { id, shared: false, .. } = &op {
+                    if let Op::ContextShare { id, .. } = &op {
                         self.context_fetch_errors.remove(id);
                     }
                     apply_op(b, &op);
@@ -1385,7 +1383,17 @@ impl CollabCore {
                     self.selected = None;
                 }
             }
-            RoomEvent::Message(ServerMessage::Presence { online }) => self.online = online,
+            RoomEvent::Message(ServerMessage::Presence { online }) => {
+                if let Some(b) = self.board.as_ref() {
+                    for item in b.contexts.values() {
+                        let owner = item.added_by();
+                        if online.iter().any(|id| id == owner) && !self.online.iter().any(|id| id == owner) {
+                            self.context_fetch_errors.remove(item.id());
+                        }
+                    }
+                }
+                self.online = online;
+            }
             RoomEvent::Message(ServerMessage::History { entry }) => {
                 if let Some(b) = self.board.as_mut() {
                     add_history(b, entry);
@@ -1470,7 +1478,29 @@ impl CollabCore {
         }
         self.sync_pull();
         self.sync_questions(cx);
+        self.auto_fetch_shared_context(cx);
         cx.notify();
+    }
+
+    fn auto_fetch_shared_context(&mut self, cx: &mut Context<Self>) {
+        if self.transport.is_none() {
+            return;
+        }
+        let Some(board) = self.board.as_ref() else { return };
+        let ids: Vec<String> = board
+            .contexts
+            .values()
+            .filter(|c| {
+                c.added_by() != self.my_id()
+                    && c.is_shared()
+                    && !self.context_fetch_errors.contains_key(c.id())
+                    && matches!(self.context_fetch_state(c), FetchAvailability::Available)
+            })
+            .map(|c| c.id().to_string())
+            .collect();
+        for id in ids {
+            self.get_shared_context(id, cx);
+        }
     }
 
     pub fn send(&mut self, op: Op, cx: &mut Context<Self>) -> bool {
@@ -2241,15 +2271,14 @@ impl CollabCore {
     pub fn open_context_picker(&mut self, source: ContextSource, target: ContextMenuTarget, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.context_form = None;
-        let (thread_id, whole_board) = match target {
-            ContextMenuTarget::Thread(id) => (Some(id), false),
-            ContextMenuTarget::Board => (None, true),
+        let thread_id = match target {
+            ContextMenuTarget::Thread(id) => Some(id),
+            ContextMenuTarget::Board => None,
         };
         let placeholder = format!("Search {}…", adapter_for(source).display_name());
         self.context_picker = Some(ContextPicker {
             source,
             thread_id,
-            whole_board,
             loading: true,
             picking: None,
             hits: vec![],
@@ -2327,26 +2356,10 @@ impl CollabCore {
         .detach();
     }
 
-    pub fn set_picker_scope(&mut self, whole_board: bool, cx: &mut Context<Self>) {
-        if let Some(picker) = self.context_picker.as_mut() {
-            if picker.thread_id.is_some() {
-                picker.whole_board = whole_board;
-                cx.notify();
-            }
-        }
-    }
-
     pub fn picker_fallback_to_link(&mut self, reason: Option<String>, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let Some(picker) = self.context_picker.take() else { return };
         let target = match picker.thread_id {
-            Some(id) if !picker.whole_board => ContextMenuTarget::Thread(id),
-            Some(id) => {
-                self.open_context_form(picker.source, ContextMenuTarget::Thread(id), reason, None, None, window, cx);
-                if let Some(form) = self.context_form.as_mut() {
-                    form.whole_board = true;
-                }
-                return cx.notify();
-            }
+            Some(id) => ContextMenuTarget::Thread(id),
             None => ContextMenuTarget::Board,
         };
         self.open_context_form(picker.source, target, reason, None, None, window, cx);
@@ -2359,7 +2372,6 @@ impl CollabCore {
         }
         let source = picker.source;
         let thread_id = picker.thread_id.clone();
-        let whole_board = picker.whole_board;
         let adapter = adapter_for(source);
         let McpSupport::Supported { endpoint, .. } = adapter.mcp_support() else { return };
         let Some(auth) = self.context_auth.get(adapter.key()).cloned() else { return };
@@ -2367,10 +2379,9 @@ impl CollabCore {
         picker.error = None;
         cx.notify();
 
-        let scope = if whole_board || thread_id.is_none() {
-            ContextScope::Board
-        } else {
-            ContextScope::Thread { card_id: thread_id.clone().unwrap() }
+        let scope = match thread_id.clone() {
+            Some(card_id) => ContextScope::Thread { card_id },
+            None => ContextScope::Board,
         };
         let key = adapter.key().to_string();
         let display = adapter.display_name().to_string();
@@ -2411,9 +2422,6 @@ impl CollabCore {
                         };
                         let reason = format!("Couldn't read from {display} ({e}). Attach a link instead.");
                         s.open_context_form(source, target, Some(reason), Some(hit_url), Some(hit_title), None, cx);
-                        if let Some(f) = s.context_form.as_mut() {
-                            f.whole_board = whole_board;
-                        }
                     }
                 }
                 cx.notify();
@@ -2434,14 +2442,14 @@ impl CollabCore {
     ) {
         self.context_menu = None;
         self.context_picker = None;
-        let (thread_id, whole_board) = match target {
-            ContextMenuTarget::Thread(id) => (Some(id), false),
-            ContextMenuTarget::Board => (None, true),
+        let thread_id = match target {
+            ContextMenuTarget::Thread(id) => Some(id),
+            ContextMenuTarget::Board => None,
         };
         let placeholder = adapter_for(source).url_placeholder().to_string();
         let url_val = prefill_url.unwrap_or_default();
         let title_val = prefill_title.unwrap_or_default();
-        self.context_form = Some(ContextForm { source, thread_id, whole_board, fallback_reason, resolving: false });
+        self.context_form = Some(ContextForm { source, thread_id, fallback_reason, resolving: false });
         if let Some(window) = window {
             self.inputs.context_url.update(cx, |s, cx| {
                 s.set_placeholder(placeholder, window, cx);
@@ -2456,15 +2464,6 @@ impl CollabCore {
             self.pending_form_prefill = Some((placeholder, url_val, title_val));
         }
         cx.notify();
-    }
-
-    pub fn set_context_scope(&mut self, whole_board: bool, cx: &mut Context<Self>) {
-        if let Some(form) = self.context_form.as_mut() {
-            if form.thread_id.is_some() {
-                form.whole_board = whole_board;
-                cx.notify();
-            }
-        }
     }
 
     pub(crate) fn validate_link_scope(&self, url: &str, scope: &ContextScope) -> Result<(), String> {
@@ -2541,7 +2540,7 @@ impl CollabCore {
             at: t3::now_iso(),
             scope: scope.clone(),
         };
-        if !self.send(Op::ContextAdd { item }, cx) {
+        if !self.send(Op::ContextAdd { item: item.clone() }, cx) {
             store::remove_context_text(&self.cfg.data_dir, &id);
             return Err("Not connected to the board right now".into());
         }
@@ -2550,9 +2549,17 @@ impl CollabCore {
             if let Some(p) = preview {
                 self.local_text_previews.insert(id.clone(), p);
             }
+            self.share_if_direct(item, cx);
         }
         self.mark_newly_added_context(&id, &scope);
         Ok(id)
+    }
+
+    /// On a Direct board, teammates read what you add straight from your machine, with no Share click.
+    fn share_if_direct(&mut self, item: ContextItem, cx: &mut Context<Self>) {
+        if self.board.as_ref().is_some_and(|b| b.sharing_mode == SharingMode::Direct) {
+            self.share_item(item, cx);
+        }
     }
 
     pub fn submit_context_link(&mut self, cx: &mut Context<Self>) {
@@ -2568,10 +2575,9 @@ impl CollabCore {
         if raw_title.chars().count() > MAX_TITLE {
             return self.toast(format!("Keep the title under {MAX_TITLE} characters"), cx);
         }
-        let scope = if form.whole_board || form.thread_id.is_none() {
-            ContextScope::Board
-        } else {
-            ContextScope::Thread { card_id: form.thread_id.unwrap() }
+        let scope = match form.thread_id {
+            Some(card_id) => ContextScope::Thread { card_id },
+            None => ContextScope::Board,
         };
         if let Err(err) = self.validate_link_scope(&url, &scope) {
             return self.toast(err, cx);
@@ -3049,15 +3055,26 @@ impl CollabCore {
             at: t3::now_iso(),
             scope: scope.clone(),
         };
-        if !self.send(Op::ContextAdd { item }, cx) {
+        if !self.send(Op::ContextAdd { item: item.clone() }, cx) {
             store::remove_context_file(&self.cfg.data_dir, &id);
             return Err("Not connected to the board right now".into());
         }
         self.local_files.insert(id.clone(), dest.to_string_lossy().into_owned());
         let _ = store::write(&self.cfg.data_dir, "context-files.json", &self.local_files);
+        self.share_if_direct(item, cx);
         self.mark_newly_added_context(&id, &scope);
         cx.notify();
         Ok(id)
+    }
+
+    pub fn drop_context_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(card_id) = self.selected.clone() else {
+            self.toast("Select a card, then drop the file on it.", cx);
+            return;
+        };
+        if let Err(e) = self.add_context_file_from_path(&card_id, &path, cx) {
+            self.toast(e, cx);
+        }
     }
 
     pub fn remove_context(&mut self, id: String, cx: &mut Context<Self>) {
@@ -3165,11 +3182,16 @@ impl CollabCore {
     }
 
     pub fn share_context(&mut self, item_id: String, cx: &mut Context<Self>) {
+        let Some(item) = self.board.as_ref().and_then(|b| b.contexts.get(&item_id)).cloned() else { return };
+        self.share_item(item, cx);
+    }
+
+    fn share_item(&mut self, item: ContextItem, cx: &mut Context<Self>) {
+        let item_id = item.id().to_string();
         if self.sharing_context.contains(&item_id) {
             return;
         }
         let Some(transport) = self.transport.clone() else { return };
-        let Some(item) = self.board.as_ref().and_then(|b| b.contexts.get(&item_id)).cloned() else { return };
         if item.added_by() != self.my_id() {
             return;
         }
@@ -3333,6 +3355,7 @@ impl CollabCore {
                         s.toast(err, cx);
                     }
                 }
+                s.auto_fetch_shared_context(cx);
                 cx.notify();
             });
         })
