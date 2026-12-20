@@ -25,8 +25,14 @@ pub const SIGN_IN_CANCELLED: &str = "sign-in cancelled";
 const SCOPE: &str = "orchestration:read orchestration:operate";
 const HEARTBEAT_MS: i64 = 30_000;
 
+/// Certificates are checked by macOS, so a proxy or VPN root in the keychain is trusted.
+pub fn system_tls() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build()
+}
+
 pub fn http() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .tls_config(system_tls())
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
@@ -100,6 +106,7 @@ impl T3 {
             let (t3, wake, stop) = (self.clone(), wake.clone(), stop.clone());
             std::thread::spawn(move || {
                 let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .tls_config(system_tls())
                     .http_status_as_error(false)
                     .timeout_connect(Some(Duration::from_secs(5)))
                     .timeout_recv_response(Some(Duration::from_secs(10)))

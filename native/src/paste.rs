@@ -450,7 +450,7 @@ fn fetch_address(url: &str) -> String {
 
 /// Reads a public page with one GET and no cookies. Err says why it couldn't (sign-in, too little text, ...).
 pub fn read_public_page(url: &str) -> Result<(String, String), String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).max_redirects(5).build().into();
+    let agent: ureq::Agent = ureq::Agent::config_builder().tls_config(crate::t3::system_tls()).timeout_global(Some(Duration::from_secs(15))).max_redirects(5).build().into();
     let res = agent.get(&fetch_address(url)).header("User-Agent", "CollabCore").header("Accept", "text/html, text/plain").call();
     let mut res = match res {
         Ok(r) => r,

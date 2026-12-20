@@ -40,6 +40,7 @@ impl std::fmt::Display for McpError {
 
 fn http() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .tls_config(crate::t3::system_tls())
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(20)))
         .build()

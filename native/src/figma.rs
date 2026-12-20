@@ -142,7 +142,8 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("The image link is not http or https.".into());
     }
-    let mut res = ureq::get(url).call().map_err(|e| format!("Couldn't download the frame image: {e}"))?;
+    let agent: ureq::Agent = ureq::Agent::config_builder().tls_config(crate::t3::system_tls()).build().into();
+    let mut res = agent.get(url).call().map_err(|e| format!("Couldn't download the frame image: {e}"))?;
     res.body_mut().with_config().limit(MAX_IMAGE as u64).read_to_vec().map_err(|e| format!("Couldn't download the frame image: {e}"))
 }
 

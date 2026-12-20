@@ -222,6 +222,7 @@ struct StoredTransport {
 impl StoredTransport {
     fn http(&self) -> ureq::Agent {
         ureq::Agent::config_builder()
+            .tls_config(crate::t3::system_tls())
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(60)))
             .build()
