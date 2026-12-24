@@ -1827,7 +1827,7 @@ impl CollabCore {
 
     fn render_t3_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let col = div().id("t3-status").flex().flex_col().gap(px(8.)).px(px(10.)).text_size(px(12.)).text_color(c(MUTED));
-        let line = |shape, ink, text: String| div().flex().items_start().gap(px(8.)).child(div().flex_none().pt(px(4.)).child(glyph(shape, 9., ink))).child(div().id("t3-line").child(text).test_support());
+        let line = |shape, ink, text: String| div().flex().items_start().gap(px(8.)).child(div().flex_none().pt(px(4.)).child(glyph(shape, 9., ink))).child(div().id("t3-line").flex_1().min_w_0().child(text).test_support());
         let act = |id: &'static str, label: &'static str, f: fn(&mut CollabCore, &mut Window, &mut Context<CollabCore>)| {
             div().flex().child(button(id, label, Kind::Secondary, false, cx.listener(move |s, _, window, cx| f(s, window, cx))))
         };
@@ -3040,7 +3040,7 @@ impl CollabCore {
                         cx.notify()
                     }))
                     .test_support()
-            }))
+            })).test_support()
         });
         div()
             .flex()

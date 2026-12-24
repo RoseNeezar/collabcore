@@ -6320,7 +6320,19 @@ try {
       X.start();
       e = await X.until((s) => s.engine.state === "failed", 15000, "a missing engine fails");
       check(e.engine.reason === "The coding engine is missing from this copy of CollabCore. Install CollabCore again.", `engine: a missing engine says "${e.engine.reason}"`);
+      await X.type("in-name", "Ava");
+      await X.click("continue");
+      await X.type("in-board", `No engine ${TAG}`);
+      await X.click("create-board");
+      await X.until((s) => s.screen === "board" && s.live, 20000, "board without an engine");
+      check(await X.exists("engine-retry"), "engine: the board works without an engine and offers Try again");
       await snap(X, "engine-missing.png");
+      const [x, , w] = (await X.cmd("bounds t3-line")).bounds;
+      check(x + w <= 248, "engine: the reason fits in the sidebar");
+      writeFileSync(path.join(tmp, "no-such-engine"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      await X.click("engine-retry");
+      e = await X.until((s) => s.engine.reason?.includes("can't run"), 30000, "Try again starts over");
+      check(true, `engine: Try again tries again, and an engine that can't run says "${e.engine.reason}"`);
       await X.stop();
     } finally {
       for (const p of mine()) {
