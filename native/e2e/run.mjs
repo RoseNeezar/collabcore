@@ -3,7 +3,7 @@
 // the `t3` CLI, then T3 Code's approval page inside the app); B has no T3 Code; C has no `t3` command and pastes a link.
 // Run: node native/e2e/run.mjs   (builds with --features automation first)
 import { spawn, execFileSync } from "node:child_process";
-import { copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import dgram from "node:dgram";
 import http from "node:http";
@@ -5860,7 +5860,7 @@ setTimeout(() => {
       const MEMBERS = "https://members.example.com/doc";
       await paste(MEMBERS);
       p = await settle("signed-out page");
-      check(p.paste.step === "needs-sign-in" && p.paste.line === "Sign in to members.example.com in Chrome, then try again. The link is kept." && ctxBy(p, MEMBERS)?.via === "link", `chrome: a sign-in page says which site and keeps the link ("${p.paste.line}")`);
+      check(p.paste.step === "needs-sign-in" && p.paste.line === "Sign in to members.example.com in Chrome, then try again. Kept as a link." && ctxBy(p, MEMBERS)?.via === "link", `chrome: a sign-in page says which site and keeps the link ("${p.paste.line}")`);
       await P.snapTo(shots22, "5-needs-sign-in.png", true);
       await P.click("paste-open-chrome");
       await P.until((s) => s.lastOpenUrl === MEMBERS, 5000, "Open in Chrome opens the page");
@@ -6072,6 +6072,25 @@ setTimeout(() => {
       b = await B.until((s) => item(s)?.freshness === "latest" && s.selectedLaunchPreview?.includes("FEE_RULES_V3"), 40000, "Ben catches up");
       check(!b.selectedLaunchPreview.includes("newer version"), "flow: Ava is back and Ben's copy catches up by itself");
       await B.snapTo(shots23, "3-caught-up.png", true);
+
+      // A copy that fails is tried again by itself: Ava's file is not readable at first, then it is, and nobody clicks.
+      await A.click(`rail-${parent.id}`);
+      await B.stop();
+      const late = path.join(tmp, "late.txt");
+      writeFileSync(late, "LATE_FILE");
+      const lateId = (await A.cmd(`add-file ${late}`)).id;
+      a = await A.until((s) => s.contexts.find((c) => c.id === lateId)?.shared, 10000, "late file shared");
+      const lateCopy = a.contexts.find((c) => c.id === lateId).localPath;
+      renameSync(lateCopy, `${lateCopy}.away`);
+      B = newB();
+      apps.push(B);
+      B.start();
+      b = await B.until((s) => s.contexts.find((c) => c.id === lateId)?.fetchError, 40000, "the first copy fails");
+      const firstError = b.contexts.find((c) => c.id === lateId).fetchError;
+      renameSync(`${lateCopy}.away`, lateCopy);
+      const t1 = Date.now();
+      b = await B.until((s) => s.contexts.find((c) => c.id === lateId)?.freshness === "latest", 60000, "the copy is tried again");
+      check(readFileSync(b.contexts.find((c) => c.id === lateId).localPath, "utf8") === "LATE_FILE", `flow: a failed copy ("${firstError}") is tried again by itself while the owner is online (${((Date.now() - t1) / 1000).toFixed(1)} s later)`);
     } finally {
       await t323.close();
       page23.closeAllConnections();

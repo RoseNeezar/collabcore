@@ -53,8 +53,8 @@ impl PasteStep {
         match self {
             Self::Reading(t) | Self::Failed(t) | Self::Done(t) => t.clone(),
             Self::Connecting(_) => "Finish the sign-in to connect.".into(),
-            Self::NeedsSignIn(site) => format!("Sign in to {site} in Chrome, then try again. The link is kept."),
-            Self::AddExtension => "Add Claude in Chrome to read this page. The link is kept.".into(),
+            Self::NeedsSignIn(site) => format!("Sign in to {site} in Chrome, then try again. Kept as a link."),
+            Self::AddExtension => "Add Claude in Chrome to read this page. Kept as a link.".into(),
         }
     }
 }
@@ -282,7 +282,7 @@ impl CollabCore {
                     Err(ChromeError::Cancelled) => return,
                     Err(ChromeError::NeedsSignIn(site)) => PasteStep::NeedsSignIn(site),
                     Err(ChromeError::ExtensionMissing) => PasteStep::AddExtension,
-                    Err(ChromeError::Failed(why)) => PasteStep::Failed(format!("{why} The link is kept.")),
+                    Err(ChromeError::Failed(why)) => PasteStep::Failed(format!("{why} Kept as a link.")),
                 };
                 // The link is worth keeping without its text: Try again fills the same item.
                 if flow.item.is_none() {

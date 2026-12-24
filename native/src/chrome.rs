@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 pub const EXTENSION_URL: &str = "https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn";
 const CHROME: &str = "Google Chrome";
 const LIMIT: Duration = Duration::from_secs(100);
+const TOO_LONG: &str = "The page took too long to read.";
 const TOOL: &str = "mcp__claude-in-chrome__";
 /// The other tools of the extension. They are not on the allow list either; this also hides them from the model.
 const HIDDEN: [&str; 15] = [
@@ -103,10 +104,11 @@ pub fn read(url: &str, picture: bool, models: &[Model], cancel: &AtomicBool, on_
     }
     let url = &ascii(url);
     open_chrome()?;
-    let claude = match find("claude") {
+    let has_claude = find("claude");
+    let claude = match &has_claude {
         Some(bin) => {
             on_reader(Reader::Claude);
-            match with_claude(&bin, url, picture, models, cancel) {
+            match with_claude(bin, url, picture, models, cancel) {
                 Ok(page) => return Ok(page),
                 Err(Miss::Error(e @ (ChromeError::NeedsSignIn(_) | ChromeError::Cancelled))) => return Err(e),
                 Err(miss) => miss,
@@ -119,6 +121,8 @@ pub fn read(url: &str, picture: bool, models: &[Model], cancel: &AtomicBool, on_
         on_reader(Reader::Codex);
         match (with_codex(&bin, url, cancel), &claude) {
             (Ok(page), _) => return Ok(page),
+            // Codex is here but signed out, and there is no Claude: that is the one thing to fix.
+            (Err(Miss::Unavailable(why)), _) if has_claude.is_none() => return Err(ChromeError::Failed(why)),
             (Err(Miss::Unavailable(_)), _) => {}
             (Err(Miss::Error(ChromeError::Failed(_))), Miss::Error(_)) => {}
             (Err(Miss::Error(e)), _) => return Err(e),
@@ -144,7 +148,7 @@ fn with_claude(bin: &Path, url: &str, picture: bool, models: &[Model], cancel: &
     // One step up only when the small model did not get the page.
     let first = claude_run(bin, url, picture, &newest("haiku"), "xhigh", cancel);
     match first {
-        Err(Miss::Error(ChromeError::Failed(_))) => claude_run(bin, url, picture, &newest("sonnet"), "medium", cancel),
+        Err(Miss::Error(ChromeError::Failed(why))) if why != TOO_LONG => claude_run(bin, url, picture, &newest("sonnet"), "medium", cancel),
         done => done,
     }
 }
@@ -229,9 +233,13 @@ fn claude_run(bin: &Path, url: &str, picture: bool, model: &str, effort: &str, c
         Miss::Error(ChromeError::ExtensionMissing)
     } else if calls.is_empty() {
         let signed_out = ["/login", "auth login", "not logged in", "claude.ai sign-in", "invalid api key"].iter().any(|w| all.contains(w));
-        Miss::Unavailable(if signed_out { "Sign in to Claude Code to read this page.".into() } else { format!("Claude did not start ({}).", first_line(&said)) })
+        Miss::Unavailable(if signed_out { "Sign in to Claude Code to read this page.".into() } else { 
+            eprintln!("claude read: {}", first_line(&said));
+            "Claude could not read this page.".into()
+        })
     } else {
-        Miss::Error(ChromeError::Failed(if why.is_empty() { "Chrome showed no text on this page.".into() } else { format!("Chrome couldn't read the page ({}).", first_line(&why)) }))
+        eprintln!("claude read: {}", first_line(&why));
+        Miss::Error(ChromeError::Failed("Claude could not read this page.".into()))
     })
 }
 
@@ -260,32 +268,38 @@ fn with_codex(bin: &Path, url: &str, cancel: &AtomicBool) -> Result<ChromePage, 
     cmd.arg("Call the cua_repl js tool once with the code \"read\". Do nothing else. Then answer: done.");
 
     let mut answer = None;
-    let mut said = String::new();
+    let mut why = String::new();
     run(cmd, cancel, |line| {
         let item = &line["item"];
-        if item["type"] == "agent_message" {
-            said = item["text"].as_str().unwrap_or("").to_string();
+        if item["type"] == "agent_message" && why.is_empty() {
+            why = first_line(item["text"].as_str().unwrap_or(""));
         }
         if line["type"] == "item.completed" && item["type"] == "mcp_tool_call" {
             // The other parts show the whole window, with other tabs' titles: they are never looked at.
             let ours = item["result"]["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).find(|t| t.starts_with(CODEX_MARK));
             answer = ours.and_then(|t| serde_json::from_str::<Value>(&t[CODEX_MARK.len() - 1..]).ok());
+            if item["status"] == "failed" {
+                why = item["result"]["content"][0]["text"].as_str().or(item["error"]["message"].as_str()).map(first_line).unwrap_or_default();
+            }
         }
         // Stopping here also keeps that window text from going back to the model.
         answer.is_some()
     })?;
-    let failed = |why: String| Miss::Error(ChromeError::Failed(why));
-    let answer = answer.ok_or_else(|| failed(format!("Codex couldn't read the page ({}).", first_line(&said))))?;
+    let failed = |why: &str| {
+        eprintln!("codex read: {why}");
+        Miss::Error(ChromeError::Failed("Codex could not read this page.".into()))
+    };
+    let answer = answer.ok_or_else(|| failed(&why))?;
     if answer["signIn"] == true {
         return Err(Miss::Error(ChromeError::NeedsSignIn(site_name(url))));
     }
-    let tree = answer["page"].as_str().ok_or_else(|| failed(answer["why"].as_str().unwrap_or("Codex couldn't read the page.").to_string()))?;
-    let (title, text) = tree_text(tree);
+    let tree = answer["page"].as_str().ok_or_else(|| failed(answer["why"].as_str().unwrap_or("")))?;
+    let (title, text) = (answer["title"].as_str().unwrap_or("").to_string(), tree_text(tree));
     if wants_sign_in(url, url, &title, &text) {
         return Err(Miss::Error(ChromeError::NeedsSignIn(site_name(url))));
     }
     if text.is_empty() {
-        return Err(failed("Chrome showed no text on this page.".into()));
+        return Err(failed("no text"));
     }
     Ok(ChromePage { title, text, picture: None })
 }
@@ -310,18 +324,19 @@ fn toml(v: &Value) -> String {
     }
 }
 
-/// Title and text of the page part of an accessibility tree: one element per row, "<tabs><number> <role> <words>".
-fn tree_text(tree: &str) -> (String, String) {
+/// Text of the page part of an accessibility tree: one element per row, "<tabs><number> <role> <words>". The roles come in
+/// the Mac's language: when they are not English they stay in front of the words.
+fn tree_text(tree: &str) -> String {
     let words = |s: &str| {
         let end = [", Value: ", ", Help: ", ", URL: ", ", Secondary Actions: "].iter().filter_map(|m| s.find(m)).min().unwrap_or(s.len());
         s[..end].to_string()
     };
-    let (mut title, mut out) = (String::new(), String::new());
+    let mut out = String::new();
     let mut in_text = false;
+    let element = |line: &str| line.trim_start_matches('\t').split_once(' ').filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).map(|(_, r)| r.to_string());
+    let english = tree.lines().filter_map(element).any(|r| r.starts_with("text "));
     for line in tree.lines() {
-        let row = line.trim_start_matches('\t');
-        let element = row.split_once(' ').filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).map(|(_, r)| r);
-        let Some(row) = element else {
+        let Some(row) = element(line) else {
             // A text with line breaks goes on without a number.
             if in_text {
                 out.push('\n');
@@ -330,8 +345,9 @@ fn tree_text(tree: &str) -> (String, String) {
             continue;
         };
         in_text = false;
-        if let Some(t) = row.strip_prefix("HTML content") {
-            title = words(t.trim());
+        if !english {
+            out.push('\n');
+            out.push_str(&words(&row));
         } else if let Some(t) = row.strip_prefix("text ") {
             in_text = true;
             out.push_str(t);
@@ -354,7 +370,7 @@ fn tree_text(tree: &str) -> (String, String) {
             text.push('\n');
         }
     }
-    (title, text.trim().to_string())
+    text.trim().to_string()
 }
 
 // ---------- signs of a sign-in page ----------
@@ -446,11 +462,14 @@ fn run(cmd: Command, cancel: &AtomicBool, mut on_line: impl FnMut(&Value) -> boo
     lines(cmd, cancel, LIMIT, |l| serde_json::from_str::<Value>(l).is_ok_and(|v| on_line(&v)))
 }
 
-/// Cancelled: the person stops waiting at once, but the agent gets its time to finish, because its last step closes the tab.
+/// Cancelled or too slow: the person stops waiting at once, but the agent gets time to finish, because its last step closes the tab.
 fn lines(mut cmd: Command, cancel: &AtomicBool, limit: Duration, mut on_line: impl FnMut(&str) -> bool) -> Result<(), Miss> {
     let failed = |why: &str| Miss::Error(ChromeError::Failed(why.into()));
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn().map_err(|e| Miss::Unavailable(format!("Couldn't start the reader ({e}).")))?;
-    let out = child.stdout.take().ok_or_else(|| failed("Couldn't start the reader."))?;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn().map_err(|e| {
+        eprintln!("reader: {e}");
+        Miss::Unavailable("The app that reads pages did not start.".into())
+    })?;
+    let out = child.stdout.take().ok_or_else(|| failed("The app that reads pages did not start."))?;
     let (tx, rx) = channel();
     std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).try_for_each(|l| tx.send(l)));
     let end = Instant::now() + limit;
@@ -459,16 +478,14 @@ fn lines(mut cmd: Command, cancel: &AtomicBool, limit: Duration, mut on_line: im
         let _ = child.wait();
     };
     loop {
-        if cancel.load(Ordering::Relaxed) {
+        let cancelled = cancel.load(Ordering::Relaxed);
+        if cancelled || Instant::now() >= end {
             std::thread::spawn(move || {
-                while end > Instant::now() && !matches!(rx.recv_timeout(end - Instant::now()), Err(_)) {}
+                let end = Instant::now() + limit;
+                while end > Instant::now() && rx.recv_timeout(end - Instant::now()).is_ok() {}
                 stop();
             });
-            return Err(Miss::Error(ChromeError::Cancelled));
-        }
-        if Instant::now() >= end {
-            stop();
-            return Err(failed("The page took too long to read."));
+            return Err(if cancelled { Miss::Error(ChromeError::Cancelled) } else { failed(TOO_LONG) });
         }
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(line) if on_line(&line) => break,
