@@ -35,6 +35,9 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>CollabCore reads the text of pages you paste, in your signed-in Chrome.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>CollabCore's coding agents work in the code folder you choose on your Desktop.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>CollabCore's coding agents work in the code folder you choose in Documents.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>CollabCore's coding agents work in the code folder you choose in Downloads.</string>
 </dict>
 </plist>
 EOF

@@ -549,7 +549,8 @@ impl CollabCore {
         let Some(board) = self.room.as_ref().map(|r| r.id.clone()) else { return };
         let t3 = self.t3.clone();
         let task = cx.background_executor().spawn(async move {
-            let path = path.canonicalize().map_err(|e| T3Error::Failed(format!("{}: {e}", path.display())))?;
+            // macOS may ask the person about this folder first. The wait is here, because a call to the engine ends after 30 s.
+            let path = path.canonicalize().and_then(|p| fs::read_dir(&p).map(|_| p)).map_err(|e| T3Error::Failed(format!("{}: {e}", path.display())))?;
             let root = path.to_string_lossy().into_owned();
             let name = path.file_name().map_or(root.clone(), |n| n.to_string_lossy().into_owned());
             // The engine refuses a folder it knows already.
