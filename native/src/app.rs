@@ -347,6 +347,9 @@ pub struct CollabCore {
     pub paste: crate::paste::PasteUi,
     pub nav: crate::nav_ui::NavUi,
     pub skill: crate::skill::SkillUi,
+    pub engine: crate::engine::EngineState,
+    /// The card whose thread fills the window.
+    pub open_thread: Option<String>,
 }
 
 fn input(window: &mut Window, cx: &mut Context<CollabCore>, placeholder: &str) -> Entity<InputState> {
@@ -579,6 +582,8 @@ impl CollabCore {
             paste: Default::default(),
             nav: Default::default(),
             skill: Default::default(),
+            engine: crate::engine::EngineState::Starting,
+            open_thread: None,
         };
         app.imp = crate::import::ImportUi::load(&app.cfg.data_dir);
         app.maps.pull = crate::pull_server::start(&app.cfg.data_dir);
