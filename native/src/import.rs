@@ -9,7 +9,9 @@ use crate::store;
 use crate::t3::{self, MyThread};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "automation")]
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::time::Duration;
 
@@ -156,7 +158,8 @@ impl CollabCore {
     }
 
     pub fn import_offer(&self) -> Option<Offer> {
-        if self.imp.saved.not_now || self.imp.open {
+        // Our own engine holds only chats that were started here.
+        if self.run.cli.is_some() || self.imp.saved.not_now || self.imp.open {
             return None;
         }
         match &self.connection {
@@ -233,7 +236,9 @@ impl CollabCore {
     pub fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.connection.connected() {
             self.imp.after_connect = true;
-            return self.connect_t3(window, cx);
+            #[cfg(feature = "automation")]
+            self.connect_by_hand(window, cx);
+            return;
         }
         self.inputs.imp_search.update(cx, |s, cx| s.set_value("", window, cx));
         self.reset_sheet();
@@ -304,6 +309,7 @@ impl CollabCore {
     /// Called after each T3 Code poll: notes the open board's threads and opens the sheet after a connect.
     pub fn import_after_poll(&mut self, listed: bool, list_ms: u128, gone: std::collections::HashMap<String, &'static str>, cx: &mut Context<Self>) {
         self.imp.gone = gone;
+        #[cfg(feature = "automation")]
         if self.connection == Connection::Disconnected && !self.imp.probing {
             self.imp.probing = true;
             let t3 = self.t3.clone();

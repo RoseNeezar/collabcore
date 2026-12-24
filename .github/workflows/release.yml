@@ -32,6 +32,12 @@ jobs:
         with:
           workspaces: native
 
+      # The archive that engine.sh downloads and checks.
+      - uses: actions/cache@v4
+        with:
+          path: native/target/engine/*.tar.gz
+          key: engine-${{ hashFiles('native/engine.lock') }}
+
       - name: Build CollabCore.app
         run: bash native/bundle.sh
 
@@ -40,6 +46,12 @@ jobs:
         run: |
           ditto -c -k --keepParent CollabCore.app CollabCore-arm64.zip
           cp CollabCore-arm64.zip "CollabCore-$VERSION-arm64.zip"
+          # The same signed app without the engine, for installed apps that have this engine already (update.rs).
+          mkdir light
+          ditto CollabCore.app light/CollabCore.app
+          rm -rf light/CollabCore.app/Contents/Resources/engine
+          ditto -c -k --keepParent light/CollabCore.app CollabCore-arm64-no-engine.zip
+          cp ../engine.lock engine.lock
 
       - name: Publish release
         env:
@@ -48,6 +60,8 @@ jobs:
           gh release create "v$VERSION" \
             native/dist/CollabCore-arm64.zip \
             "native/dist/CollabCore-$VERSION-arm64.zip" \
+            native/dist/CollabCore-arm64-no-engine.zip \
+            native/dist/engine.lock \
             --target "$GITHUB_SHA" \
             --title "CollabCore $VERSION" \
             --generate-notes \

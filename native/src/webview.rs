@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 unsafe extern "C" {}
 
 /// Where T3 Code's pages live; a page that navigates anywhere else goes to the system browser instead.
-static ORIGIN: OnceLock<String> = OnceLock::new();
+static ORIGIN: Mutex<String> = Mutex::new(String::new());
 
 /// The loopback address the sign-in in progress redirects to; the web view may load it instead of handing it to the browser.
 static REDIRECT: Mutex<Option<String>> = Mutex::new(None);
@@ -103,8 +103,7 @@ pub struct ThreadView {
 impl ThreadView {
     /// The web view keeps its cookies in a store of its own for `data_dir`, so a sign-in survives restarts and each
     /// data dir (the real app, each e2e run) has its own.
-    pub fn new(origin: &str, data_dir: &Path, window: &mut Window, cx: &mut App) -> anyhow::Result<Self> {
-        ORIGIN.get_or_init(|| origin.to_string());
+    pub fn new(data_dir: &Path, window: &mut Window, cx: &mut App) -> anyhow::Result<Self> {
         let path = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         let digest = Sha256::digest(path.to_string_lossy().as_bytes());
         let store_id = uuid::Builder::from_random_bytes(digest[..16].try_into()?).into_uuid().hyphenated().to_string();
@@ -127,6 +126,15 @@ impl ThreadView {
             let web: Retained<AnyObject> = msg_send![web, initWithFrame: CgRect::default(), configuration: &*configuration];
             let draws_background: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithBool: false];
             let _: () = msg_send![&*web, setValue: &*draws_background, forKey: &*ns_string(c"drawsBackground")];
+            // A test window sits behind other windows, where WebKit pauses its page; tests need it live.
+            #[cfg(feature = "automation")]
+            if std::env::var_os("COLLABCORE_AUTOMATION").is_some() {
+                let detect = sel!(_setWindowOcclusionDetectionEnabled:);
+                let known: bool = msg_send![&*web, respondsToSelector: detect];
+                if known {
+                    let _: () = msg_send![&*web, _setWindowOcclusionDetectionEnabled: false];
+                }
+            }
             // WebKit holds its delegates weakly, so this struct keeps the delegate alive.
             let delegate = link_delegate();
             let _: () = msg_send![&*web, setNavigationDelegate: &*delegate];
@@ -163,8 +171,7 @@ impl ThreadView {
 
     /// True while T3 Code shows its pairing page: this web view is signed out.
     pub fn on_pair_page(&self) -> bool {
-        let origin = ORIGIN.get().map(String::as_str).unwrap_or_default();
-        self.current_url().unwrap_or_default().strip_prefix(origin).is_some_and(|rest| rest.starts_with("/pair"))
+        self.current_url().unwrap_or_default().strip_prefix(ORIGIN.lock().unwrap().as_str()).is_some_and(|rest| rest.starts_with("/pair"))
     }
 
     /// Asks the page about its sign-in; see `Probe`.
@@ -308,6 +315,10 @@ impl PresentFlush {
     }
 }
 
+pub fn set_origin(origin: &str) {
+    *ORIGIN.lock().unwrap() = origin.to_string();
+}
+
 /// Lets the web view follow T3 Code's redirect to `redirect` (the sign-in's loopback address), or stops letting it.
 pub fn allow_redirect(redirect: Option<&str>) {
     *REDIRECT.lock().unwrap() = redirect.map(String::from);
@@ -366,7 +377,8 @@ unsafe fn request_url(action: *mut AnyObject) -> String {
 }
 
 fn inside_t3(url: &str) -> bool {
-    let origin = ORIGIN.get().map(String::as_str).unwrap_or_default();
+    let origin = ORIGIN.lock().unwrap();
+    let origin = origin.as_str();
     url == origin || url.strip_prefix(origin).is_some_and(|rest| rest.starts_with(['/', '?', '#']))
 }
 

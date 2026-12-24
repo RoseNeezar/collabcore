@@ -124,7 +124,8 @@ impl CollabCore {
         }
 
         if !board.maps.is_empty() {
-            if let Some(p) = &self.maps.pull {
+            // Our own engine is told about the board by itself.
+            if let Some(p) = self.maps.pull.as_ref().filter(|_| self.run.cli.is_none()) {
                 let reg = self.maps.registered;
                 col = col.child(
                     div()

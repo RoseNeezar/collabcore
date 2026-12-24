@@ -1,6 +1,7 @@
 // Screens: first run, then the board frame: header, rail, one of For you / Map / Lanes, and the selected thread's pane.
 use crate::app::*;
 use crate::board::*;
+use crate::engine::{EngineState, WebSignIn};
 use crate::context_adapter::{MENU_SOURCES, McpSupport, adapter_for};
 use crate::sharing::FetchAvailability;
 use crate::webview::ThreadView;
@@ -250,7 +251,7 @@ pub(crate) fn chip(text: impl Into<SharedString>, z: f32) -> Div {
     div().flex_none().px(px(6. * z)).py(px(2. * z)).rounded(px(5. * z)).border_1().border_color(c(LINE)).text_size(px(11.5 * z)).text_color(c(MUTED)).child(text.into())
 }
 
-fn blank(input: &Entity<gpui_kit::component::input::InputState>, cx: &App) -> bool {
+pub fn blank(input: &Entity<gpui_kit::component::input::InputState>, cx: &App) -> bool {
     input.read(cx).value().trim().is_empty()
 }
 
@@ -296,7 +297,7 @@ fn avatar(m: Option<&Member>, size: f32) -> Div {
         .child(initial)
 }
 
-fn dots(zoom: f32, pan: Point<f32>) -> impl IntoElement {
+pub fn dots(zoom: f32, pan: Point<f32>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -678,7 +679,13 @@ impl Render for CollabCore {
             .when_some(self.room_sign_in.clone(), |d, rs| d.child(self.render_room_sign_in(rs, window, cx)))
             .when(self.room_settings_open, |d| d.child(self.render_room_settings(cx)))
             .when(self.imp.open, |d| d.child(self.render_import(cx)))
-            .when(self.connection.connecting(), |d| d.child(self.render_connect(window, cx)))
+            .map(|d| {
+                #[cfg(feature = "automation")]
+                if self.connection.connecting() {
+                    return d.child(self.render_connect(window, cx));
+                }
+                d
+            })
             .when_some(self.toast.clone(), |d, (text, _)| {
                 d.child(
                     div().absolute().bottom(px(76.)).left_0().right_0().flex().justify_center().child(
@@ -1824,78 +1831,39 @@ impl CollabCore {
         let act = |id: &'static str, label: &'static str, f: fn(&mut CollabCore, &mut Window, &mut Context<CollabCore>)| {
             div().flex().child(button(id, label, Kind::Secondary, false, cx.listener(move |s, _, window, cx| f(s, window, cx))))
         };
+        if self.run.cli.is_some() {
+            return match &self.engine {
+                EngineState::Ready => col.child(line(Shape::Dot, c(TEXT), "Coding engine ready".into())),
+                EngineState::Starting => col.child(line(Shape::Ring, c(MUTED), "Starting the coding engine…".into())),
+                EngineState::Failed(reason) => col.child(line(Shape::Ring, c(MUTED), reason.clone())).child(act("engine-retry", "Try again", |s, _, cx| s.retry_engine(cx))),
+            };
+        }
         match &self.connection {
             Connection::Connected { can_launch: true } => col.child(line(Shape::Dot, c(TEXT), "Your T3 Code is connected".into())),
+            #[cfg(feature = "automation")]
             Connection::Connected { can_launch: false } => col
                 .child(line(Shape::Dot, c(TEXT), "Connected, read only. Reconnect with a higher level to launch threads.".into()))
-                .child(act("t3-reconnect", "Reconnect", |s, window, cx| s.connect_t3(window, cx))),
-            Connection::Checking => col.child(line(Shape::Ring, c(MUTED), "Checking T3 Code…".into())),
+                .child(act("t3-reconnect", "Reconnect", |s, window, cx| s.connect_by_hand(window, cx))),
+            #[cfg(feature = "automation")]
             Connection::Disconnected => col
                 .child(line(Shape::Ring, c(MUTED), "Your T3 Code is not connected".into()))
-                .child(act("t3-connect", "Connect", |s, window, cx| s.connect_t3(window, cx))),
-            Connection::NeedsLink { .. } | Connection::Pairing | Connection::AwaitingApproval => col.child(line(Shape::Ring, c(MUTED), "Connecting to T3 Code…".into())),
+                .child(act("t3-connect", "Connect", |s, window, cx| s.connect_by_hand(window, cx))),
+            #[cfg(feature = "automation")]
             Connection::Failed { reason } => col
                 .child(line(Shape::Ring, c(MUTED), reason.clone()))
                 .child(act("t3-retry", "Try again", |s, _, cx| s.retry_t3(cx))),
+            _ => col.child(line(Shape::Ring, c(MUTED), "Checking T3 Code…".into())),
         }
     }
 
     /// The one web view, made on first use; the connect screen and the own-thread pane share it.
     pub fn web_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<&mut ThreadView, String> {
         if self.thread_view.is_none() {
-            let view = ThreadView::new(&self.cfg.t3_origin, &self.cfg.data_dir, window, cx).map_err(|e| e.to_string())?;
+            let view = ThreadView::new(&self.cfg.data_dir, window, cx).map_err(|e| e.to_string())?;
             view.native.set_background(c(GROUND), cx);
             self.thread_view = Some(view);
         }
         self.thread_view.as_mut().ok_or_else(|| "no web view".into())
-    }
-
-    /// The connect screen: a link from T3 Code signs CollabCore's web view in, then T3 Code's own approval page asks
-    /// what CollabCore may do. Covers everything under the title bar.
-    fn render_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scrim = div().id("connect").occlude().absolute().top(px(HEADER_H)).left_0().right_0().bottom_0().bg(c(GROUND)).flex().flex_col();
-        let cancel = button("connect-cancel", "Cancel", Kind::Secondary, false, cx.listener(|s, _, _, cx| s.cancel_connect(cx)));
-        if self.connection == Connection::AwaitingApproval {
-            let view = match self.web_view(window, cx) {
-                Ok(view) => view.native.clone().into_any_element(),
-                Err(e) => div().p(px(24.)).text_color(c(MUTED)).child(format!("Couldn't show T3 Code here: {e}")).into_any_element(),
-            };
-            return scrim
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .px(px(20.))
-                        .py(px(12.))
-                        .border_b_1()
-                        .border_color(c(LINE))
-                        .child(div().id("connect-title").text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Choose what CollabCore may do, then approve.").test_support())
-                        .child(cancel),
-                )
-                .child(div().id("connect-view").flex_1().min_h_0().child(view).test_support());
-        }
-        let pairing = self.connection == Connection::Pairing;
-        let error = match &self.connection {
-            Connection::NeedsLink { error } => error.clone(),
-            _ => None,
-        };
-        let empty = blank(&self.inputs.t3_link, cx);
-        scrim.items_center().justify_center().child(dots(1., point(0., 0.))).child(
-            modal_card("Connect your T3 Code", 460., 24., 14., 20.)
-                .child(div().text_color(c(MUTED)).child("In T3 Code, open Settings → Sharing & access → Authorized clients → Create link. Then paste the link here."))
-                .child(text_input("in-t3-link", &self.inputs.t3_link))
-                .when_some(error, |d, e| d.child(div().id("connect-error").text_color(c(TEXT)).child(e).test_support()))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(button("t3-link-connect", if pairing { "Connecting…" } else { "Connect" }, Kind::Primary, empty || pairing, cx.listener(|s, _, window, cx| s.submit_link(window, cx))))
-                        .child(cancel),
-                ),
-        )
     }
 
     fn render_for_you(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2383,7 +2351,7 @@ impl CollabCore {
             .gap(px(8.))
             .child(avatar(self.member(&card.owner_id), 20.))
             .child(div().flex_1().min_w_0().truncate().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(card.title.clone()))
-            .when(self.drives(card) && card.t3.is_some(), |d| d.child(button("open-in-t3", "Open in T3 Code", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.open_in_t3(cx)))))
+            .when(self.drives(card) && card.t3.is_some() && (self.run.cli.is_none() || !self.is_engine_thread(card)), |d| d.child(button("open-in-t3", "Open in T3 Code", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.open_in_t3(cx)))))
             .child(button("panel-close", "Close", Kind::Secondary, false, cx.listener(|s, _, window, cx| s.select(None, Some(window), cx))))
     }
 
@@ -2487,26 +2455,34 @@ impl CollabCore {
         let below = match self.thread_page() {
             Some(url) => {
                 let connecting = self.connection.connecting();
+                let signed_in = self.web_signed_in(cx);
+                let failed = self.run.web == WebSignIn::Failed;
                 let view = if modal_open {
                     div().size_full().bg(c(GROUND)).into_any_element()
                 } else {
                     match self.web_view(window, cx) {
                         Ok(_) if connecting => div().p(px(16.)).text_color(c(MUTED)).child("Finish connecting T3 Code to see your thread here.").into_any_element(),
+                        Ok(_) if !signed_in => {
+                            div()
+                                .p(px(16.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
+                                .text_color(c(MUTED))
+                                .child(if failed { "The thread did not open." } else { "Opening your thread…" })
+                                .children(failed.then(|| div().flex().child(button("pane-retry", "Try again", Kind::Secondary, false, cx.listener(|s, _, _, cx| s.sign_web_in(cx))))))
+                                .into_any_element()
+                        }
                         Ok(view) => {
                             view.load(&url);
+                            #[cfg(feature = "automation")]
                             if view.on_pair_page() {
-                                div()
-                                    .p(px(16.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(10.))
-                                    .text_color(c(MUTED))
-                                    .child("Connect T3 Code again to see your thread here.")
-                                    .child(div().flex().child(button("pane-connect", "Connect", Kind::Secondary, false, cx.listener(|s, _, window, cx| s.connect_t3(window, cx)))))
-                                    .into_any_element()
+                                pane_connect(cx)
                             } else {
                                 view.native.clone().into_any_element()
                             }
+                            #[cfg(not(feature = "automation"))]
+                            view.native.clone().into_any_element()
                         }
                         Err(e) => div().p(px(16.)).text_color(c(MUTED)).child(format!("Couldn't show T3 Code here: {e}")).into_any_element(),
                     }
@@ -2977,7 +2953,7 @@ impl CollabCore {
     fn render_t3_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = div().flex().flex_col().gap(px(12.)).child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Start it in T3 Code"));
         if !self.connection.connected() {
-            return s.child(div().text_color(c(MUTED)).child("Connect your T3 Code (bottom left) to start or attach a thread."));
+            return s.child(div().text_color(c(MUTED)).child(if self.run.cli.is_some() { "The coding engine is still starting." } else { "Connect your T3 Code (bottom left) to start or attach a thread." }));
         }
         let s = s.when(self.tab == Tab::Attach, |s| {
             s.child(div().flex().child(link("tab-launch", "Back to launch", cx.listener(|s, _, _, cx| {
@@ -2993,16 +2969,29 @@ impl CollabCore {
                 let models: Vec<String> = self.models.iter().map(|m| m.label.clone()).collect();
                 let fixed = self.board.as_ref().and_then(|b| b.project.as_ref()).is_some();
                 s.map(|s| match (fixed, project) {
-                    (true, Some(p)) => s.child(block("Project", div().id("board-project-fixed").child(format!("{} (the board's project)", p.name)).test_support())),
+                    (true, Some(p)) if self.run.cli.is_none() => s.child(block("Project", div().id("board-project-fixed").child(format!("{} (the board's project)", p.name)).test_support())),
+                    (_, project) if self.run.cli.is_some() => s.child(block(
+                        "Code folder",
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().id("project-folder").child(project.map_or("Asked once, when the first thread starts".to_string(), |p| p.name)).test_support())
+                            .child(link("choose-folder", "Change", cx.listener(|s, _, _, cx| s.choose_project_folder(cx)))),
+                    )),
                     (_, project) => s.child(self.picker_field(Picker::Project, "Project", project.map(|p| p.name).unwrap_or_default(), projects, cx)),
                 })
-                    .child(self.model_line(model.as_ref().map(|m| m.label.clone()).unwrap_or_default(), models, cx))
+                    .child(self.model_line(
+                        model.as_ref().map(|m| if self.picked_model().is_some() { m.label.clone() } else { format!("Auto ({})", m.short_label()) }).unwrap_or_default(),
+                        models,
+                        cx,
+                    ))
                     .child(div().text_color(c(MUTED)).text_size(px(12.)).child("The goal and what it is part of become the first message."))
                     .child(div().flex().child(button(
                         "launch",
                         if self.busy { "Launching…" } else { "Launch in T3 Code" },
                         Kind::Primary,
-                        self.busy || self.chosen_project().is_none() || self.chosen_model().is_none(),
+                        self.busy || (self.run.cli.is_none() && self.chosen_project().is_none()) || self.chosen_model().is_none(),
                         cx.listener(|s, _, _, cx| s.launch(cx)),
                     )))
             }
@@ -3037,7 +3026,12 @@ impl CollabCore {
     fn model_line(&self, value: String, options: Vec<String>, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.picker == Some(Picker::Model);
         let list = open.then(|| {
-            scroll_box("model-options", 220.).children(options.into_iter().enumerate().map(|(i, label)| {
+            let auto = menu_row("model-opt-auto", 6.).child("Auto").on_click(cx.listener(|s, _, _, cx| {
+                s.model = None;
+                s.picker = None;
+                cx.notify()
+            }));
+            scroll_box("model-options", 220.).child(auto.test_support()).children(options.into_iter().enumerate().map(|(i, label)| {
                 menu_row(format!("model-opt-{i}"), 6.)
                     .child(label)
                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -4801,4 +4795,18 @@ impl CollabCore {
         self.zoom = zoom;
         cx.notify();
     }
+}
+
+/// Test builds: the harness's T3 Code signed this web view out.
+#[cfg(feature = "automation")]
+fn pane_connect(cx: &mut Context<CollabCore>) -> AnyElement {
+    div()
+        .p(px(16.))
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .text_color(c(MUTED))
+        .child("Connect T3 Code again to see your thread here.")
+        .child(div().flex().child(button("pane-connect", "Connect", Kind::Secondary, false, cx.listener(|s, _, window, cx| s.connect_by_hand(window, cx)))))
+        .into_any_element()
 }

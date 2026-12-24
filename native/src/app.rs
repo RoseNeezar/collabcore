@@ -4,14 +4,15 @@ use crate::context_adapter::{
     AdapterError, ContextSearchHit, MAX_AGENT_TEXT_CHARS, McpSupport, NormalizedContext, adapter_for, cap_text,
     text_preview,
 };
+use crate::engine::EngineState;
 use crate::mcp::{self, McpError, McpSession};
 use crate::room::{self, AccountUsage, CreateRoomError, RoomEvent, RoomLink, ServiceConfig};
 use crate::sharing::{self, ContentTransport, FetchAvailability, FetchRequest};
 use crate::store::{
     self, AppSettings, ContextAuthMap, FetchedHashes, LocalFiles, RoomAccountStore, RoomSession, Rooms, SavedRoom,
 };
-use crate::t3::{self, Bridge, Model, MyThread, Project, SignIn, T3, T3Error, T3McpServer, T3Status};
-use crate::webview::{self, Pending, Probe, ThreadView};
+use crate::t3::{self, Bridge, Model, MyThread, Project, T3, T3Error, T3McpServer, T3Status};
+use crate::webview::{self, Pending, ThreadView};
 use chrono::Utc;
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const COLORS: [&str; 6] = ["#F5A04C", "#8C9BFF", "#4FD3A6", "#F07FB0", "#E2D05C", "#6FC3F0"];
 pub const CARD_W: f32 = 224.;
@@ -34,12 +35,11 @@ const FIT_BOTTOM: f32 = 72.;
 const FIT_SIDE: f32 = 24.;
 pub const CARD_H: f32 = 160.;
 
-const LINK_EXPIRED: &str = "That link has expired or was already used. Create a new one in T3 Code.";
-const NO_AUTO_LINK: &str = "Could not create a link automatically. Paste one from T3 Code.";
-const NOT_RUNNING: &str = "T3 Code isn't running. Open it, then try again.";
+pub const NOT_RUNNING: &str = "T3 Code isn't running. Open it, then try again.";
 pub const MUST_REVIEW_FIRST: &str = "A must-review notice waits in the inbox. Pull it into the thread before you mark this done.";
 
-/// Where CollabCore stands with the user's T3 Code. NeedsLink, Pairing and AwaitingApproval show the connect screen.
+/// Where CollabCore stands with its coding engine. NeedsLink, Pairing and AwaitingApproval show the test harness's
+/// connect screen (connect.rs).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Connection {
     /// Not known yet, or being checked again.
@@ -47,10 +47,13 @@ pub enum Connection {
     /// No working sign-in; the rail offers Connect.
     Disconnected,
     /// The connect screen asks for a link from T3 Code.
+    #[cfg(feature = "automation")]
     NeedsLink { error: Option<String> },
     /// The web view is signing in to T3 Code (with a pasted link, or checking it already is).
+    #[cfg(feature = "automation")]
     Pairing,
     /// T3 Code's approval page is open in the web view, waiting for the user's choice.
+    #[cfg(feature = "automation")]
     AwaitingApproval,
     Connected { can_launch: bool },
     Failed { reason: String },
@@ -62,14 +65,18 @@ impl Connection {
     }
 
     pub fn connecting(&self) -> bool {
-        matches!(self, Connection::NeedsLink { .. } | Connection::Pairing | Connection::AwaitingApproval)
+        #[cfg(feature = "automation")]
+        return matches!(self, Connection::NeedsLink { .. } | Connection::Pairing | Connection::AwaitingApproval);
+        #[cfg(not(feature = "automation"))]
+        false
     }
 }
 
 pub struct Config {
     pub data_dir: PathBuf,
     pub room_url: String,
-    pub t3_origin: String,
+    /// Test builds: the T3 Code the harness runs itself, instead of our own engine.
+    pub test_t3: Option<String>,
 }
 
 #[derive(Default)]
@@ -194,6 +201,7 @@ pub struct Inputs {
     pub edit_goal: Entity<TextareaState>,
     pub reason: Entity<InputState>,
     pub search: Entity<InputState>,
+    #[cfg(feature = "automation")]
     pub t3_link: Entity<InputState>,
     pub note: Entity<InputState>,
     pub context_url: Entity<InputState>,
@@ -254,7 +262,8 @@ pub struct CollabCore {
     pub pending_ops: Vec<Op>,
     pub(crate) t3: Arc<T3>,
     pub connection: Connection,
-    connect_cancel: Arc<AtomicBool>,
+    #[cfg(feature = "automation")]
+    pub connect_cancel: Arc<AtomicBool>,
     pub(crate) poll_wake: UnboundedSender<()>,
     watch_stop: Arc<AtomicBool>,
     watching: bool,
@@ -348,6 +357,7 @@ pub struct CollabCore {
     pub nav: crate::nav_ui::NavUi,
     pub skill: crate::skill::SkillUi,
     pub engine: crate::engine::EngineState,
+    pub run: crate::engine::EngineRun,
     /// The card whose thread fills the window.
     pub open_thread: Option<String>,
 }
@@ -374,6 +384,7 @@ impl CollabCore {
             edit_goal: textarea(window, cx, ""),
             reason: input(window, cx, "Optional"),
             search: input(window, cx, "Search by title"),
+            #[cfg(feature = "automation")]
             t3_link: input(window, cx, "Paste the link from T3 Code"),
             note: input(window, cx, "A short note"),
             context_url: input(window, cx, "https://..."),
@@ -408,6 +419,7 @@ impl CollabCore {
             &inputs.edit_title,
             &inputs.reason,
             &inputs.search,
+            #[cfg(feature = "automation")]
             &inputs.t3_link,
             &inputs.note,
             &inputs.context_url,
@@ -429,9 +441,9 @@ impl CollabCore {
             &inputs.q_decision,
             &inputs.paste_url,
         ] {
-            subs.push(cx.subscribe_in(state, window, |this: &mut Self, state, ev: &InputEvent, window, cx| {
+            subs.push(cx.subscribe_in(state, window, |this: &mut Self, state, ev: &InputEvent, _, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
-                    this.on_enter(state.entity_id(), window, cx);
+                    this.on_enter(state.entity_id(), cx);
                 }
                 cx.notify();
             }));
@@ -461,7 +473,14 @@ impl CollabCore {
                 }
             }
         }
-        let t3 = Arc::new(T3::new(cfg.t3_origin.clone(), cfg.data_dir.clone()));
+        let run = crate::engine::EngineRun::new(cfg.test_t3.is_none(), &cfg.data_dir);
+        let t3 = Arc::new(match &cfg.test_t3 {
+            Some(origin) => {
+                webview::set_origin(origin);
+                T3::new(origin.clone(), cfg.data_dir.clone(), None)
+            }
+            None => T3::new(String::new(), cfg.data_dir.join("engine"), run.cli.clone()),
+        });
         let (poll_wake, wake_rx) = futures::channel::mpsc::unbounded();
         let room_settings_custom = settings.custom_room_url.is_some();
         let mut app = CollabCore {
@@ -496,6 +515,7 @@ impl CollabCore {
             pending_ops: vec![],
             t3,
             connection: Connection::Checking,
+            #[cfg(feature = "automation")]
             connect_cancel: Arc::default(),
             poll_wake,
             watch_stop: Arc::default(),
@@ -583,6 +603,7 @@ impl CollabCore {
             nav: Default::default(),
             skill: Default::default(),
             engine: crate::engine::EngineState::Starting,
+            run,
             open_thread: None,
         };
         app.imp = crate::import::ImportUi::load(&app.cfg.data_dir);
@@ -595,10 +616,12 @@ impl CollabCore {
         {
             app.open_room(r, cx);
         }
+        app.start_engine(window, cx);
         // Prewarm the hidden web view only for an app that has connected before: an app that never connects keeps
         // no web view (teammates viewing summary cards never spawn WebKit). When a token is already saved, defer
         // prewarming past startup so signed-in startup stays fast.
-        if app.t3.has_connected_before() {
+        #[cfg(feature = "automation")]
+        if app.run.cli.is_none() && app.t3.has_connected_before() {
             if !app.t3.has_token() {
                 cx.defer_in(window, |s, window, cx| {
                     let _ = s.prewarm_web_view(window, cx);
@@ -999,7 +1022,7 @@ impl CollabCore {
         .detach();
     }
 
-    fn on_enter(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_enter(&mut self, id: EntityId, cx: &mut Context<Self>) {
         if id == self.inputs.name.entity_id() {
             self.submit_name(cx);
         } else if id == self.inputs.board.entity_id() {
@@ -1012,8 +1035,6 @@ impl CollabCore {
             && let Some(card) = self.selected.clone()
         {
             self.close_card(card, CloseAs::Dropped, cx);
-        } else if id == self.inputs.t3_link.entity_id() {
-            self.submit_link(window, cx);
         } else if id == self.inputs.note.entity_id() {
             self.send_ask(cx);
         } else if id == self.inputs.context_url.entity_id() || id == self.inputs.context_title.entity_id() {
@@ -1545,8 +1566,8 @@ impl CollabCore {
         self.send(Op::CardPatch { id: id.into(), patch }, cx);
     }
 
-    fn prewarm_web_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
-        let session = format!("{}/api/auth/session", self.cfg.t3_origin);
+    pub fn prewarm_web_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let session = format!("{}/api/auth/session", self.t3.origin());
         let view = self.web_view(window, cx)?;
         if !view.on_t3() {
             view.open(&session, &session);
@@ -1554,7 +1575,7 @@ impl CollabCore {
         Ok(())
     }
 
-    fn ensure_watching(&mut self) {
+    pub fn ensure_watching(&mut self) {
         if !self.watching && self.connection.connected() {
             self.watching = true;
             self.t3.watch_events(self.poll_wake.clone(), self.watch_stop.clone());
@@ -1567,13 +1588,13 @@ impl CollabCore {
         cx.spawn(async move |this, cx| {
             loop {
                 let job = this.update(cx, |s, _| {
-                    let bridge = s.bridge.take()?;
+                    let bridge = if s.engine == EngineState::Ready { s.bridge.take()? } else { return None };
                     let board = s.board.clone().filter(|_| s.live);
                     let status = if s.connection.connected() { T3Status::Connected } else { T3Status::NeedsAuth };
-                    Some((s.t3.clone(), bridge, board, s.my_id().to_string(), status, s.projects.is_empty()))
+                    Some((s.t3.clone(), bridge, board, s.my_id().to_string(), status, s.run.catalog_due(s.models.is_empty()), s.run.env.clone()))
                 });
                 let Ok(job) = job else { break };
-                if let Some((t3, mut bridge, board, me, mut status, need_projects)) = job {
+                if let Some((t3, mut bridge, board, me, mut status, need_projects, env)) = job {
                     // Shows Connected as soon as T3 Code answers, not after projects, threads and card facts load.
                     if status != T3Status::Connected {
                         status = cx.background_executor().spawn({
@@ -1606,7 +1627,7 @@ impl CollabCore {
                                     }
                                     result.threads = Some(bridge.list(&t3)?);
                                     if let Some(board) = &board {
-                                        result.patches = bridge.patches(&t3, board, &me)?;
+                                        result.patches = bridge.patches(&t3, board, &me, env.as_deref())?;
                                     }
                                     Ok(())
                                 })();
@@ -1640,7 +1661,7 @@ impl CollabCore {
     fn poll_done(&mut self, bridge: Bridge, r: PollResult, cx: &mut Context<Self>) {
         let (listed, list_ms, gone) = (r.threads.is_some(), bridge.list_ms, bridge.gone.clone());
         self.bridge = Some(bridge);
-        if !self.connection.connecting() {
+        if !self.connection.connecting() && self.engine == EngineState::Ready {
             self.connection = self.from_status(r.status);
             self.ensure_watching();
         }
@@ -1665,264 +1686,15 @@ impl CollabCore {
         cx.notify();
     }
 
-    fn from_status(&self, status: T3Status) -> Connection {
+    pub fn from_status(&self, status: T3Status) -> Connection {
         match status {
             T3Status::Connected => Connection::Connected { can_launch: self.t3.can_launch() },
+            // Our own engine: engine.rs watches it and says when it can't run.
+            _ if self.run.cli.is_some() => Connection::Checking,
             T3Status::NeedsAuth => Connection::Disconnected,
             T3Status::Offline(e) if e.starts_with("T3 Code answered") => Connection::Failed { reason: e },
             T3Status::Offline(_) => Connection::Failed { reason: NOT_RUNNING.into() },
         }
-    }
-
-    /// Ends any connect attempt in progress and starts a new one.
-    fn new_attempt(&mut self) -> Arc<AtomicBool> {
-        self.connect_cancel.store(true, Ordering::Relaxed);
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.connect_cancel = cancel.clone();
-        cancel
-    }
-
-    /// Connect, Reconnect: when the web view is still signed in to T3 Code this goes straight to T3 Code's approval
-    /// page; otherwise the connect screen asks for a link.
-    pub fn connect_t3(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.connection.connecting() {
-            return;
-        }
-        let cancel = self.new_attempt();
-        // The session page is enough for the probe: loading T3 Code's app here is slower, and its own routing (to a
-        // new draft) can land after, and replace, the approval page.
-        if let Err(e) = self.prewarm_web_view(window, cx) {
-            return self.toast(format!("Couldn't show T3 Code here: {e}"), cx);
-        }
-        // When returning with an existing client registration, start OAuth discovery + loopback bind in parallel
-        // with the web view's session probe so approval opens as soon as sign-in is confirmed.
-        let prefetched = self.t3.has_connected_before().then(|| {
-            let t3 = self.t3.clone();
-            cx.background_executor().spawn(async move { t3.begin_sign_in() })
-        });
-        self.connection = Connection::Pairing;
-        cx.notify();
-        self.await_sign_in(cancel, 0., false, prefetched, cx);
-    }
-
-    /// Opens a `/pair` URL for `code` in the existing web view and waits for sign-in to complete.
-    fn open_pair_code(&mut self, code: &str, cancel: Arc<AtomicBool>, cx: &mut Context<Self>) {
-        let origin = &self.cfg.t3_origin;
-        let since = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.);
-        // The query makes this a new page load even when the view is already on /pair (a change to the #fragment alone
-        // would not reload, and T3 Code reads the token when the page loads).
-        if let Some(view) = self.thread_view.as_mut() {
-            view.open(&format!("{origin}/pair?attempt={since}#token={code}"), &format!("{origin}/pair#token=(hidden)"));
-            self.connection = Connection::Pairing;
-            self.await_sign_in(cancel, since, true, None, cx);
-        }
-    }
-
-    /// The connect screen's Connect: takes the whole link or just its code and opens it in the web view, which signs
-    /// the web view in to T3 Code.
-    pub fn submit_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.connection, Connection::NeedsLink { .. }) {
-            return;
-        }
-        let text = self.inputs.t3_link.read(cx).value().trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        self.inputs.t3_link.update(cx, |s, cx| s.set_value("", window, cx));
-        let Some(code) = pairing_code(&text) else {
-            self.connection = Connection::NeedsLink { error: Some(LINK_EXPIRED.into()) };
-            return cx.notify();
-        };
-        let cancel = self.new_attempt();
-        if let Err(e) = self.web_view(window, cx) {
-            return self.toast(format!("Couldn't show T3 Code here: {e}"), cx);
-        }
-        self.open_pair_code(&code, cancel, cx);
-        cx.notify();
-    }
-
-    /// The web view is not signed in: asks T3 Code's own command for a pairing link and opens it, as a pasted one would
-    /// be. When that fails the connect screen asks for a pasted link instead.
-    fn pair_automatically(&mut self, cancel: Arc<AtomicBool>, cx: &mut Context<Self>) {
-        let origin = self.cfg.t3_origin.clone();
-        let created = cx.background_executor().spawn(async move { t3::create_pairing_link(&origin) });
-        cx.spawn(async move |this, cx| {
-            let code = created.await.as_deref().and_then(pairing_code);
-            this.update(cx, |s, cx| {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                match code {
-                    Some(code) if s.thread_view.is_some() => s.open_pair_code(&code, cancel, cx),
-                    _ => s.connection = Connection::NeedsLink { error: Some(NO_AUTO_LINK.into()) },
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Asks T3 Code's page in the web view whether it is signed in, until it is (then approval follows), it shows an
-    /// error (a used or expired link), or time runs out. Only pages that started loading after `since` count.
-    fn await_sign_in(&mut self, cancel: Arc<AtomicBool>, since: f64, pasted: bool, prefetched: Option<Task<Result<(String, SignIn), String>>>, cx: &mut Context<Self>) {
-        let origin = self.cfg.t3_origin.clone();
-        let t3 = self.t3.clone();
-        cx.spawn(async move |this, cx| {
-            let deadline = Instant::now() + Duration::from_secs(12);
-            let mut first = true;
-            let mut pair_doc: Option<f64> = None;
-            let outcome: Result<(), Option<String>> = loop {
-                if !std::mem::take(&mut first) {
-                    cx.background_executor().timer(Duration::from_millis(20)).await;
-                }
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let Ok(pending) = this.update(cx, |s, _| s.thread_view.as_ref().filter(|v| v.on_t3()).map(|v| v.probe())) else { return };
-                let probe = match pending {
-                    Some(p) => answer(p, cx).await.and_then(|text| serde_json::from_str::<Probe>(&text).ok()),
-                    None => None,
-                };
-                if let Some(p) = probe.filter(|p| p.origin == origin && p.since >= since) {
-                    let on_pair = p.path.starts_with("/pair") || p.nav_path.starts_with("/pair");
-                    if on_pair {
-                        pair_doc.get_or_insert(p.since);
-                    }
-                    // After /pair exchanges the token, T3 Code replaces history with "/" and calls
-                    // window.location.reload(). Wait until that reload has committed a non-/pair document so it
-                    // cannot cancel /connect-agent.
-                    let settled = !on_pair && (!pasted || pair_doc.is_none_or(|t| p.since > t));
-                    if p.signed_in && settled {
-                        break Ok(());
-                    }
-                    if !pasted && !p.signed_in {
-                        break Err(None);
-                    }
-                    if p.path.starts_with("/pair") && !p.alert.trim().is_empty() {
-                        break Err(Some(LINK_EXPIRED.into()));
-                    }
-                }
-                if Instant::now() > deadline {
-                    let reachable = cx.background_executor().spawn({
-                        let t3 = t3.clone();
-                        async move { t3.reachable() }
-                    });
-                    break Err(Some(if !reachable.await { NOT_RUNNING.into() } else if pasted { LINK_EXPIRED.into() } else { "T3 Code didn't answer. Try again.".into() }));
-                }
-            };
-            this.update(cx, |s, cx| {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                match outcome {
-                    Ok(()) => s.begin_approval(cancel, prefetched, cx),
-                    Err(None) => s.pair_automatically(cancel, cx),
-                    Err(error) => s.connection = Connection::NeedsLink { error },
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Opens T3 Code's approval page in the web view. The user picks what CollabCore may do and approves there; T3 Code
-    /// then redirects to the loopback address, where the sign-in picks up the code and trades it for a token.
-    fn begin_approval(&mut self, cancel: Arc<AtomicBool>, prefetched: Option<Task<Result<(String, SignIn), String>>>, cx: &mut Context<Self>) {
-        self.connection = Connection::AwaitingApproval;
-        let t3 = self.t3.clone();
-        let begin = prefetched.unwrap_or_else(|| {
-            let t3 = t3.clone();
-            cx.background_executor().spawn(async move { t3.begin_sign_in() })
-        });
-        cx.spawn(async move |this, cx| {
-            let sign_in = match begin.await {
-                Ok((url, sign_in)) => {
-                    let redirect = sign_in.redirect().to_string();
-                    let opened = this.update(cx, |s, _| {
-                        if cancel.load(Ordering::Relaxed) {
-                            return false;
-                        }
-                        webview::allow_redirect(Some(&redirect));
-                        if let Some(view) = s.thread_view.as_mut() {
-                            view.open(&url, &url);
-                        }
-                        true
-                    });
-                    if !matches!(opened, Ok(true)) {
-                        return;
-                    }
-                    sign_in
-                }
-                Err(e) => {
-                    this.update(cx, |s, cx| {
-                        if !cancel.load(Ordering::Relaxed) {
-                            s.connection = s.from_status(T3Status::Offline(e));
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                    return;
-                }
-            };
-            let result = cx
-                .background_executor()
-                .spawn({
-                    let cancel = cancel.clone();
-                    async move { t3.finish_sign_in(sign_in, &cancel).map(|_| t3.connect()) }
-                })
-                .await;
-            this.update(cx, |s, cx| {
-                webview::allow_redirect(None);
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                s.connection = match result {
-                    Ok(status) => s.from_status(status),
-                    Err(e) if e == "access_denied" => {
-                        s.toast("CollabCore wasn't approved. Connect again when you're ready.", cx);
-                        Connection::Disconnected
-                    }
-                    Err(e) => Connection::Failed { reason: format!("Couldn't connect T3 Code: {e}") },
-                };
-                s.ensure_watching();
-                let _ = s.poll_wake.unbounded_send(());
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Cancel on the connect screen or the rail: stops the attempt and leaves the web view's approval page.
-    pub fn cancel_connect(&mut self, cx: &mut Context<Self>) {
-        self.connect_cancel.store(true, Ordering::Relaxed);
-        webview::allow_redirect(None);
-        if let Some(view) = self.thread_view.as_mut() {
-            view.open("about:blank", "about:blank");
-        }
-        self.connection = Connection::Checking;
-        cx.notify();
-    }
-
-    /// Try again after T3 Code was unreachable.
-    pub fn retry_t3(&mut self, cx: &mut Context<Self>) {
-        self.connection = Connection::Checking;
-        cx.notify();
-        let t3 = self.t3.clone();
-        let task = cx.background_executor().spawn(async move { t3.connect() });
-        cx.spawn(async move |this, cx| {
-            let status = task.await;
-            this.update(cx, |s, cx| {
-                if s.connection == Connection::Checking {
-                    s.connection = s.from_status(status);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     pub fn copy_link(&mut self, cx: &mut Context<Self>) {
@@ -2694,7 +2466,7 @@ impl CollabCore {
         };
         match scope {
             ContextScope::Thread { card_id } => {
-                if let Some(t3_ref) = self.card(card_id).and_then(|c| c.t3) {
+                if let Some(t3_ref) = self.card(card_id).filter(|c| self.is_engine_thread(c)).and_then(|c| c.t3) {
                     return Some(AgentFetchPlan::CardThread { thread_id: t3_ref.thread_id });
                 }
                 if let Some(m) = self.model.as_ref() {
@@ -2711,6 +2483,7 @@ impl CollabCore {
                 if let Some(sel) = self.selected.as_deref()
                     && let Some(card) = self.card(sel)
                     && card.owner_id == self.my_id()
+                    && self.is_engine_thread(&card)
                     && let Some(t3_ref) = card.t3
                 {
                     return Some(AgentFetchPlan::CardThread { thread_id: t3_ref.thread_id });
@@ -3672,9 +3445,14 @@ impl CollabCore {
         }
     }
 
+    /// The board's project in the coding engine on this machine.
+    pub fn board_project_id(&self) -> Option<String> {
+        if self.run.cli.is_some() { self.chosen_project().map(|p| p.id) } else { self.board.as_ref()?.project.as_ref().map(|p| p.id.clone()) }
+    }
+
     /// My T3 Code threads that fit the board's project (all when the board has none).
     pub fn attachable_threads(&self) -> Vec<MyThread> {
-        let project = self.board.as_ref().and_then(|b| b.project.as_ref()).map(|p| p.id.clone());
+        let project = self.board_project_id();
         self.threads.iter().filter(|t| project.is_none() || t.project_id == project).cloned().collect()
     }
 
@@ -3729,11 +3507,24 @@ impl CollabCore {
     }
 
     pub fn launch(&mut self, cx: &mut Context<Self>) {
-        let Some(card) = self.selected.clone().and_then(|id| self.card(&id)) else { return };
-        let (Some(project), Some(model)) = (self.chosen_project(), self.chosen_model()) else { return };
+        if let Some(id) = self.selected.clone() {
+            self.launch_card(id, cx);
+        }
+    }
+
+    /// Starts the card's thread. A board with no code folder on this machine asks for it once, then goes on.
+    pub fn launch_card(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(card) = self.card(&id) else { return };
         if !self.drives(&card) || card.t3.is_some() || self.busy {
             return;
         }
+        let Some((model, options)) = self.launch_model(&card) else {
+            return self.toast(if self.connection.connected() { "No coding agent is ready. Sign in to Claude Code or Codex on this Mac." } else { "The coding engine is still starting" }, cx);
+        };
+        let Some(project) = self.chosen_project() else {
+            self.run.launch_next = Some(id);
+            return self.choose_project_folder(cx);
+        };
         let message = self
             .board
             .as_ref()
@@ -3745,7 +3536,7 @@ impl CollabCore {
         cx.notify();
         let t3 = self.t3.clone();
         let task = cx.background_executor().spawn(async move {
-            t3::launch(&t3, &card.id, &project.id, &card.title, &message, &model).map(|r| (card.id, r))
+            t3::launch(&t3, &card.id, &project.id, &card.title, &message, &model, options.as_ref()).map(|r| (card.id, r))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -3767,6 +3558,10 @@ impl CollabCore {
     }
 
     pub fn chosen_project(&self) -> Option<Project> {
+        if self.run.cli.is_some() {
+            let id = self.run.projects.get(&self.room.as_ref()?.id)?;
+            return self.projects.iter().find(|p| &p.id == id).cloned();
+        }
         if let Some(p) = self.board.as_ref().and_then(|b| b.project.as_ref()) {
             return Some(self.projects.iter().find(|x| x.id == p.id).cloned().unwrap_or(Project { id: p.id.clone(), name: p.title.clone() }));
         }
@@ -3775,8 +3570,17 @@ impl CollabCore {
     }
 
     pub fn chosen_model(&self) -> Option<Model> {
-        let picked = self.model.as_ref().filter(|m| self.models.contains(m));
-        picked.or(self.models.first()).cloned()
+        let card = self.selected.as_ref().and_then(|id| self.card(id));
+        self.picked_model().or_else(|| card.and_then(|c| Some(self.launch_model(&c)?.0))).or_else(|| self.models.first().cloned())
+    }
+
+    pub fn picked_model(&self) -> Option<Model> {
+        self.model.clone().filter(|m| self.models.contains(m))
+    }
+
+    /// The model a card starts on: the person's pick, else Auto (engine.rs).
+    fn launch_model(&self, card: &ThreadCard) -> Option<(Model, Option<Value>)> {
+        self.picked_model().map(|m| (m, None)).or_else(|| crate::engine::auto_model(card, self.board.as_ref()?, &self.models))
     }
 
     pub(crate) fn open_external(&mut self, url: &str, cx: &mut Context<Self>) {
@@ -3803,9 +3607,9 @@ impl CollabCore {
     /// The T3 Code web page for the selected card, when it is my card with a thread: that card's panel embeds it.
     /// Teammates' threads live on their machines, so their cards keep the summary panel.
     pub fn thread_page(&self) -> Option<String> {
-        let card = self.selected.as_ref().and_then(|id| self.card(id)).filter(|c| c.owner_id == self.my_id())?;
+        let card = self.selected.as_ref().and_then(|id| self.card(id)).filter(|c| c.owner_id == self.my_id() && self.is_engine_thread(c))?;
         let t3 = card.t3?;
-        Some(format!("{}/{}/{}", self.cfg.t3_origin, t3.environment_id, t3.thread_id))
+        Some(format!("{}/{}/{}", self.t3.origin(), t3.environment_id, t3.thread_id))
     }
 
     /// The side panel takes the right of the window, so bring a newly selected card into the canvas left of it
@@ -4010,8 +3814,11 @@ impl CollabCore {
             "t3": match &self.connection {
                 Connection::Checking => "checking".to_string(),
                 Connection::Disconnected => "needs-auth".into(),
+                #[cfg(feature = "automation")]
                 Connection::NeedsLink { .. } => "needs-link".into(),
+                #[cfg(feature = "automation")]
                 Connection::Pairing => "pairing".into(),
+                #[cfg(feature = "automation")]
                 Connection::AwaitingApproval => "awaiting-approval".into(),
                 Connection::Connected { can_launch: true } => "connected".into(),
                 Connection::Connected { can_launch: false } => "connected-read-only".into(),
@@ -4023,7 +3830,7 @@ impl CollabCore {
             "clipboard": if std::env::var_os("COLLABCORE_NO_CLIPBOARD").is_some() { self.last_copied.clone() } else { cx.read_from_clipboard().and_then(|c| c.text()) }, "threads": self.threads.len(), "models": self.models.len(),
             "projects": self.projects.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), "zoom": self.zoom, "pan": [self.pan.x, self.pan.y],
             "canvas": [f32::from(canvas.origin.x), f32::from(canvas.origin.y), f32::from(canvas.size.width), f32::from(canvas.size.height)],
-            "connectError": match &self.connection { Connection::NeedsLink { error } => error.clone(), _ => None },
+            "engine": self.engine_json(),
             "webview": self.thread_view.as_ref().map(|v| v.state()),
             "modelKeys": self.models.iter().map(|m| format!("{}/{}", m.instance_id, m.model)).collect::<Vec<_>>(),
             "chosenProject": self.chosen_project().map(|p| p.name), "chosenModel": self.chosen_model().map(|m| format!("{}/{}", m.instance_id, m.model)),
@@ -4077,6 +3884,8 @@ impl CollabCore {
                     None => self.projects.iter().map(|p| p.name.clone()).collect(),
                 }),
             );
+            #[cfg(feature = "automation")]
+            obj.insert("connectError".into(), json!(match &self.connection { Connection::NeedsLink { error } => error.clone(), _ => None }));
             obj.insert("attachThreads".into(), json!(self.attachable_threads().len()));
             // Thread counts per T3 Code project name: all of my threads, and the ones Attach offers.
             let per_project = |threads: &[MyThread]| {
@@ -4281,15 +4090,6 @@ pub fn notice_label(kind: NoticeKind) -> &'static str {
     }
 }
 
-/// The pairing code from a link T3 Code made (`…/pair#token=CODE`), or the code on its own.
-fn pairing_code(text: &str) -> Option<String> {
-    let code = match text.split_once("token=") {
-        Some((_, rest)) => rest.split(['&', '#']).next().unwrap_or_default(),
-        None => text,
-    };
-    (!code.is_empty() && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then(|| code.to_string())
-}
-
 impl Drop for CollabCore {
     fn drop(&mut self) {
         self.watch_stop.store(true, Ordering::Relaxed);
@@ -4297,7 +4097,7 @@ impl Drop for CollabCore {
 }
 
 /// Waits up to 5 s for a JavaScript result from the web view.
-async fn answer(pending: Pending, cx: &mut AsyncApp) -> Option<String> {
+pub async fn answer(pending: Pending, cx: &mut AsyncApp) -> Option<String> {
     for _ in 0..1000 {
         if let Some(text) = pending.lock().unwrap().take() {
             return Some(text);

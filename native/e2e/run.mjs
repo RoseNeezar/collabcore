@@ -80,7 +80,7 @@ class App {
   start() {
     this.log = createWriteStream(path.join(this.data, "..", `${this.name}.log`), { flags: "a" });
     this.proc = spawn(this.bin ?? BIN, [], {
-      env: { ...process.env, COLLABCORE_AGENT_HOME: path.join(this.data, "agent-home"), ...this.env, COLLABCORE_DATA: this.data, COLLABCORE_AUTOMATION: "1", COLLABCORE_NO_OPEN_URL: "1", COLLABCORE_NO_CLIPBOARD: "1" },
+      env: { ...process.env, T3_ORIGIN, COLLABCORE_AGENT_HOME: path.join(this.data, "agent-home"), ...this.env, COLLABCORE_DATA: this.data, COLLABCORE_AUTOMATION: "1", COLLABCORE_NO_OPEN_URL: "1", COLLABCORE_NO_CLIPBOARD: "1" },
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.proc.stderr.pipe(this.log);
@@ -6195,12 +6195,150 @@ try {
     check(archivedErr === "ok", `demo: all ${all.length} helper threads are archived (${archivedErr}); the two card threads are archived at the end`);
   }
 
+  // ---- engine: a person with nothing else installed. The app starts its own engine, signs itself in, asks once for the
+  // code folder and runs a real thread; the engine outlives the window, comes back after a crash and serves two windows.
+  // COLLABCORE_ENGINE names an engine; without it, the one engine.lock names is used. ----
+  if (runs("engine")) {
+    console.log("scenario engine: first launch, a real thread, relaunch, crash, a missing engine");
+    const bin = process.env.COLLABCORE_ENGINE || path.join(execFileSync(path.join(NATIVE, "engine.sh"), { encoding: "utf8" }).trim(), "collabcore-engine");
+    const data = path.join(tmp, "engine-data");
+    const code = path.join(tmp, "engine-code");
+    extraDirs.push(data);
+    mkdirSync(data);
+    mkdirSync(code);
+    writeFileSync(path.join(code, "README.md"), "# Engine check\n");
+    const env = { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_ENGINE: bin, T3_ORIGIN: undefined };
+    const shots = process.env.ENGINE_SHOTS_DIR;
+    const snap = async (app, name) => shots && (await app.snapTo(shots, name, true));
+    const open = (name, extra = {}) => {
+      const app = new App(name, data, { ...env, ...extra });
+      apps.push(app);
+      app.start();
+      return app;
+    };
+    const alive = (pid) => {
+      try {
+        return execFileSync("/bin/ps", ["-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf8" }).includes(" serve --host 127.0.0.1");
+      } catch {
+        return false;
+      }
+    };
+    const enginesHere = () => execFileSync("/bin/ps", ["-axww", "-o", "pid=,command="], { encoding: "utf8" }).split("\n").filter((l) => l.includes(`${bin} serve --host 127.0.0.1`)).map((l) => parseInt(l, 10));
+    const before = new Set(enginesHere());
+    const mine = () => enginesHere().filter((p) => !before.has(p));
+    try {
+      let t = Date.now();
+      let E = open("Eng1");
+      let e = await E.until((s) => s.screen === "name", 20000, "first run");
+      check(e.engine.own && e.engine.state === "starting", "engine: the first screen is there while the engine starts");
+      const twin = open("Eng1twin");
+      await E.type("in-name", "Ava");
+      await E.click("continue");
+      await E.type("in-board", `Engine board ${TAG}`);
+      await E.click("create-board");
+      e = await E.until((s) => s.screen === "board" && s.live, 20000, "board open");
+      check(true, `engine: the board is usable ${((Date.now() - t) / 1000).toFixed(1)} s after launch (engine ${e.engine.state})`);
+      await snap(E, "engine-starting.png");
+      e = await E.until((s) => s.engine.state !== "starting", 240000, "engine ready");
+      check(e.engine.state === "ready" && e.t3 === "connected", `engine: ready ${((Date.now() - t) / 1000).toFixed(1)} s after the first launch, with no click (${e.engine.reason ?? "ok"})`);
+      const other = await twin.until((s) => s.engine.state !== "starting", 240000, "engine ready in the second window");
+      check(other.engine.pid === e.engine.pid && mine().length === 1, `engine: a second window started at the same time shares the one engine (pid ${e.engine.pid})`);
+      await twin.stop();
+      check(alive(e.engine.pid), "engine: closing one window leaves it running");
+      check(e.engine.registered, "engine: threads can read the board without a button");
+      e = await E.until((s) => s.engine.web !== "Busy", 60000, "web view signed in");
+      check(e.engine.web === "Done", "engine: the web view is signed in");
+      const settings = JSON.parse(readFileSync(path.join(data, "engine/userdata/settings.json"), "utf8"));
+      check(settings.providerInstances.claudeAgent.config.launchArgs === "--chrome", "engine: Claude starts with --chrome");
+
+      e = await E.until((s) => s.modelKeys.includes(MODEL), 90000, "Claude's models");
+      await E.click("new-thread");
+      await E.type("in-title", CHILD);
+      await E.type("in-goal", CHILD_GOAL);
+      await E.click("dlg-add");
+      e = await E.until((s) => E.card(s, CHILD) && s.selected === E.card(s, CHILD).id, 15000, "card added and selected");
+      const newest = (word) => e.modelKeys.filter((k) => k.startsWith(`claudeAgent/claude-${word}-`)).sort((a, b) => a.localeCompare(b, "en", { numeric: true })).at(-1);
+      check(e.chosenModel === newest("opus"), `engine: Auto takes the newest strong model for an open question (${e.chosenModel})`);
+      await E.click("pick-model");
+      await E.click(`model-opt-${e.modelKeys.indexOf(MODEL)}`);
+      await snap(E, "engine-launch.png");
+      await E.click("launch");
+      e = await E.until((s) => s.engine.folderAsked, 10000, "the app asks for the code folder");
+      check(!E.card(e, CHILD).threadId, "engine: the first thread of a board asks for its code folder");
+      await E.cmd(`folder ${code}`);
+      e = await E.until((s) => E.card(s, CHILD).threadId || s.toast, 60000, "thread started after the folder");
+      check(E.card(e, CHILD).threadId, `engine: with the folder chosen the thread starts by itself (${e.toast ?? "ok"})`);
+      check(E.card(e, CHILD).link.includes(e.engine.env) && !(await E.exists("open-in-t3")), "engine: the card links to this engine, with no way out to T3 Code");
+      const page = () => `${e.engine.origin}/${e.engine.env}/${E.card(e, CHILD).threadId}`;
+      e = await E.until((s) => s.webview?.shown && s.webview.current === `${s.engine.origin}/${s.engine.env}/${E.card(s, CHILD).threadId}`, 30000, "thread page shown");
+      e = await E.until((s) => /\bOK\b/.test(E.card(s, CHILD).latest ?? ""), 180000, "the thread's answer");
+      check(true, `engine: a real thread answered "${E.card(e, CHILD).latest}" and its page is open (${page()})`);
+      const shows = (what) =>
+        waitFor(async () => {
+          const { text } = await E.cmd("web-text");
+          return text?.includes(CHILD_GOAL) && /\nOK\n/.test(text) && text;
+        }, 30000, what).catch(async (err) => {
+          throw new Error(`${err.message}: ${JSON.stringify(await E.cmd("web-text"))}`);
+        });
+      const text = await shows("the chat on the thread page").catch(async (err) => {
+        await snap(E, "engine-thread-blank.png");
+        throw err;
+      });
+      check(true, `engine: the thread page shows the chat (${text.length} characters)`);
+      await snap(E, "engine-thread.png");
+      check(!text.includes("[hidden]"), "engine: the page is live, not paused behind other windows");
+      const written = [path.join(data, "engine/engine.log"), path.join(tmp, "Eng1.log")].map((f) => readFileSync(f, "utf8")).join("\n");
+      check(!/#token=(?!\(hidden\))|pairingUrl|Bearer /.test(written) && !written.includes(JSON.parse(readFileSync(path.join(data, "engine/auth.json"), "utf8")).tokens.access_token), "engine: no pairing link or token in the logs");
+
+      const { pid } = e.engine;
+      await E.stop();
+      await sleep(1000);
+      check(alive(pid), "engine: it keeps running when the window closes");
+      t = Date.now();
+      E = open("Eng2");
+      e = await E.until((s) => s.engine.state === "ready", 60000, "relaunch ready");
+      check(e.engine.pid === pid, `engine: a relaunch is ready after ${((Date.now() - t) / 1000).toFixed(1)} s on the same engine`);
+      e = await E.until((s) => s.live && E.card(s, CHILD), 20000, "board after relaunch");
+      await E.click(`card-${E.card(e, CHILD).id}`);
+      e = await E.until((s) => s.webview?.shown && s.webview.current === `${s.engine.origin}/${s.engine.env}/${E.card(s, CHILD).threadId}`, 60000, "thread page after relaunch");
+      await shows("the chat after a relaunch");
+      check(true, "engine: the thread opens again without a sign-in");
+
+      process.kill(pid, "SIGKILL");
+      e = await E.until((s) => s.engine.pid !== pid && s.engine.state === "ready", 120000, "engine back after a crash");
+      check(alive(e.engine.pid) && mine().length === 1, "engine: a killed engine is back by itself");
+      e = await E.until((s) => s.t3 === "connected" && s.webview?.shown, 60000, "thread page after the crash");
+      await shows("the chat after the crash");
+      check(true, "engine: the thread page is back too");
+      await E.stop();
+
+      const dataX = path.join(tmp, "engine-missing");
+      extraDirs.push(dataX);
+      mkdirSync(dataX);
+      const X = new App("EngX", dataX, { ...env, COLLABCORE_ENGINE: path.join(tmp, "no-such-engine") });
+      apps.push(X);
+      X.start();
+      e = await X.until((s) => s.engine.state === "failed", 15000, "a missing engine fails");
+      check(e.engine.reason === "The coding engine is missing from this copy of CollabCore. Install CollabCore again.", `engine: a missing engine says "${e.engine.reason}"`);
+      await snap(X, "engine-missing.png");
+      await X.stop();
+    } finally {
+      for (const p of mine()) {
+        try {
+          process.kill(-p, "SIGTERM");
+        } catch {}
+      }
+      await waitFor(() => mine().length === 0, 20000, "the test's engine stopped").catch((err) => console.log(err.message));
+    }
+  }
+
   // ---- update: an installed .app finds a newer release, replaces its own bundle on disk and relaunches from it ----
-  if (runs("update")) {
+  // Once with the engine the installed app has (only the small download is taken), once with another engine.
+  for (const same of runs("update") ? [true, false] : []) {
     const root = mkdtempSync(path.join(os.tmpdir(), "cc-update-"));
     const shots = process.env.UPDATE_SHOTS_DIR;
     // A bundle around this run's automation binary; only Info.plist carries the version under test.
-    const makeBundle = (dir, version) => {
+    const makeBundle = (dir, version, engine) => {
       const app = path.join(dir, "CollabCore.app");
       mkdirSync(path.join(app, "Contents/MacOS"), { recursive: true });
       execFileSync("/bin/cp", [BIN, path.join(app, "Contents/MacOS/CollabCore")]);
@@ -6218,24 +6356,39 @@ try {
 </dict></plist>
 `,
       );
+      mkdirSync(path.join(app, "Contents/Resources/engine"), { recursive: true });
+      writeFileSync(path.join(app, "Contents/Resources/engine/marker"), engine);
+      writeFileSync(path.join(app, "Contents/Resources/engine.lock"), `version=${engine}\n`);
       execFileSync("codesign", ["--force", "--sign", "-", app]);
       return app;
     };
     const plistVersion = (app) => execFileSync("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", path.join(app, "Contents/Info.plist")], { encoding: "utf8" }).trim();
-    const installed = makeBundle(path.join(root, "Applications"), "0.0.1");
+    const installed = makeBundle(path.join(root, "Applications"), "0.0.1", "one");
     const exe = path.join(installed, "Contents/MacOS/CollabCore");
-    const released = makeBundle(path.join(root, "release"), "9.9.9");
+    const released = makeBundle(path.join(root, "release"), "9.9.9", same ? "one" : "two");
     const zip = path.join(root, "CollabCore-arm64.zip");
     execFileSync("ditto", ["-c", "-k", "--keepParent", released, zip]);
+    const lock = readFileSync(path.join(released, "Contents/Resources/engine.lock"));
+    const lightZip = path.join(root, "CollabCore-arm64-no-engine.zip");
+    rmSync(path.join(released, "Contents/Resources/engine"), { recursive: true });
+    execFileSync("ditto", ["-c", "-k", "--keepParent", released, lightZip]);
+    const marker = path.join(installed, "Contents/Resources/engine/marker");
+    const inode = statSync(marker).ino;
+    const taken = [];
     const agents = [];
     const server = http.createServer((req, res) => {
       agents.push(req.headers["user-agent"]);
       const port = server.address().port;
+      taken.push(req.url);
       if (req.url === "/latest") {
         res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify({ tag_name: "v9.9.9", assets: [{ name: "CollabCore-arm64.zip", browser_download_url: `http://127.0.0.1:${port}/CollabCore-arm64.zip` }] }));
+        res.end(JSON.stringify({ tag_name: "v9.9.9", assets: ["CollabCore-arm64.zip", "CollabCore-arm64-no-engine.zip", "engine.lock"].map((name) => ({ name, browser_download_url: `http://127.0.0.1:${port}/${name}` })) }));
       } else if (req.url === "/CollabCore-arm64.zip") {
         res.end(readFileSync(zip));
+      } else if (req.url === "/CollabCore-arm64-no-engine.zip") {
+        res.end(readFileSync(lightZip));
+      } else if (req.url === "/engine.lock") {
+        res.end(lock);
       } else {
         res.statusCode = 404;
         res.end();
@@ -6251,7 +6404,7 @@ try {
     };
     let fresh = [];
     try {
-      const dataU = path.join(tmp, "pupdate");
+      const dataU = path.join(tmp, same ? "pupdate" : "pupdate2");
       mkdirSync(dataU, { recursive: true });
       const U = new App("Upd", dataU, { COLLABCORE_ROOM_URL: roomUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}`, COLLABCORE_UPDATE_URL: `http://127.0.0.1:${server.address().port}/latest` });
       U.bin = exe;
@@ -6267,6 +6420,10 @@ try {
       await Promise.race([U.exited, sleep(60000)]);
       check(U.proc.exitCode !== null || U.proc.signalCode !== null, "update: the old process quits after the swap");
       check(plistVersion(installed) === "9.9.9", "update: the bundle on disk is now 9.9.9");
+      const full = taken.includes("/CollabCore-arm64.zip");
+      check(full !== same && readFileSync(marker, "utf8") === (same ? "one" : "two") && (statSync(marker).ino === inode) === same, `update: ${same ? "the same engine stays in place and only the small zip is downloaded" : "another engine comes with the full zip"}`);
+      execFileSync("codesign", ["--verify", "--strict", installed]);
+      check(true, "update: the new bundle's signature is good");
       check(!readdirSync(path.dirname(installed)).some((f) => f.startsWith(".CollabCore-update-")), "update: the staging folder is cleaned up");
       fresh = await waitFor(() => {
         const p = pidsOf().filter((p) => p !== oldPid);

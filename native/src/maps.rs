@@ -1044,7 +1044,7 @@ impl CollabCore {
         let target = AgentTarget {
             provider_instance_id: model.instance_id.clone(),
             model: model.model.clone(),
-            project_id: self.board.as_ref().and_then(|b| b.project.as_ref()).map(|p| p.id.clone()),
+            project_id: self.board_project_id(),
             display_name: t3::agent_display_name(&model.instance_id),
             ..Default::default()
         };

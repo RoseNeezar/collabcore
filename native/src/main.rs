@@ -2,6 +2,8 @@ mod app;
 #[cfg(feature = "automation")]
 mod automation;
 mod board;
+#[cfg(feature = "automation")]
+mod connect;
 mod context_adapter;
 mod context_flow;
 mod email;
@@ -39,7 +41,7 @@ fn main() {
     let cfg = app::Config {
         data_dir: store::data_dir(),
         room_url: env("COLLABCORE_ROOM_URL", "https://collabcore-room.rforlyffe.workers.dev"),
-        t3_origin: env("T3_ORIGIN", "http://127.0.0.1:3773"),
+        test_t3: cfg!(feature = "automation").then(|| std::env::var("T3_ORIGIN").ok()).flatten().map(|o| o.trim_end_matches('/').to_string()),
     };
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);

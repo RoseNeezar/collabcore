@@ -28,6 +28,7 @@ pub fn start(window: AnyWindowHandle, app: Entity<CollabCore>, cx: &mut App) {
         while let Some(line) = rx.next().await {
             let trimmed = line.trim();
             let reply = match trimmed.strip_prefix("web-find ") {
+                _ if trimmed == "web-text" => web_text(&app, cx).await,
                 Some(text) => web_find(text, &app, cx).await,
                 None => {
                     let (reply, flush) = cx.update(|cx| run(trimmed, window, &app, cx));
@@ -70,6 +71,13 @@ async fn web_find(text: &str, app: &Entity<CollabCore>, cx: &mut AsyncApp) -> Va
         cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
     }
     json!({"ok": false, "error": "the page didn't answer"})
+}
+
+/// The text the page in the web view shows.
+async fn web_text(app: &Entity<CollabCore>, cx: &mut AsyncApp) -> Value {
+    let Some(pending) = cx.update(|cx| app.read(cx).thread_view.as_ref().map(|v| v.eval("return document.body.innerText + (document.hidden ? '\\n[hidden]' : '')"))) else { return json!({"ok": false, "error": "no web view"}) };
+    let text = crate::app::answer(pending, cx).await;
+    json!({"ok": text.is_some(), "text": text})
 }
 
 fn id(name: &str) -> ElementId {
@@ -138,6 +146,12 @@ fn run(line: &str, window: AnyWindowHandle, app: &Entity<CollabCore>, cx: &mut A
                     Ok(id) => json!({"ok": true, "id": id}),
                     Err(error) => json!({"ok": false, "error": error}),
                 }
+            }
+            // folder <path>: the same as choosing that code folder in the native picker, which can't be driven.
+            "folder" => {
+                let path = std::path::PathBuf::from(arg.trim());
+                app.update(cx, |s, cx| s.use_project_folder(path, cx));
+                json!({"ok": true})
             }
             // add-screen <path>: the same as dropping a screen image on the Screens view.
             "add-screen" => {
