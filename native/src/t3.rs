@@ -929,6 +929,17 @@ fn is_small(m: &Model) -> bool {
     SMALL_MODEL_WORDS.iter().any(|w| name.contains(w))
 }
 
+/// The version in a model id, for comparing: "claude-sonnet-5-10" -> [5, 10]. A date suffix is not a version.
+pub fn version(id: &str) -> Vec<u32> {
+    id.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).filter(|n| *n < 1000).collect()
+}
+
+/// The newest model of a family ("sonnet", "opus", "haiku") by version, not by list order.
+pub fn newest<'a>(models: impl IntoIterator<Item = &'a Model>, family: &str) -> Option<&'a Model> {
+    let of = |m: &Model| [version(&m.model), version(&m.label)].into_iter().max().unwrap_or_default();
+    models.into_iter().filter(|m| m.model.to_lowercase().contains(family)).max_by_key(|m| of(m))
+}
+
 /// The model ladder for helper jobs, inside the provider the user picked: a small model at its highest effort,
 /// then a medium model at medium effort, then the same at high effort. Steps the catalog can't offer drop out.
 pub fn ladder(models: &[Model], from: &AgentTarget) -> Vec<AgentTarget> {
@@ -941,13 +952,12 @@ pub fn ladder(models: &[Model], from: &AgentTarget) -> Vec<AgentTarget> {
         label: m.short_label(),
         options,
     };
-    let small = same.iter().filter(|m| is_small(m)).max_by(|a, b| a.model.cmp(&b.model));
-    let medium = same
-        .iter()
-        .filter(|m| m.model.contains("sonnet"))
-        .max_by(|a, b| a.model.cmp(&b.model))
-        .or_else(|| same.iter().find(|m| m.model == from.model && !is_small(m)))
-        .or_else(|| same.iter().find(|m| !is_small(m)));
+    let all = || same.iter().copied();
+    let small = newest(all(), "haiku").or_else(|| all().filter(|m| is_small(m)).max_by_key(|m| version(&m.model)));
+    let medium = newest(all(), "sonnet")
+        .or_else(|| newest(all(), "opus"))
+        .or_else(|| all().find(|m| m.model == from.model && !is_small(m)))
+        .or_else(|| all().find(|m| !is_small(m)));
     let mut out = Vec::new();
     if let Some(m) = small {
         out.push(rung(m, m.top_effort_option()));

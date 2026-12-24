@@ -2,6 +2,7 @@ mod app;
 #[cfg(feature = "automation")]
 mod automation;
 mod board;
+mod chrome;
 mod context_adapter;
 mod context_flow;
 mod email;

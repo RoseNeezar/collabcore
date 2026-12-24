@@ -176,19 +176,17 @@ pub(crate) fn cut(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()
 }
 
-/// The model this account offers that is likely cheapest: small model families first, then the first one.
+/// The model this account offers that is likely cheapest: small model families first (the newest Haiku), then the first one.
 pub fn cheapest(models: &[Model]) -> Option<Model> {
     let rank = |m: &Model| {
         let id = m.model.to_ascii_lowercase();
-        if id.contains("haiku") {
+        if ["mini", "nano", "flash", "lite", "luna", "hydrogen", "small"].iter().any(|k| id.contains(k)) {
             0
-        } else if ["mini", "nano", "flash", "lite", "luna", "hydrogen", "small"].iter().any(|k| id.contains(k)) {
-            1
         } else {
-            2
+            1
         }
     };
-    models.iter().min_by_key(|m| rank(m)).cloned()
+    t3::newest(models, "haiku").or_else(|| models.iter().min_by_key(|m| rank(m))).cloned()
 }
 
 /// Cache key of a page's raw copy in `context-cache`.
@@ -1028,7 +1026,7 @@ impl CollabCore {
         self.start_ingest(map_id, url, source, Some(map), model, cx);
     }
 
-    fn start_ingest(&mut self, map_id: String, url: String, source: MapSource, existing: Option<ContextMap>, model: Model, cx: &mut Context<Self>) {
+    pub(crate) fn start_ingest(&mut self, map_id: String, url: String, source: MapSource, existing: Option<ContextMap>, model: Model, cx: &mut Context<Self>) {
         let adapter = match source {
             MapSource::Notion => Some(adapter_for(ContextSource::Notion)),
             MapSource::Gdoc => Some(adapter_for(ContextSource::GoogleDrive)),
@@ -1083,8 +1081,12 @@ impl CollabCore {
                 match res {
                     Err((e, _)) => {
                         s.maps.errors.insert(map_id.clone(), e.plain());
+                        s.paste_map_done(&map_id, Some(&e), cx);
                     }
-                    Ok(r) => s.send_map_result(&map_id, &url, source, existing.is_none(), r, cx),
+                    Ok(r) => {
+                        s.send_map_result(&map_id, &url, source, existing.is_none(), r, cx);
+                        s.paste_map_done(&map_id, None, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1261,6 +1263,10 @@ impl CollabCore {
             let mut d = p.data.lock().unwrap();
             d.board = self.board.clone();
             d.transport = self.transport.clone();
+            d.me = self.my_id().to_string();
+            d.online = if self.live { self.online.clone() } else { vec![] };
+            d.hashes = self.fetched_hashes.clone();
+            d.files = self.local_files.clone();
         }
     }
 

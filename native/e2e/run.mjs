@@ -80,7 +80,8 @@ class App {
   start() {
     this.log = createWriteStream(path.join(this.data, "..", `${this.name}.log`), { flags: "a" });
     this.proc = spawn(this.bin ?? BIN, [], {
-      env: { ...process.env, COLLABCORE_AGENT_HOME: path.join(this.data, "agent-home"), ...this.env, COLLABCORE_DATA: this.data, COLLABCORE_AUTOMATION: "1", COLLABCORE_NO_OPEN_URL: "1", COLLABCORE_NO_CLIPBOARD: "1" },
+      // No test reads the person's real Chrome: without a stand-in there is no agent app to do it.
+      env: { ...process.env, COLLABCORE_AGENT_HOME: path.join(this.data, "agent-home"), COLLABCORE_CLAUDE: "/nonexistent", COLLABCORE_CODEX: "/nonexistent", COLLABCORE_OPEN: "/usr/bin/true", ...this.env, COLLABCORE_DATA: this.data, COLLABCORE_AUTOMATION: "1", COLLABCORE_NO_OPEN_URL: "1", COLLABCORE_NO_CLIPBOARD: "1" },
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.proc.stderr.pipe(this.log);
@@ -5618,10 +5619,10 @@ try {
     }
   }
 
-  // ---- Scenario 22 (Paste a link on the map): CollabCore tells the source from the link and reads it the cheapest
-  // way that works: the app's own Notion connection; the agent's connector (climbing the model ladder only when the
-  // reply read nothing, never on a sign-in problem); one plain GET for a public page (no model); a sign-in when it can
-  // sign in itself; and last, after a yes, the one page from Chrome (a stand-in osascript here, never the real Chrome).
+  // ---- Scenario 22 (Paste a link on the map): CollabCore tells the source from the link and reads it the first way that
+  // works, with no question: the app's own Notion connection; one plain GET for a public page (no model); the agent's
+  // connector (climbing the model ladder only when the reply read nothing); then Claude in Chrome (a stand-in `claude`
+  // here, never the real Chrome). A Figma design goes to the screen map. ----
   if (runs(22)) {
     console.log("scenario 22: paste a link on the map");
     const shots22 = process.env.PASTE_SHOTS_DIR;
@@ -5631,20 +5632,22 @@ try {
       models: [
         { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", options: [effort] },
         { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", options: [effort] },
+        { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", options: [effort] },
       ],
     });
-    const connectorRan = [{ type: "dynamic_tool", status: "completed", text: JSON.stringify({ toolName: "mcp__figma__get_design_context" }) }];
-    // The helper's reply depends on the link and the model: Notion has no connector in this agent; the Figma "ladder"
-    // file reads nothing on the small model and reads on the medium one; the Figma "auth" file needs a sign-in.
+    const connectorRan = [{ type: "dynamic_tool", status: "completed", text: JSON.stringify({ toolName: "mcp__google_drive__read_file" }) }];
+    // The helper's reply depends on the link and the model: no Notion and no Figma connector in this agent; the Drive
+    // "ladder" file reads nothing on the small model and reads on the medium one; the Drive "auth" file needs a sign-in.
     t322.control.agent = ({ message, modelSelection }) => {
       const small = modelSelection.model.includes("haiku");
       if (message.includes("notion.so")) return { output: { status: "no_connector", connectorName: "Notion" } };
-      if (message.includes("/design/LADDER")) {
+      if (message.includes("figma.com")) return { output: { status: "no_connector", connectorName: "Figma" } };
+      if (message.includes("/d/LADDER")) {
         return small
           ? { output: { status: "ok", title: "Ladder file", text: "" }, activity: connectorRan }
-          : { output: { status: "ok", title: "Ladder file", docKind: "design", text: "FIGMA_LADDER_TEXT the quote screen has three states.", connectorName: "Figma" }, activity: connectorRan };
+          : { output: { status: "ok", title: "Ladder file", docKind: "doc", text: "DRIVE_LADDER_TEXT the quote screen has three states.", connectorName: "Google Drive" }, activity: connectorRan };
       }
-      if (message.includes("/design/AUTH")) return { output: { status: "auth_required", connectorName: "Figma", reason: "Sign in to Figma" } };
+      if (message.includes("/d/AUTH")) return { output: { status: "auth_required", connectorName: "Google Drive", reason: "Sign in to Google Drive" } };
       return { output: { status: "error", reason: "unexpected link" } };
     };
     const launches = () => t322.control.calls.filter((c) => c.name === "t3_thread_launch");
@@ -5659,14 +5662,39 @@ try {
     });
     await new Promise((r) => pages22.listen(0, "127.0.0.1", r));
     const pagesOrigin = `http://127.0.0.1:${pages22.address().port}`;
-    // The stand-in osascript records its arguments and prints "title\ntext", or fails the way macOS does when Automation is off.
-    const osaLog = path.join(tmp, "p22-osascript.log");
-    const osa = path.join(tmp, "p22-osascript");
+    // The stand-in `claude` records its arguments and prints the stream-json that Claude in Chrome gives.
+    const chromeLog = path.join(tmp, "p22-claude.log");
+    const signedIn = path.join(tmp, "p22-signed-in");
+    const fakeClaude = path.join(tmp, "p22-claude");
     writeFileSync(
-      osa,
-      `#!${process.execPath}\nconst fs = require("fs");\nconst args = process.argv.slice(2);\nfs.appendFileSync(${JSON.stringify(osaLog)}, JSON.stringify(args) + "\\n");\nconst url = args[args.length - 1];\nif (url.includes("denied")) { process.stderr.write("execution error: Not authorized to send Apple events to Google Chrome. (-1743)\\n"); process.exit(1); }\nprocess.stdout.write("Private design doc\\nCHROME_PAGE_TEXT_UNIQUE signed-in content of the page\\n");\n`,
+      fakeClaude,
+      `#!${process.execPath}
+const fs = require("fs");
+const url = process.env.COLLABCORE_PAGE;
+fs.appendFileSync(${JSON.stringify(chromeLog)}, JSON.stringify({ url, args: process.argv.slice(2) }) + "\\n");
+const say = (v) => process.stdout.write(JSON.stringify(v) + "\\n");
+let n = 0;
+const tool = (name, input, content, is_error = false) => {
+  const id = "t" + ++n;
+  say({ type: "assistant", message: { content: [{ type: "tool_use", id, name: "mcp__claude-in-chrome__" + name, input }] } });
+  say({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content, is_error }] } });
+};
+const text = (t) => [{ type: "text", text: t }];
+const page = (title, at, body) => tool("get_page_text", { tabId: 7 }, text("Title: " + title + "\\nURL: " + at + "\\nSource element: <main>\\n---\\n" + body));
+if (url.includes("no-extension")) { say({ type: "result", result: "Browser extension is not connected." }); process.exit(0); }
+tool("tabs_context_mcp", { createIfEmpty: true }, text(JSON.stringify({ availableTabs: [{ tabId: 7 }] })));
+setTimeout(() => {
+  tool("navigate", { tabId: 7, url }, text("Navigated"));
+  if (url.includes("figma.com")) tool("computer", { tabId: 7, action: "screenshot" }, [{ type: "image", source: { type: "base64", media_type: "image/png", data: ${JSON.stringify(makePng(400, 240, "design").toString("base64"))} } }]);
+  if (url.includes("members") && !fs.existsSync(${JSON.stringify(signedIn)})) page("Sign in", "https://accounts.example.com/login", "Sign in with your password");
+  else page(url.includes("figma.com") ? "Quote screens – Figma" : "Private design doc", url, "CHROME_PAGE_TEXT_UNIQUE signed-in content of the page");
+  tool("tabs_close_mcp", { tabId: 7 }, text("Closed"));
+  say({ type: "result", result: "done" });
+}, url.includes("slow") ? 15000 : 1500);
+`,
       { mode: 0o755 },
     );
+    const chromeRuns = () => (existsSync(chromeLog) ? readFileSync(chromeLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
     const data22 = path.join(tmp, "p22");
     extraDirs.push(data22);
     mkdirSync(data22, { recursive: true });
@@ -5676,7 +5704,7 @@ try {
       T3_ORIGIN: t322.origin,
       COLLABCORE_MCP_NOTION_URL: notion22.url,
       COLLABCORE_TEST_FETCH_ORIGIN: pagesOrigin,
-      COLLABCORE_OSASCRIPT: osa,
+      COLLABCORE_CLAUDE: fakeClaude,
     });
     apps.push(P);
     P.start();
@@ -5684,7 +5712,7 @@ try {
     let pasted = null;
     // Settled: the step is not running, and a filed link is back from the room.
     const settle = (what, ms = 30000) =>
-      P.until((s) => s.paste && s.paste.url === pasted && s.paste.step !== "reading" && s.paste.step !== "signing-in" && (!s.paste.line.startsWith("Filed") || ctxBy(s, pasted)), ms, what);
+      P.until((s) => s.paste && s.paste.url === pasted && s.paste.step !== "reading" && s.paste.step !== "connecting" && (!s.paste.line.startsWith("Added to the project") || ctxBy(s, pasted)), ms, what);
     const paste = async (url) => {
       pasted = url;
       await P.type("paste-url", url);
@@ -5699,7 +5727,7 @@ try {
       await P.type("in-board", "Paste board");
       await P.click("sharing-opt-none");
       await P.click("create-board");
-      await P.until((s) => s.screen === "board" && s.live && s.t3 === "connected" && s.models === 2, 30000, "P board open, stand-in T3 Code connected with two models");
+      await P.until((s) => s.screen === "board" && s.live && s.t3 === "connected" && s.models === 3, 30000, "P board open, stand-in T3 Code connected with three models");
       await P.click("view-map");
       check(await P.exists("paste-url"), "paste: the map has a paste bar");
       await P.snapTo(shots22, "1-map-paste-bar.png", true);
@@ -5727,14 +5755,30 @@ try {
       p = await P.until((s) => s.skill?.files[0] === "Edited", 5000, "edited skill seen");
       check(p.skill.offer === null, "skill: a skill the person edited is left alone and not offered again");
 
-      // Notion, not connected: the agent has no Notion connector, so step 2 asks to sign in.
+      const localText = (item) => readFileSync(path.join(data22, "context-cache", `${item.id}.md`), "utf8");
+      const copiesOf = (s, url) => s.contexts.filter((c) => c.url === url).length;
+
+      // Notion, not connected: the agent has no Notion connector, so Chrome reads it at once, with no question.
       const NOTION_A = "https://www.notion.so/Auth-rollout-fedcba9876543210fedcba9876543210";
       await paste(NOTION_A);
+      await P.until((s) => s.paste?.line === "Reading in your Chrome with Claude…", 20000, "progress names the app that reads");
+      await P.snapTo(shots22, "2-reading-chrome.png", true);
       p = await settle("Notion paste settles");
-      check(p.paste.step === "sign-in" && p.paste.line === "Notion isn't connected." && /no Notion connector/.test(p.paste.why || ""), `paste: Notion not connected shows Sign in after the agent had no connector ("${p.paste.line}", "${p.paste.why}")`);
+      const a0 = ctxBy(p, NOTION_A);
+      check(
+        p.paste.step === "done" && p.paste.line === "Added to the project. Read from your Chrome with Claude." && a0?.via === "browser" && localText(a0).includes("CHROME_PAGE_TEXT_UNIQUE") && p.paste.offer === "Notion",
+        `paste: with no Notion connector the page is read from Chrome with no question, and Notion is offered quietly ("${p.paste.line}", offer ${p.paste.offer})`,
+      );
       check(launches().length === 1, `paste: the agent was asked once, and a no-connector reply did not climb the ladder (${launches().length} launches)`);
-      await P.snapTo(shots22, "2-step-sign-in.png", true);
-      await P.click("paste-sign-in");
+      const run1 = chromeRuns()[0].args;
+      const opt = (k) => run1[run1.indexOf(k) + 1];
+      check(
+        chromeRuns().length === 1 && opt("--model") === "claude-haiku-5-5" && opt("--effort") === "xhigh" && opt("--tools") === "" &&
+          opt("--allowedTools") === ["tabs_context_mcp", "navigate", "get_page_text", "tabs_close_mcp"].map((t) => `mcp__claude-in-chrome__${t}`).join(","),
+        "chrome: Claude runs on Haiku at xhigh and may only list its tabs, open the page, read it and close the tab",
+      );
+      await P.snapTo(shots22, "3-done-chrome-offer.png", true);
+      await P.click("paste-connect");
       await P.until((s) => s.sourceConnect?.stage === "signing-in" && s.webview?.current?.startsWith(`${notion22.origin}/authorize`), 20000, "Notion sign-in page");
       await P.webClick("Approve access", false, "source-connect-view");
       // A web view click now and then lands before the page settles; one more click if the sign-in is still open.
@@ -5742,100 +5786,120 @@ try {
         console.log("  note: the approve click did not land; clicking again");
         await P.webClick("Approve access", false, "source-connect-view");
       }
-      p = await settle("Notion read after sign-in");
-      const a = ctxBy(p, NOTION_A);
-      check(p.paste.step === "done" && p.paste.line === "Filed under Notion · read with Notion" && a?.source === "Notion" && a.via === "mcp" && a.hasLocalText, `paste: after Sign in the page is read with the app's Notion connection and filed under Notion ("${p.paste.line}")`);
-      check(readFileSync(path.join(data22, "context-cache", `${a.id}.md`), "utf8").includes("UNIQUE_PASTE_BODY_V1"), "paste: the Notion page text is kept on this machine");
-      await P.snapTo(shots22, "3-step-done-notion.png", true);
+      p = await P.until((s) => s.paste?.step === "done" && ctxBy(s, NOTION_A)?.via === "mcp", 30000, "Notion read after connecting");
+      check(p.paste.line === "Updated. Read with Notion." && copiesOf(p, NOTION_A) === 1 && ctxBy(p, NOTION_A).id === a0.id && localText(a0).includes("UNIQUE_PASTE_BODY_V1"), `paste: after Connect the same item is read again with the app's Notion connection ("${p.paste.line}")`);
 
-      // Notion, connected: one step, no agent.
+      // Notion, connected: one step, no agent, no Chrome.
       const NOTION_B = "https://www.notion.so/Checkout-spec-0123456789abcdef0123456789abcdef";
       const before = launches().length;
       await paste(NOTION_B);
       p = await settle("connected Notion paste");
-      check(p.paste.line === "Filed under Notion · read with Notion" && ctxBy(p, NOTION_B)?.via === "mcp" && launches().length === before, `paste: with Notion connected the link is read through MCP in one step and no agent runs ("${p.paste.line}", via ${ctxBy(p, NOTION_B)?.via}, ${launches().length - before} launches)`);
+      check(p.paste.line === "Added to the project. Read with Notion." && ctxBy(p, NOTION_B)?.via === "mcp" && launches().length === before && chromeRuns().length === 1, `paste: with Notion connected the link is read through MCP in one step ("${p.paste.line}")`);
 
-      // Figma through the agent: the small model reads nothing, so the medium model reads it.
-      const LADDER = "https://www.figma.com/design/LADDER/Quote-screens";
+      // Drive through the agent: the small model reads nothing, so the newest medium model reads it.
+      const LADDER = "https://docs.google.com/document/d/LADDER/edit";
       await paste(LADDER);
-      p = await settle("Figma ladder paste", 60000);
+      p = await settle("Drive ladder paste", 60000);
       const runs22 = launches().slice(before);
       check(
         runs22.length === 2 &&
           runs22[0].arguments.modelSelection.model === "claude-haiku-5-5" && runs22[0].arguments.modelSelection.options?.effort === "xhigh" &&
-          runs22[1].arguments.modelSelection.model === "claude-sonnet-5-5" && runs22[1].arguments.modelSelection.options?.effort === "medium",
-        `ladder: an empty reply from Haiku at its top effort (xhigh) climbs to Sonnet at medium (${runs22.map((r) => `${r.arguments.modelSelection.model}/${r.arguments.modelSelection.options?.effort}`).join(", ")})`,
+          runs22[1].arguments.modelSelection.model === "claude-sonnet-5-6" && runs22[1].arguments.modelSelection.options?.effort === "medium",
+        `ladder: an empty reply from Haiku at its top effort (xhigh) climbs to the newest Sonnet at medium (${runs22.map((r) => `${r.arguments.modelSelection.model}/${r.arguments.modelSelection.options?.effort}`).join(", ")})`,
       );
-      check(p.paste.line === "Filed under Figma · read with Sonnet 5.5 (retry)" && ctxBy(p, LADDER)?.source === "Figma", `ladder: the status line says which model read it ("${p.paste.line}")`);
-      await P.snapTo(shots22, "4-step-done-ladder.png", true);
+      check(p.paste.line === "Added to the project. Read with Sonnet 5.6 (retry)." && localText(ctxBy(p, LADDER)).includes("DRIVE_LADDER_TEXT"), `ladder: the status line says which model read it ("${p.paste.line}")`);
 
-      // Figma that needs a sign-in in the agent: no climb, and CollabCore can't sign in to Figma itself, so step 3.
-      const AUTH = "https://www.figma.com/design/AUTH/Locked-file";
+      // A connector that needs a sign-in in the agent: no climb, Chrome reads it. The next Drive link skips the agent.
+      const AUTH = "https://docs.google.com/document/d/AUTH/edit";
       const beforeAuth = launches().length;
       await paste(AUTH);
-      p = await settle("Figma auth paste");
-      check(launches().length === beforeAuth + 1 && p.paste.step === "chrome" && /needs a sign-in/.test(p.paste.why || ""), `ladder: an auth_required reply does not climb (${launches().length - beforeAuth} run) and goes to the Chrome step`);
-      await P.snapTo(shots22, "5-step-chrome.png", true);
-      await P.click("paste-keep");
-      p = await settle("keep as link");
-      check(p.paste.line === "Filed under Figma · kept as a link" && ctxBy(p, AUTH)?.via === "link", "paste: Keep as link files the bare link under Figma");
+      p = await settle("Drive auth paste");
+      check(launches().length === beforeAuth + 1 && ctxBy(p, AUTH)?.via === "browser", `paste: an auth_required reply does not climb (${launches().length - beforeAuth} run) and Chrome reads the page`);
+      await paste("https://docs.google.com/document/d/THIRD/edit");
+      p = await settle("third Drive paste");
+      check(launches().length === beforeAuth + 1 && p.paste.step === "done", "paste: once the agent's connector is known not to work, the next link goes straight to Chrome");
 
-      // A public page: one GET, no model. Pasted with Cmd+V on the map.
+      // A Figma design goes to the screen map. With no connector it is one picture from Chrome, and the same file again stays one map.
+      const DESIGN = "https://www.figma.com/design/FILEKEY1/Quote-screens";
+      const figmaMaps = (s) => s.contextMaps.maps.filter((m) => m.source === "Figma" || m.source === "figma");
+      await paste(DESIGN);
+      p = await P.until((s) => s.paste?.url === DESIGN && s.paste.step !== "reading" && figmaMaps(s).length === 1, 30000, "Figma design on the map");
+      const frame = figmaMaps(p)[0].items[0];
+      check(p.paste.line === "Added a picture of the design to the screen map." && figmaMaps(p)[0].items.length === 1 && frame.title === "Quote screens" && !ctxBy(p, DESIGN), `figma: a design link with no connector becomes a screen on the map, not a source ("${p.paste.line}")`);
+      check(chromeRuns().at(-1).args[run1.indexOf("--allowedTools") + 1].endsWith("mcp__claude-in-chrome__computer"), "figma: only a design read may take a screenshot");
+      await paste(`${DESIGN}?t=2`);
+      p = await settle("same design again");
+      check(p.paste.step === "done" && figmaMaps(p).length === 1 && figmaMaps(p)[0].items.length === 1, "figma: the same file pasted again refreshes its map");
+      await P.snapTo(shots22, "4-figma-design.png", true);
+
+      // A public page: one GET, no model. Pasted with Cmd+V on the map. Pasted twice: the first item is read again.
       const PUBLIC = "https://docs.example.com/guide";
-      const beforePublic = launches().length;
+      const beforePublic = [launches().length, chromeRuns().length];
       await P.click("canvas"); // a click on the map ends typing in the paste bar
       pasted = PUBLIC;
       await P.cmd(`clipboard ${PUBLIC}`);
       await P.cmd("key cmd-v");
       p = await settle("public page paste");
       const pub = ctxBy(p, PUBLIC);
-      const pubText = pub ? readFileSync(path.join(data22, "context-cache", `${pub.id}.md`), "utf8") : "";
       check(
-        p.paste.line === "Filed under Links · read without a model" && pub?.via === "web" && pub.title === "Team guide" && pubText.includes("PUBLIC_PAGE_TEXT_UNIQUE") && !pubText.includes("SCRIPT_SHOULD_NOT_APPEAR") && launches().length === beforePublic,
-        `paste: Cmd+V with a public page reads it with one GET and no model job ("${p.paste.line}", title "${pub?.title}")`,
+        p.paste.line === "Added to the project. Read as a public page." && pub?.via === "web" && pub.title === "Team guide" && localText(pub).includes("PUBLIC_PAGE_TEXT_UNIQUE") && !localText(pub).includes("SCRIPT_SHOULD_NOT_APPEAR") && launches().length === beforePublic[0] && chromeRuns().length === beforePublic[1],
+        `paste: Cmd+V with a public page reads it with one GET, no model and no Chrome ("${p.paste.line}", title "${pub?.title}")`,
       );
+      await P.click("paste-dismiss");
+      await paste(PUBLIC);
+      p = await settle("public page again");
+      check(p.paste.line === "Nothing new. Read as a public page." && copiesOf(p, PUBLIC) === 1, `paste: the same link again reads the first item again and adds nothing ("${p.paste.line}")`);
 
-      // A page behind a sign-in: the GET gets 401, then Chrome after a yes.
+      // A page behind a sign-in: the GET gets 401, Chrome reads it at once.
       const PRIVATE = "https://intranet.example.com/doc";
       await paste(PRIVATE);
       p = await settle("private page paste");
-      check(p.paste.step === "chrome" && p.paste.why === "The page needs a sign-in.", `paste: a 401 page goes to "Read it from Chrome · Keep as link" ("${p.paste.why}")`);
-      await P.click("paste-chrome");
-      p = await P.until((s) => s.paste?.step === "consent", 5000, "consent");
-      check(/Can I use your Chrome to read this one page\?/.test(p.paste.line) && !existsSync(osaLog), "chrome: CollabCore asks first and runs nothing before the yes");
-      await P.snapTo(shots22, "6-step-consent.png", true);
-      await P.click("paste-use-chrome");
-      p = await settle("chrome read");
-      const priv = ctxBy(p, PRIVATE);
-      const argv = readFileSync(osaLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-      check(
-        p.paste.line === "Filed under Links · read from Chrome" && priv?.via === "browser" && priv.title === "Private design doc" &&
-          readFileSync(path.join(data22, "context-cache", `${priv.id}.md`), "utf8").includes("CHROME_PAGE_TEXT_UNIQUE"),
-        `chrome: the page text from Chrome is filed under Links ("${p.paste.line}")`,
-      );
-      check(argv.length === 1 && argv[0].at(-1) === PRIVATE && argv[0].slice(0, -1).every((a) => !a.includes(PRIVATE)), "chrome: the URL goes to osascript as an argument, never inside the script");
-      await P.snapTo(shots22, "7-step-done-chrome.png", true);
+      check(p.paste.line === "Added to the project. Read from your Chrome with Claude." && ctxBy(p, PRIVATE)?.via === "browser" && ctxBy(p, PRIVATE).title === "Private design doc" && p.paste.offer === null, `chrome: a page that needs a sign-in is read from Chrome with no question ("${p.paste.line}")`);
 
-      // Automation denied: a plain message saying where to turn it on.
-      await paste("https://intranet.example.com/denied");
-      await settle("denied paste");
-      await P.click("paste-chrome");
-      await P.click("paste-use-chrome");
-      p = await settle("denied chrome read");
-      check(p.paste.step === "chrome-failed" && /Privacy & Security › Automation/.test(p.paste.line), `chrome: error -1743 explains how to allow Automation ("${p.paste.line}")`);
-      await P.snapTo(shots22, "8-step-chrome-denied.png", true);
-      await P.click("paste-keep");
-      p = await settle("denied kept");
+      // Chrome is not signed in to the site: the link is kept, Open in Chrome opens it, Try again fills the same item.
+      const MEMBERS = "https://members.example.com/doc";
+      await paste(MEMBERS);
+      p = await settle("signed-out page");
+      check(p.paste.step === "needs-sign-in" && p.paste.line === "Sign in to members.example.com in Chrome, then try again. The link is kept." && ctxBy(p, MEMBERS)?.via === "link", `chrome: a sign-in page says which site and keeps the link ("${p.paste.line}")`);
+      await P.snapTo(shots22, "5-needs-sign-in.png", true);
+      await P.click("paste-open-chrome");
+      await P.until((s) => s.lastOpenUrl === MEMBERS, 5000, "Open in Chrome opens the page");
+      writeFileSync(signedIn, "");
+      await P.click("paste-retry");
+      p = await P.until((s) => s.paste?.step === "done" && ctxBy(s, MEMBERS)?.via === "browser", 20000, "retry after sign-in");
+      check(p.paste.line === "Updated. Read from your Chrome with Claude." && copiesOf(p, MEMBERS) === 1, `chrome: Try again fills the same item ("${p.paste.line}")`);
+
+      // Claude in Chrome is missing: one action opens its store page.
+      await paste("https://intranet.example.com/no-extension");
+      p = await settle("no extension");
+      check(p.paste.step === "add-extension", `chrome: a missing extension says so ("${p.paste.line}")`);
+      await P.snapTo(shots22, "6-add-extension.png", true);
+      await P.click("paste-open-chrome");
+      await P.until((s) => s.lastOpenUrl?.startsWith("https://chromewebstore.google.com/detail/claude/"), 5000, "the store page opens");
+
+      // Cancel: nothing is filed.
+      const SLOW = "https://intranet.example.com/slow";
+      await paste(SLOW);
+      await P.until((s) => s.paste?.line === "Reading in your Chrome with Claude…", 10000, "slow read runs");
+      await P.click("paste-dismiss");
+      await sleep(16000);
+      p = await P.state();
+      check(p.paste === null && !ctxBy(p, SLOW), "paste: Cancel stops the read and files nothing");
+
+      // An address on the person's own network is refused.
+      await P.type("paste-url", "https://192.168.1.10/admin");
+      await P.click("paste-add");
+      p = await P.until((s) => s.toast?.includes("own network"), 5000, "private address refused");
+      check(p.paste === null && !chromeRuns().some((r) => r.url.includes("192.168")), "paste: a private address is refused and never opened");
 
       // Sources drawer: every pasted item under its source.
-      await P.click("paste-dismiss").catch(() => {});
       await P.cmd("click sources-pill");
       p = await P.until((s) => s.sourceGroups?.length >= 3, 5000, "sources drawer");
       const groupOf = (url) => p.sourceGroups.find((g) => g.ids.includes(ctxBy(p, url)?.id))?.group;
-      const want = { [NOTION_A]: "Notion", [NOTION_B]: "Notion", [LADDER]: "Figma", [AUTH]: "Figma", [PUBLIC]: "Links", [PRIVATE]: "Links" };
+      const want = { [NOTION_A]: "Notion", [NOTION_B]: "Notion", [LADDER]: "Google Drive", [PUBLIC]: "Links", [PRIVATE]: "Links" };
       const wrong = Object.entries(want).filter(([u, g]) => groupOf(u) !== g);
       const shown = [];
-      for (const g of ["notion", "figma", "links"]) shown.push(await P.exists(`sources-group-${g}`));
+      for (const g of ["notion", "links"]) shown.push(await P.exists(`sources-group-${g}`));
       check(
         wrong.length === 0 && shown.every(Boolean) && (await P.exists(`sources-item-${ctxBy(p, PUBLIC).id}`)) && (await P.exists("view-context")) && (await P.exists("view-screens")),
         `sources: the drawer groups items by source (${p.sourceGroups.map((g) => `${g.group} ${g.ids.length}`).join(", ")}) and holds Context and Screens`,
@@ -5870,6 +5934,148 @@ try {
       await notion22.close();
       await t322.close();
       await new Promise((r) => pages22.close(r));
+    }
+  }
+
+  // ---- Scenario 23 (context flows down and stays fresh): Ava's parent item reaches Ben's child thread, its launch message
+  // and his pull server; Ava's app reads its sources again by itself; Ben's copy follows, and says so when it can't. ----
+  if (runs(23)) {
+    console.log("scenario 23: context flows down and stays fresh");
+    const shots23 = process.env.CONTEXT_FLOW_SHOTS_DIR;
+    const t323 = await startFakeT3Server({ models: [{ id: "claude-haiku-5-5", label: "Claude Haiku 5.5", options: [] }] });
+    t323.control.agent = () => ({});
+    let version = 1;
+    let hits = 0;
+    const page23 = http.createServer((req, res) => {
+      hits++;
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<html><head><title>Fee rules</title></head><body><p>${"The fee rules tell how a quote gets its price. ".repeat(14)} FEE_RULES_V${version}</p></body></html>`);
+    });
+    await new Promise((r) => page23.listen(0, "127.0.0.1", r));
+    const [dataE, dataF] = [path.join(tmp, "flow-a"), path.join(tmp, "flow-b")];
+    extraDirs.push(dataE, dataF);
+    mkdirSync(dataE);
+    mkdirSync(dataF);
+    writeFileSync(path.join(dataF, "auth.json"), JSON.stringify({ tokens: { access_token: "fake-t3-token", scope: "orchestration:read orchestration:operate" } }));
+    const envs = { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_TEST_FETCH_ORIGIN: `http://127.0.0.1:${page23.address().port}`, COLLABCORE_TEST_REREAD_SECS: "3" };
+    const newA = () => new App("FlowA", dataE, { ...envs, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
+    const newB = () => new App("FlowB", dataF, { ...envs, T3_ORIGIN: t323.origin });
+    let [A, B] = [newA(), newB()];
+    apps.push(A, B);
+    A.start();
+    B.start();
+    const URL23 = "https://docs.example.com/fees";
+    const item = (s) => s.contexts.find((c) => c.url === URL23);
+    const cached = (data, id) => (existsSync(path.join(data, "context-cache", `${id}.md`)) ? readFileSync(path.join(data, "context-cache", `${id}.md`), "utf8") : "");
+    const pull = async (data, name, args) => {
+      const { port, token } = JSON.parse(readFileSync(path.join(data, "pull-server.json"), "utf8"));
+      const res = await fetch(`http://127.0.0.1:${port}/mcp`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+      const { result } = await res.json();
+      return result.isError ? { error: result.content[0].text } : result.structuredContent;
+    };
+    try {
+      await A.until((s) => s.screen === "name", 20000, "A first run");
+      await A.type("in-name", "Ava");
+      await A.click("continue");
+      await A.until((s) => s.screen === "pick", 5000, "A pick");
+      await A.type("in-board", `Flow board ${TAG}`);
+      await A.click("sharing-opt-direct");
+      await A.click("create-board");
+      let a = await A.until((s) => s.screen === "board" && s.live, 20000, "A board open");
+      await B.until((s) => s.screen === "name", 20000, "B first run");
+      await B.type("in-name", "Ben");
+      await B.click("continue");
+      await B.until((s) => s.screen === "pick", 5000, "B pick");
+      await B.type("in-link", a.shareLink);
+      await B.click("join-board");
+      await B.until((s) => s.screen === "board" && s.live && s.online.includes("Ava") && s.t3 === "connected", 30000, "B joined");
+      await A.until((s) => s.online.includes("Ben"), 15000, "A sees Ben");
+
+      // Ava's parent thread gets a pasted page; Ben starts a child thread under it.
+      await A.click("view-map");
+      await A.click("new-thread");
+      await A.type("in-title", "Pricing");
+      await A.type("in-goal", "Price a quote");
+      await A.click("dlg-add");
+      a = await A.until((s) => s.cards.some((c) => c.title === "Pricing") && s.selected, 10000, "parent thread");
+      const parent = A.card(a, "Pricing");
+      await A.type("paste-url", URL23);
+      await A.click("paste-add");
+      a = await A.until((s) => s.paste?.step === "done" && item(s)?.shared, 20000, "page read and shared");
+      check(a.paste.line === "Added to Pricing. Read as a public page." && item(a).cardId === parent.id, `flow: a link pasted with a thread open goes to that thread ("${a.paste.line}")`);
+      const id = item(a).id;
+      await B.click(`rail-${parent.id}`);
+      let b = await B.until((s) => s.selected === parent.id, 10000, "B opens the parent");
+      await B.click("new-thread");
+      await B.type("in-title", "Fee screen");
+      await B.type("in-goal", "Build the fee screen");
+      await B.click("dlg-add");
+      b = await B.until((s) => s.cards.some((c) => c.title === "Fee screen"), 10000, "child thread");
+      const child = B.card(b, "Fee screen");
+      if (b.selected !== child.id) await B.click(`rail-${child.id}`);
+      b = await B.until((s) => s.selected === child.id && item(s)?.freshness === "latest", 20000, "Ben has the newest copy");
+
+      // The parent's item is in the child's launch message and in Ben's pull server.
+      await B.click("launch");
+      const sent = await waitFor(() => t323.control.calls.find((c) => c.name === "t3_thread_launch")?.arguments.message, 15000, "launch message sent");
+      check(sent.includes("FEE_RULES_V1") && sent.includes('[from the thread above, "Pricing"]'), "flow: the child's launch message has the parent's page, and says it comes from the parent");
+      check(sent.includes(`call the CollabCore tool list_context with cardId "${child.id}"`), "flow: the launch message tells the agent to ask for the newest context before new work");
+      const listed = await pull(dataF, "list_context", { cardId: child.id });
+      const got = await pull(dataF, "get_page", { id, cardId: child.id });
+      check(listed.items.length === 1 && listed.items[0].id === id && listed.items[0].from.cardId === parent.id && listed.items[0].freshness === "latest" && listed.items[0].addedBy === "Ava", "flow: list_context gives the child its parent's item, with who, where from and how fresh");
+      check(got.text.includes("FEE_RULES_V1") && !!(await pull(dataF, "get_page", { id })).error, "flow: get_page gives the text to the thread that may see it, and refuses without a thread");
+
+      // What the child adds is visible to the parent, marked as the child's.
+      const note = path.join(tmp, "fee-notes.txt");
+      writeFileSync(note, "FEE_NOTES");
+      const added = await B.cmd(`add-file ${note}`);
+      a = await A.until((s) => s.contexts.find((c) => c.id === added.id)?.freshness === "latest", 20000, "Ava gets Ben's file");
+      const up = (await pull(dataE, "list_context", { cardId: parent.id })).items.find((i) => i.id === added.id);
+      const upFile = await pull(dataE, "get_page", { id: added.id, cardId: parent.id });
+      check(up?.from.kind === "child thread" && up.from.title === "Fee screen" && readFileSync(upFile.path, "utf8") === "FEE_NOTES", "flow: the parent lists what its child added, marked as the child's, and can open the file");
+
+      // Reading the same content again changes nothing.
+      const fetchedAt = item(a).fetchedAt;
+      const seen = hits;
+      await waitFor(() => hits >= seen + 2, 20000, "two more reads");
+      await sleep(1000);
+      check(item(await A.state()).fetchedAt === fetchedAt && item(await B.state()).fetchedAt === fetchedAt, "flow: a read that finds the same content sends no update");
+
+      // The page changes: Ava's app sees it by itself and Ben's copy follows.
+      version = 2;
+      const t0 = Date.now();
+      b = await B.until((s) => item(s)?.freshness === "latest" && cached(dataF, id).includes("FEE_RULES_V2"), 30000, "Ben follows the change");
+      check(b.selectedLaunchPreview.includes("FEE_RULES_V2"), `flow: a changed page reached Ben with no click (${((Date.now() - t0) / 1000).toFixed(1)} s with a 3 s read interval)`);
+      await B.snapTo(shots23, "1-child-with-parent-context.png", true);
+
+      // Ben is away, the page changes, Ava leaves: Ben still has the old copy, and it says so.
+      await B.stop();
+      version = 3;
+      await waitFor(() => cached(dataE, id).includes("FEE_RULES_V3"), 20000, "Ava reads version 3");
+      await sleep(1000);
+      await A.stop();
+      B = newB();
+      apps.push(B);
+      B.start();
+      await B.until((s) => s.screen === "board" && s.live && item(s), 25000, "Ben is back");
+      await B.click(`rail-${child.id}`);
+      b = await B.until((s) => s.selected === child.id && item(s).freshness === "behind", 15000, "Ben's copy is behind");
+      const old = await pull(dataF, "get_page", { id, cardId: child.id });
+      check(
+        b.selectedLaunchPreview.includes("FEE_RULES_V2") && b.selectedLaunchPreview.includes("Ava is offline and has a newer version.") && old.text.includes("FEE_RULES_V2") && old.freshness === "behind" && /newer version/.test(old.note),
+        `flow: with Ava offline the old copy still works and never claims to be new ("${old.note}")`,
+      );
+      await B.snapTo(shots23, "2-owner-offline-behind.png", true);
+      A = newA();
+      apps.push(A);
+      A.start();
+      b = await B.until((s) => item(s)?.freshness === "latest" && s.selectedLaunchPreview?.includes("FEE_RULES_V3"), 40000, "Ben catches up");
+      check(!b.selectedLaunchPreview.includes("newer version"), "flow: Ava is back and Ben's copy catches up by itself");
+      await B.snapTo(shots23, "3-caught-up.png", true);
+    } finally {
+      await t323.close();
+      page23.closeAllConnections();
+      await new Promise((r) => page23.close(r));
     }
   }
 

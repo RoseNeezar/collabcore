@@ -2,10 +2,11 @@
 // decisions, raises a proposal, and reads the ingest skill. Tools: list_context, get_page, get_spec, list_notices, list_decisions,
 // send_proposal, get_frame, list_open_items, get_item, get_ingest_skill.
 // Streamable HTTP with plain JSON replies, bearer token required. Only send_proposal changes anything, and it goes through the app.
-use crate::board::{Board, ThreadCard};
+use crate::board::{Board, SharingMode, ThreadCard};
+use crate::context_flow::Copies;
 use crate::maps::{items_in, page_text, scope_sources, source_word, tree_rows};
 use crate::sharing::ContentTransport;
-use crate::store;
+use crate::store::{self, FetchedHashes, LocalFiles};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,6 +23,10 @@ pub struct PullData {
     pub board: Option<Board>,
     pub transport: Option<Arc<dyn ContentTransport>>,
     pub data_dir: PathBuf,
+    pub me: String,
+    pub online: Vec<String>,
+    pub hashes: FetchedHashes,
+    pub files: LocalFiles,
     /// The app's proposal inbox: send_proposal hands its request to the app, which sends it like the panel does.
     pub asks: Option<futures::channel::mpsc::UnboundedSender<Ask>>,
     /// Every tools/call this server answered, as "tool argument" lines, oldest first (the last 200).
@@ -65,7 +70,7 @@ pub fn start(data_dir: &Path) -> Option<PullServer> {
     let listener = (saved.port != 0).then(|| TcpListener::bind(("127.0.0.1", saved.port)).ok()).flatten().or_else(|| TcpListener::bind(("127.0.0.1", 0)).ok())?;
     saved.port = listener.local_addr().ok()?.port();
     let _ = store::write(data_dir, FILE, &saved);
-    let data = Arc::new(Mutex::new(PullData { board: None, transport: None, data_dir: data_dir.to_path_buf(), asks: None, calls: vec![] }));
+    let data = Arc::new(Mutex::new(PullData { board: None, transport: None, data_dir: data_dir.to_path_buf(), me: String::new(), online: vec![], hashes: Default::default(), files: Default::default(), asks: None, calls: vec![] }));
     let (d, token) = (data.clone(), saved.token.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -167,10 +172,10 @@ fn serve(mut stream: TcpStream, data: &Mutex<PullData>, token: &str) -> std::io:
 fn tools() -> Value {
     let obj = |props: Value, req: Vec<&str>| json!({ "type": "object", "properties": props, "required": req });
     json!([
-        { "name": "list_context", "description": "List the board's context maps and pages with one-line summaries. Give cardId to list only that card's scope.",
+        { "name": "list_context", "description": "List the context you may use: items (links and files, with who added them, where they come from, and whether this is the newest copy), and the board's context maps and pages with one-line summaries. Give cardId to get that thread's own items, those of the threads above it and the project, what the threads below it added (from.kind \"child thread\"), and only the pages in its scope.",
           "inputSchema": obj(json!({ "cardId": { "type": "string" } }), vec![]) },
-        { "name": "get_page", "description": "Get the full text of one context page. id is the page id or \"mapId/pageId\".",
-          "inputSchema": obj(json!({ "id": { "type": "string" } }), vec!["id"]) },
+        { "name": "get_page", "description": "Get the full text of one context page, or the text or file path of one context item. id is the page id, \"mapId/pageId\" or the item id. For an item of a thread, give your cardId too.",
+          "inputSchema": obj(json!({ "id": { "type": "string" }, "cardId": { "type": "string" } }), vec!["id"]) },
         { "name": "get_spec", "description": "Get the shared spec (text and version) that a card's branch follows.",
           "inputSchema": obj(json!({ "cardId": { "type": "string" } }), vec!["cardId"]) },
         { "name": "list_notices", "description": "List the notices sent to a card (heads-up, must review, report, bounced, reversed), new ones first.",
@@ -212,11 +217,12 @@ fn call(data: &Mutex<PullData>, name: &str, args: &Value) -> Result<Value, Strin
     if name == "get_ingest_skill" {
         return Ok(ingest_skill());
     }
-    let (board, transport, dir, asks) = {
+    let (board, transport, dir, asks, me, online, hashes, files) = {
         let d = data.lock().unwrap();
-        (d.board.clone(), d.transport.clone(), d.data_dir.clone(), d.asks.clone())
+        (d.board.clone(), d.transport.clone(), d.data_dir.clone(), d.asks.clone(), d.me.clone(), d.online.clone(), d.hashes.clone(), d.files.clone())
     };
     let board = board.ok_or("No board is open in CollabCore.")?;
+    let copies = Copies { board: &board, me: &me, online: &online, hashes: &hashes, files: &files, dir: &dir, peer: board.sharing_mode == SharingMode::Direct };
     let text = |k: &str| args[k].as_str().map(str::to_string).ok_or_else(|| format!("{k} is required"));
     match name {
         "list_notices" => {
@@ -249,10 +255,13 @@ fn call(data: &Mutex<PullData>, name: &str, args: &Value) -> Result<Value, Strin
                 None => board.maps.values().flat_map(|m| tree_rows(m).into_iter().map(move |(_, i)| page_json(m, i))).collect(),
             };
             let maps: Vec<Value> = board.maps.values().map(|m| json!({ "id": m.id, "title": m.title, "url": m.url, "source": source_word(m.source), "refreshedAt": m.refreshed_at })).collect();
-            Ok(json!({ "maps": maps, "pages": pages }))
+            Ok(json!({ "items": copies.list(card), "maps": maps, "pages": pages }))
         }
         "get_page" => {
             let id = args["id"].as_str().ok_or("id is required")?;
+            if board.contexts.contains_key(id) {
+                return copies.get(id, args["cardId"].as_str());
+            }
             let (map_id, item_id) = id.split_once('/').map_or((None, id), |(m, i)| (Some(m), i));
             let (map, item) = board
                 .maps

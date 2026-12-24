@@ -343,10 +343,13 @@ pub fn write_context_text(dir: &Path, item_id: &str, text: &str) -> std::io::Res
     Ok(path)
 }
 
+pub fn context_text_path(dir: &Path, item_id: &str) -> PathBuf {
+    dir.join("context-cache").join(format!("{}.md", safe_item_id(item_id)))
+}
+
 /// Reads locally cached MCP text for a context item, if present on this machine.
 pub fn read_context_text(dir: &Path, item_id: &str) -> Option<String> {
-    let id = safe_item_id(item_id);
-    fs::read_to_string(dir.join("context-cache").join(format!("{id}.md"))).ok()
+    fs::read_to_string(context_text_path(dir, item_id)).ok()
 }
 
 pub fn remove_context_text(dir: &Path, item_id: &str) {

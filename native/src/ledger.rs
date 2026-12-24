@@ -1564,7 +1564,7 @@ impl CollabCore {
     /// A hard-to-read attachment is read again by a stronger model of the person's own agent.
     pub fn read_again(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(item) = self.item(&id) else { return };
-        let strong = self.models.iter().find(|m| m.model.contains("sonnet") || m.model.contains("opus")).cloned().or_else(|| self.models.first().cloned());
+        let strong = t3::newest(&self.models, "sonnet").or_else(|| t3::newest(&self.models, "opus")).cloned().or_else(|| self.models.first().cloned());
         let (Some(model), true) = (strong, self.can_send_to_agent()) else { return self.toast("Connect T3 Code first", cx) };
         let local = self.questions_local().clone();
         let answer_side = item.answer.as_ref().is_some_and(|a| a.proof.attachment.is_some());

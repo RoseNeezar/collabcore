@@ -1,38 +1,39 @@
-// Paste a link on the map: CollabCore tells what it is, reads it the cheapest way that works, and files it
-// under its source. Step 1 is an MCP read (the app's own connection, or the user's agent and its connector;
-// a plain public page is one HTTP GET with no model). Step 2 is a sign-in, for sources CollabCore can sign in
-// to itself. Step 3 reads the one page from the user's signed-in Chrome, after they say yes, or keeps the link.
-use crate::app::{AgentFetchPlan, BoardView, CollabCore};
-use crate::board::{ContextScope, ContextSource, ContextVia, default_title_for_url, is_https_url};
-use crate::context_adapter::{AdapterError, MAX_STORED_TEXT_CHARS, McpSupport, NormalizedContext, adapter_for, cap_text};
-use crate::mcp::McpSession;
-use crate::store;
+// Paste a link: CollabCore tells what it is, reads it the first way that works, and files it. A connected MCP source is
+// first, then the agent's own connector, then the person's Chrome, with no question in between. A Figma design goes to the
+// screen map, everything else to the sources. When nothing can read it, the link itself is kept and one action can fix it.
+use crate::app::{AgentFetchPlan, BoardView, CollabCore, ContextMenuTarget};
+use crate::board::{ContextItem, ContextMap, ContextScope, ContextSource, ContextVia, Ingested, MapItem, MapItemKind, MapSource, Op, SharingMode, ThreadCard, apply_op, default_title_for_url, is_https_url};
+use crate::chrome::{self, ChromeError, ChromePage, Reader};
+use crate::context_adapter::{MAX_STORED_TEXT_CHARS, McpSupport, NormalizedContext, adapter_for, cap_text, cap_title};
+use crate::figma;
+use crate::maps::{MapError, content_id, safe_url, upload_raws};
 use crate::t3;
 use crate::ui::{Kind, LINE, MUTED, PANEL, TEXT, WARN, button, c, link, text_input};
+use futures::StreamExt;
 use gpui_kit::TestSupportExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::sync::atomic::AtomicBool;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 actions!(collabcore, [PasteLink]);
 
-/// Where a pasted link stands. Each step is one status line under the paste bar.
+/// Where a pasted link stands.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PasteStep {
-    /// Step 1 (or a retry after sign-in, or Chrome) is running; the text says how.
+    /// The text says which app reads it.
     Reading(String),
-    /// Step 2: the source isn't connected and CollabCore can sign in to it.
-    SignIn,
-    /// The sign-in sheet is open.
-    SigningIn,
-    /// Step 3: nothing could read it.
-    Chrome,
-    /// Step 3, after "Read it from Chrome": the consent question.
-    Consent,
-    /// Chrome couldn't read it; the text says why and how to fix it.
-    ChromeFailed(String),
-    /// Filed (or refused); the text says where and how.
+    /// The sign-in sheet of a source is open. Closing it goes back to the step inside.
+    Connecting(Box<PasteStep>),
+    /// The page wants a sign-in in Chrome: the site's name. "Open in Chrome", then "Try again".
+    NeedsSignIn(String),
+    /// Claude in Chrome is not added to Chrome. "Add Claude in Chrome", then "Try again".
+    AddExtension,
+    /// Nothing could read it: the text says why.
+    Failed(String),
+    /// Filed: the text says where and how.
     Done(String),
 }
 
@@ -40,12 +41,20 @@ impl PasteStep {
     fn key(&self) -> &'static str {
         match self {
             Self::Reading(_) => "reading",
-            Self::SignIn => "sign-in",
-            Self::SigningIn => "signing-in",
-            Self::Chrome => "chrome",
-            Self::Consent => "consent",
-            Self::ChromeFailed(_) => "chrome-failed",
+            Self::Connecting(_) => "connecting",
+            Self::NeedsSignIn(_) => "needs-sign-in",
+            Self::AddExtension => "add-extension",
+            Self::Failed(_) => "failed",
             Self::Done(_) => "done",
+        }
+    }
+
+    pub fn line(&self) -> String {
+        match self {
+            Self::Reading(t) | Self::Failed(t) | Self::Done(t) => t.clone(),
+            Self::Connecting(_) => "Finish the sign-in to connect.".into(),
+            Self::NeedsSignIn(site) => format!("Sign in to {site} in Chrome, then try again. The link is kept."),
+            Self::AddExtension => "Add Claude in Chrome to read this page. The link is kept.".into(),
         }
     }
 }
@@ -56,16 +65,24 @@ pub struct PasteFlow {
     pub source: ContextSource,
     pub scope: ContextScope,
     pub step: PasteStep,
-    /// Why the last step didn't read it, shown before the next step's question.
-    pub why: Option<String>,
+    /// The item this link fills: an older one with the same link, or the bare link kept when nothing could read it.
+    pub item: Option<String>,
+    /// A source to connect so the next read is faster. Never blocks.
+    pub offer: Option<ContextSource>,
+    id: u64,
+    cancel: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
 pub struct PasteUi {
+    /// The newest pasted link. An older one that still runs finishes and files itself quietly.
     pub flow: Option<PasteFlow>,
-    /// Bumped on every paste so a late reply from an older paste is dropped.
-    pub seq: u64,
+    seq: u64,
     pub clear_input: bool,
+    /// Sources the agent has no working connector for, since the app started: the next link goes straight to Chrome.
+    no_connector: Vec<ContextSource>,
+    /// Screen maps that a pasted Figma link builds or refreshes now.
+    maps: Vec<(String, PasteFlow)>,
     /// In automation (COLLABCORE_NO_CLIPBOARD), the clipboard Cmd+V reads instead of the real one.
     pub test_clipboard: Option<String>,
 }
@@ -78,11 +95,17 @@ pub fn group_of(source: ContextSource) -> &'static str {
     }
 }
 
+/// The file key of a Figma design. FigJam boards and slides have no screens: they are sources.
+fn design_key(url: &str) -> Option<String> {
+    let design = ["figma.com/design/", "figma.com/file/", "figma.com/proto/"].iter().any(|k| url.contains(k));
+    figma::file_key(url).filter(|_| design && ContextSource::from_url(url) == ContextSource::Figma)
+}
+
 impl CollabCore {
     /// The paste bar's Enter and "Add".
     pub fn submit_paste(&mut self, cx: &mut Context<Self>) {
-        let url = self.inputs.paste_url.read(cx).value().trim().to_string();
-        self.start_paste(url, cx);
+        let url = self.inputs.paste_url.read(cx).value().to_string();
+        self.paste_link(url, self.selected.clone(), cx);
     }
 
     /// Cmd+V on the map with a link on the clipboard.
@@ -95,233 +118,378 @@ impl CollabCore {
         } else {
             cx.read_from_clipboard().and_then(|c| c.text())
         };
-        if let Some(url) = text.map(|t| t.trim().to_string()).filter(|t| is_https_url(t)) {
-            self.start_paste(url, cx);
+        if let Some(url) = text.filter(|t| is_https_url(t.trim())) {
+            self.paste_link(url, self.selected.clone(), cx);
         }
     }
 
-    pub fn start_paste(&mut self, url: String, cx: &mut Context<Self>) {
+    /// Reads a link and files it on a thread, or on the project when there is no thread.
+    pub fn paste_link(&mut self, url: String, target_card: Option<String>, cx: &mut Context<Self>) {
+        let url = url.trim().to_string();
         if !is_https_url(&url) {
             return self.toast("Paste an https:// link", cx);
         }
-        // A selected thread gets the link; otherwise the board does.
-        let scope = match self.selected.clone().filter(|id| self.card(id).is_some()) {
+        if !chrome::is_public_url(&url) {
+            return self.toast("That link only works on your own network, so agents can't read it", cx);
+        }
+        let scope = match target_card.filter(|id| self.card(id).is_some()) {
             Some(card_id) => ContextScope::Thread { card_id },
             None => ContextScope::Board,
         };
+        let same = |c: &&ContextItem| *c.scope() == scope && matches!(c, ContextItem::Link { url: u, .. } if u.trim_end_matches('/') == url.trim_end_matches('/'));
+        let old = self.board.as_ref().and_then(|b| b.contexts.values().find(same)).map(|c| (c.id().to_string(), c.added_by().to_string()));
+        match old {
+            Some((id, by)) if by == self.my_id() => return self.paste_again(id, url, scope, cx),
+            Some((_, by)) => return self.toast(format!("{} already added that link", self.name_of(&by)), cx),
+            None => {}
+        }
         if let Err(e) = self.validate_link_scope(&url, &scope) {
             return self.toast(e, cx);
         }
-        let source = ContextSource::from_url(&url);
-        self.paste.seq += 1;
-        self.paste.clear_input = true;
-        self.paste.flow = Some(PasteFlow { url, source, scope, step: PasteStep::Reading(String::new()), why: None });
-        self.paste_read(cx);
+        self.paste_start(None, url, scope, cx);
     }
 
-    fn set_paste_step(&mut self, step: PasteStep, why: Option<String>, cx: &mut Context<Self>) {
-        if let Some(f) = self.paste.flow.as_mut() {
-            f.step = step;
-            if why.is_some() {
-                f.why = why;
-            }
+    /// The same link again: read it and update the item that is there.
+    pub(crate) fn paste_again(&mut self, item_id: String, url: String, scope: ContextScope, cx: &mut Context<Self>) {
+        self.paste_start(Some(item_id), url, scope, cx);
+    }
+
+    fn paste_start(&mut self, item: Option<String>, url: String, scope: ContextScope, cx: &mut Context<Self>) {
+        self.paste.seq += 1;
+        self.paste.clear_input = true;
+        let source = ContextSource::from_url(&url);
+        let flow = PasteFlow { url, source, scope, step: PasteStep::Reading("Reading the page…".into()), item, offer: None, id: self.paste.seq, cancel: Default::default() };
+        self.refreshing_context.extend(flow.item.clone());
+        self.paste.flow = Some(flow.clone());
+        cx.notify();
+        if design_key(&flow.url).is_some() { self.paste_design(flow, cx) } else { self.paste_read(flow, cx) }
+    }
+
+    /// Shows a step, when this link is still the newest one.
+    fn paste_step(&mut self, flow: &PasteFlow, step: PasteStep, cx: &mut Context<Self>) {
+        if !matches!(step, PasteStep::Reading(_))
+            && let Some(id) = &flow.item
+        {
+            self.refreshing_context.remove(id);
+        }
+        if let Some(f) = self.paste.flow.as_mut().filter(|f| f.id == flow.id) {
+            *f = PasteFlow { step, ..flow.clone() };
         }
         cx.notify();
     }
 
-    /// Step 1: read it with no sign-in and no Chrome.
-    pub fn paste_read(&mut self, cx: &mut Context<Self>) {
-        let Some(flow) = self.paste.flow.clone() else { return };
-        let seq = self.paste.seq;
-        let adapter = adapter_for(flow.source);
-        let display = adapter.display_name().to_string();
-        let url = flow.url.clone();
-
-        // A plain link: one GET with no cookies. No model, no tokens.
-        if flow.source == ContextSource::Link {
-            self.set_paste_step(PasteStep::Reading("Reading the page…".into()), None, cx);
-            let task = cx.background_executor().spawn(async move { read_public_page(&url) });
-            cx.spawn(async move |this, cx| {
-                let res = task.await;
-                let _ = this.update(cx, |s, cx| {
-                    if s.paste.seq != seq {
-                        return;
-                    }
-                    match res {
-                        Ok((title, text)) => {
-                            let doc = NormalizedContext { source: ContextSource::Link, url: flow.url.clone(), title, doc_kind: "page".into(), text: Some(text), fetched_at: Some(t3::now_iso()), via: ContextVia::Web };
-                            s.paste_file(doc, "read without a model".into(), cx);
-                        }
-                        Err(why) => s.set_paste_step(PasteStep::Chrome, Some(why), cx),
-                    }
-                });
-            })
-            .detach();
-            return;
+    /// First a read with no Chrome: the source's own connection, a public page, or the agent's connector. Then Chrome.
+    fn paste_read(&mut self, flow: PasteFlow, cx: &mut Context<Self>) {
+        let name = flow.source.label();
+        let direct = self.direct_read(&flow.url, flow.source, None);
+        let plan = Some(flow.source).filter(|s| direct.is_none() && *s != ContextSource::Link && !self.paste.no_connector.contains(s)).and_then(|_| self.resolve_agent_fetch_plan(&flow.scope, true));
+        if direct.is_some() && flow.source != ContextSource::Link {
+            self.paste_step(&flow, PasteStep::Reading(format!("Reading with {name}…")), cx);
         }
-
-        // The app's own connection to the source.
-        if self.is_source_connected(flow.source)
-            && let McpSupport::Supported { endpoint, .. } = adapter.mcp_support()
-            && let Some(auth) = self.context_auth.get(adapter.key()).cloned()
-        {
-            self.set_paste_step(PasteStep::Reading(format!("Reading with {display}…")), None, cx);
-            let key = adapter.key().to_string();
-            let task = cx.background_executor().spawn(async move {
-                let mut session = McpSession::new(endpoint, auth);
-                let res = adapter_for(ContextSource::from_url(&url)).fetch(&mut session, &url, None);
-                (res, session.auth_updated.then_some(session.auth))
-            });
-            cx.spawn(async move |this, cx| {
-                let (res, updated) = task.await;
-                let _ = this.update(cx, |s, cx| {
-                    if let Some(auth) = updated {
-                        s.context_auth.insert(key.clone(), auth);
-                        let _ = store::write(&s.cfg.data_dir, "context-auth.json", &s.context_auth);
-                    }
-                    if s.paste.seq != seq {
-                        return;
-                    }
-                    match res {
-                        Ok(doc) => s.paste_file(doc, format!("read with {display}"), cx),
-                        Err(AdapterError::NeedsAuth) => s.set_paste_step(PasteStep::SignIn, Some(format!("{display} asked to sign in again.")), cx),
-                        Err(e) => s.set_paste_step(PasteStep::Chrome, Some(format!("{display} couldn't read it ({e}).")), cx),
-                    }
-                });
-            })
-            .detach();
-            return;
+        if plan.is_some() {
+            self.paste_step(&flow, PasteStep::Reading(format!("Asking your agent to read it with {name}…")), cx);
         }
-
-        // The user's agent and its connector for the source.
-        if let Some(plan) = self.resolve_agent_fetch_plan(&flow.scope, true) {
-            let agent = match &plan {
-                AgentFetchPlan::CardThread { .. } => "your thread's agent".to_string(),
-                AgentFetchPlan::ChosenModel(t) => t.display_name.clone(),
-            };
-            self.set_paste_step(PasteStep::Reading(format!("Asking {agent} to read it with its {display} connector…")), None, cx);
-            let t3c = self.t3.clone();
-            let models = self.models.clone();
-            let key = format!("collabcore:paste:{}", uuid::Uuid::new_v4());
-            let task = cx.background_executor().spawn(async move {
-                let target = match plan {
-                    AgentFetchPlan::CardThread { thread_id } => t3::thread_agent_target(&t3c, &thread_id)?,
-                    AgentFetchPlan::ChosenModel(t) => t,
-                };
-                t3::fetch_context_via_agent(&t3c, &t3::ladder(&models, &target), &url, None, &key, &AtomicBool::new(false))
-            });
-            cx.spawn(async move |this, cx| {
-                let res = task.await;
-                let _ = this.update(cx, |s, cx| {
-                    if s.paste.seq != seq {
-                        return;
-                    }
-                    let why = match res {
-                        Ok(t3::AgentFetchOutcome::Fetched { doc, agent_name, read_by, .. }) => {
-                            let who = if read_by.is_empty() { agent_name } else { read_by };
-                            return s.paste_file(doc, format!("read with {who}"), cx);
-                        }
-                        Ok(t3::AgentFetchOutcome::NoConnector { connector_name, agent_name }) => format!("{agent_name} has no {connector_name} connector turned on."),
-                        Ok(t3::AgentFetchOutcome::AuthRequired { connector_name, agent_name }) => format!("{connector_name} in {agent_name} needs a sign-in."),
-                        Ok(t3::AgentFetchOutcome::ApprovalNeeded { agent_name }) => format!("{agent_name} waited for an approval in T3 Code."),
-                        Ok(t3::AgentFetchOutcome::Failed { agent_name, reason }) => format!("{agent_name} couldn't read it ({reason})."),
-                        Ok(t3::AgentFetchOutcome::Cancelled) => return,
-                        Err(e) => format!("Your agent couldn't read it ({e})."),
-                    };
-                    s.paste_after_mcp(Some(why), cx);
-                });
-            })
-            .detach();
-            return;
-        }
-        self.paste_after_mcp(None, cx);
-    }
-
-    /// After step 1: a sign-in when CollabCore can sign in to the source, otherwise Chrome.
-    fn paste_after_mcp(&mut self, why: Option<String>, cx: &mut Context<Self>) {
-        let Some(flow) = self.paste.flow.as_ref() else { return };
-        let can_sign_in = matches!(adapter_for(flow.source).mcp_support(), McpSupport::Supported { .. });
-        let step = if can_sign_in && !self.is_source_connected(flow.source) { PasteStep::SignIn } else { PasteStep::Chrome };
-        self.set_paste_step(step, why, cx);
-    }
-
-    pub fn paste_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(source) = self.paste.flow.as_ref().map(|f| f.source) else { return };
-        self.set_paste_step(PasteStep::SigningIn, None, cx);
-        self.connect_context_source(source, crate::app::ContextMenuTarget::Board, window, cx);
-    }
-
-    /// True while a pasted link waits on this source's sign-in.
-    pub fn paste_owns_connect(&self, source: ContextSource) -> bool {
-        self.paste.flow.as_ref().is_some_and(|f| f.source == source && f.step == PasteStep::SigningIn)
-    }
-
-    pub fn paste_sign_in_failed(&mut self, why: String, cx: &mut Context<Self>) {
-        self.set_paste_step(PasteStep::Chrome, Some(why), cx);
-    }
-
-    pub fn paste_sign_in_cancelled(&mut self, cx: &mut Context<Self>) {
-        if self.paste.flow.as_ref().is_some_and(|f| f.step == PasteStep::SigningIn) {
-            self.set_paste_step(PasteStep::SignIn, None, cx);
-        }
-    }
-
-    pub fn paste_skip_sign_in(&mut self, cx: &mut Context<Self>) {
-        self.set_paste_step(PasteStep::Chrome, None, cx);
-    }
-
-    /// "Read it from Chrome": ask first.
-    pub fn paste_chrome(&mut self, cx: &mut Context<Self>) {
-        self.set_paste_step(PasteStep::Consent, None, cx);
-    }
-
-    /// "Use Chrome": open the page in a background tab of the user's Chrome, copy its text, close the tab.
-    pub fn paste_use_chrome(&mut self, cx: &mut Context<Self>) {
-        let Some(flow) = self.paste.flow.clone() else { return };
-        let seq = self.paste.seq;
-        self.set_paste_step(PasteStep::Reading("Reading it from Chrome…".into()), None, cx);
-        let url = flow.url.clone();
-        let task = cx.background_executor().spawn(async move { read_from_chrome(&url) });
+        let (t3c, models, url, cancel) = (self.t3.clone(), self.models.clone(), flow.url.clone(), flow.cancel.clone());
         cx.spawn(async move |this, cx| {
-            let res = task.await;
-            let _ = this.update(cx, |s, cx| {
-                if s.paste.seq != seq {
+            if let Some(read) = direct {
+                let (res, auth) = cx.background_executor().spawn(async move { read() }).await;
+                let filed = this.update(cx, |s, cx| {
+                    s.keep_auth(auth);
+                    let doc = res.ok()?;
+                    let how = if flow.source == ContextSource::Link { "Read as a public page.".into() } else { format!("Read with {name}.") };
+                    s.paste_file(&flow, doc, &how, cx);
+                    Some(())
+                });
+                if !matches!(filed, Ok(None)) {
                     return;
                 }
-                match res {
-                    Ok((title, text)) => {
-                        let adapter = adapter_for(flow.source);
-                        let title = if title.trim().is_empty() { default_title_for_url(&flow.url) } else { crate::context_adapter::cap_title(title.trim()) };
-                        let doc = NormalizedContext { source: flow.source, url: flow.url.clone(), title, doc_kind: adapter.infer_doc_kind(&flow.url), text: Some(text), fetched_at: Some(t3::now_iso()), via: ContextVia::Browser };
-                        s.paste_file(doc, "read from Chrome".into(), cx);
+            }
+            if let Some(plan) = plan {
+                let task = cx.background_executor().spawn(async move {
+                    let target = match plan {
+                        AgentFetchPlan::CardThread { thread_id } => t3::thread_agent_target(&t3c, &thread_id)?,
+                        AgentFetchPlan::ChosenModel(t) => t,
+                    };
+                    let key = format!("collabcore:paste:{}", uuid::Uuid::new_v4());
+                    t3::fetch_context_via_agent(&t3c, &t3::ladder(&models, &target), &url, None, &key, &cancel)
+                });
+                let res = task.await;
+                let filed = this.update(cx, |s, cx| {
+                    match res {
+                        Ok(t3::AgentFetchOutcome::Fetched { doc, agent_name, read_by, .. }) => {
+                            let who = if read_by.is_empty() { agent_name } else { read_by };
+                            s.paste_file(&flow, doc, &format!("Read with {who}."), cx);
+                            return true;
+                        }
+                        Ok(t3::AgentFetchOutcome::NoConnector { .. } | t3::AgentFetchOutcome::AuthRequired { .. }) => s.paste.no_connector.push(flow.source),
+                        _ => {}
                     }
-                    Err(why) => s.set_paste_step(PasteStep::ChromeFailed(why), None, cx),
+                    false
+                });
+                if !matches!(filed, Ok(false)) {
+                    return;
                 }
+            }
+            let _ = this.update(cx, |s, cx| s.paste_chrome(flow, None, cx));
+        })
+        .detach();
+    }
+
+    /// Reads the page in the person's Chrome. A Figma design gives a picture for the screen map with this id.
+    fn paste_chrome(&mut self, mut flow: PasteFlow, map_id: Option<String>, cx: &mut Context<Self>) {
+        if flow.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        flow.offer = Some(flow.source).filter(|s| matches!(adapter_for(*s).mcp_support(), McpSupport::Supported { .. }));
+        self.paste_step(&flow, PasteStep::Reading("Reading in your Chrome…".into()), cx);
+        let (url, models, cancel, picture) = (flow.url.clone(), self.models.clone(), flow.cancel.clone(), map_id.is_some());
+        let (tx, mut readers) = futures::channel::mpsc::unbounded::<Reader>();
+        let task = cx.background_executor().spawn(async move {
+            chrome::read(&url, picture, &models, &cancel, &move |r| {
+                let _ = tx.unbounded_send(r);
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let mut by = Reader::Claude;
+            while let Some(r) = readers.next().await {
+                by = r;
+                let _ = this.update(cx, |s, cx| s.paste_step(&flow, PasteStep::Reading(format!("Reading in your Chrome with {}…", r.name())), cx));
+            }
+            let res = task.await;
+            let _ = this.update(cx, |s, cx| {
+                let step = match res {
+                    Ok(page) => {
+                        // Codex only looks, so it can't close the tab that was opened for it.
+                        let open = if by == Reader::Codex { " Its tab is still open." } else { "" };
+                        let how = format!("Read from your Chrome with {}.{open}", by.name());
+                        return match map_id {
+                            Some(id) => s.paste_picture(&flow, id, page, cx),
+                            None => {
+                                let title = if page.title.trim().is_empty() { default_title_for_url(&flow.url) } else { cap_title(page.title.trim()) };
+                                let doc = NormalizedContext {
+                                    source: flow.source,
+                                    url: flow.url.clone(),
+                                    title,
+                                    doc_kind: adapter_for(flow.source).infer_doc_kind(&flow.url),
+                                    text: Some(cap_text(&page.text, MAX_STORED_TEXT_CHARS)),
+                                    fetched_at: Some(t3::now_iso()),
+                                    via: ContextVia::Browser,
+                                };
+                                s.paste_file(&flow, doc, &how, cx)
+                            }
+                        };
+                    }
+                    Err(ChromeError::Cancelled) => return,
+                    Err(ChromeError::NeedsSignIn(site)) => PasteStep::NeedsSignIn(site),
+                    Err(ChromeError::ExtensionMissing) => PasteStep::AddExtension,
+                    Err(ChromeError::Failed(why)) => PasteStep::Failed(format!("{why} The link is kept.")),
+                };
+                // The link is worth keeping without its text: Try again fills the same item.
+                if flow.item.is_none() {
+                    match s.attach_normalized_context(adapter_for(flow.source).normalize_link(&flow.url, None), flow.scope.clone(), cx) {
+                        Ok(id) => flow.item = Some(id),
+                        Err(e) => return s.paste_step(&flow, PasteStep::Failed(e), cx),
+                    }
+                }
+                s.paste_step(&flow, step, cx);
             });
         })
         .detach();
     }
 
-    /// "Keep as link": the URL alone, no text.
-    pub fn paste_keep(&mut self, cx: &mut Context<Self>) {
-        let Some(flow) = self.paste.flow.clone() else { return };
-        let doc = adapter_for(flow.source).normalize_link(&flow.url, None);
-        self.paste_file(doc, "kept as a link".into(), cx);
-    }
-
-    pub fn paste_dismiss(&mut self, cx: &mut Context<Self>) {
-        self.paste.seq += 1;
-        self.paste.flow = None;
-        cx.notify();
-    }
-
-    fn paste_file(&mut self, doc: NormalizedContext, how: String, cx: &mut Context<Self>) {
-        let Some(flow) = self.paste.flow.clone() else { return };
-        let line = match self.attach_normalized_context(doc, flow.scope.clone(), cx) {
-            Ok(_) => format!("Filed under {} · {how}", group_of(flow.source)),
-            Err(e) => e,
+    /// Files what was read: into the item this link already has, or as a new one.
+    fn paste_file(&mut self, flow: &PasteFlow, doc: NormalizedContext, how: &str, cx: &mut Context<Self>) {
+        if flow.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut flow = flow.clone();
+        let step = match &flow.item {
+            Some(id) => {
+                let changed = self.put_content(id, doc, false, cx);
+                PasteStep::Done(format!("{} {how}", if changed { "Updated." } else { "Nothing new." }))
+            }
+            None => match self.attach_normalized_context(doc, flow.scope.clone(), cx) {
+                Ok(id) => {
+                    flow.item = Some(id);
+                    PasteStep::Done(format!("Added to {}. {how}", self.paste_place(&flow.scope)))
+                }
+                Err(e) => PasteStep::Failed(e),
+            },
         };
-        self.set_paste_step(PasteStep::Done(line), None, cx);
+        self.paste_step(&flow, step, cx);
+    }
+
+    fn paste_place(&self, scope: &ContextScope) -> String {
+        match scope {
+            ContextScope::Thread { card_id } => self.card(card_id).map_or("the thread".into(), |c| c.title),
+            ContextScope::Board => "the project".into(),
+        }
+    }
+
+    // ---------- Figma designs ----------
+
+    /// A design goes to the screen map. The same file again refreshes its map.
+    fn paste_design(&mut self, flow: PasteFlow, cx: &mut Context<Self>) {
+        let key = design_key(&flow.url);
+        let old = self.board.as_ref().and_then(|b| b.maps.values().find(|m| m.by == self.my_id() && m.source == MapSource::Figma && figma::file_key(&m.url) == key)).cloned();
+        let map_id = old.as_ref().map_or_else(|| uuid::Uuid::new_v4().to_string(), |m| m.id.clone());
+        if self.maps.busy.contains_key(&map_id) {
+            return self.paste_step(&flow, PasteStep::Done("Already reading this design.".into()), cx);
+        }
+        let connector = self.is_source_connected(ContextSource::Figma) || !self.paste.no_connector.contains(&ContextSource::Figma);
+        let Some(model) = self.map_model().filter(|_| connector) else { return self.paste_chrome(flow, Some(map_id), cx) };
+        self.paste_step(&flow, PasteStep::Reading("Reading the screens from Figma…".into()), cx);
+        self.paste.maps.push((map_id.clone(), flow.clone()));
+        let url = old.as_ref().map_or(flow.url, |m| m.url.clone());
+        self.start_ingest(map_id, url, MapSource::Figma, old, model, cx);
+    }
+
+    /// A map finished. One that a pasted link started tells so there, or gets its picture from Chrome.
+    pub(crate) fn paste_map_done(&mut self, map_id: &str, error: Option<&MapError>, cx: &mut Context<Self>) {
+        let Some(at) = self.paste.maps.iter().position(|(id, _)| id == map_id) else { return };
+        let (_, flow) = self.paste.maps.remove(at);
+        let Some(error) = error else {
+            self.design_filed(&flow, map_id, cx);
+            return self.paste_step(&flow, PasteStep::Done("Added to the screen map. Read with Figma.".into()), cx);
+        };
+        if matches!(error, MapError::NoConnector(_) | MapError::NeedsSignIn(_)) {
+            self.paste.no_connector.push(ContextSource::Figma);
+        }
+        self.paste_chrome(flow, Some(map_id.to_string()), cx);
+    }
+
+    /// The design is on the map now: its thread uses it, and the bare link that stood in for it goes away.
+    fn design_filed(&mut self, flow: &PasteFlow, map_id: &str, cx: &mut Context<Self>) {
+        self.maps.errors.remove(map_id);
+        if let ContextScope::Thread { card_id } = &flow.scope
+            && self.card(card_id).is_some_and(|c| !c.scope.sources.iter().any(|s| s == map_id))
+        {
+            self.toggle_scope(card_id.clone(), map_id.to_string(), cx);
+        }
+        if let Some(id) = flow.item.clone() {
+            self.remove_context(id, cx);
+        }
+    }
+
+    /// The visible part of a design as one screen. A later read with a connector replaces it with the real screens.
+    fn paste_picture(&mut self, flow: &PasteFlow, map_id: String, page: ChromePage, cx: &mut Context<Self>) {
+        if flow.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let (Some(png), Some(board)) = (page.picture, self.board.as_ref()) else { return };
+        let (me, now) = (self.my_id().to_string(), t3::now_iso());
+        let title = cap_title(page.title.trim_end_matches(" – Figma").trim());
+        let title = if title.is_empty() { default_title_for_url(&flow.url) } else { title };
+        let node = flow.url.split_once("node-id=").map_or("file", |(_, n)| n.split(['&', '#']).next().unwrap_or("file"));
+        let frame_id = format!("chrome-{}", node.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(60).collect::<String>());
+        let content = (board.sharing_mode == SharingMode::Stored).then(|| content_id(&map_id, &frame_id));
+        let is_new = !board.maps.contains_key(&map_id);
+        let hash = figma::save_image(&self.cfg.data_dir, &map_id, &frame_id, &png);
+        let item = MapItem {
+            id: frame_id.clone(),
+            parent_id: None,
+            title: title.clone(),
+            url: safe_url(&flow.url),
+            kind: MapItemKind::Frame,
+            summary: "Picture of the design, read from Chrome.".into(),
+            edited_at: now.clone(),
+            contracts: vec![],
+            content_id: content.clone(),
+            hash: Some(hash),
+            duplicate_of: None,
+            ingested: Ingested { by: me.clone(), model: "Chrome".into(), at: now.clone() },
+            changed: None,
+            node_content_id: None,
+            node_hash: None,
+        };
+        let map = ContextMap { id: map_id.clone(), by: me, source: MapSource::Figma, title, url: safe_url(&flow.url), refreshed_at: None, version: None, canonical_of: None, items: Default::default() };
+        let items = Op::MapItems { map_id: map_id.clone(), upsert: vec![item], remove: vec![], refreshed_at: Some(Some(now)), version: None };
+        for op in is_new.then_some(Op::MapPut { map }).into_iter().chain([items]) {
+            if self.send(op.clone(), cx)
+                && let Some(b) = self.board.as_mut()
+            {
+                apply_op(b, &op);
+            }
+        }
+        if let (Some(id), Some(tr)) = (content, self.transport.clone()) {
+            let (done, errors) = (self.maps.uploads.clone(), self.maps.upload_errors.clone());
+            cx.background_executor().spawn(async move { upload_raws(tr, vec![(id, png)], done, errors) }).detach();
+        }
+        self.design_filed(flow, &map_id, cx);
+        self.paste_step(flow, PasteStep::Done("Added a picture of the design to the screen map.".into()), cx);
+    }
+
+    // ---------- the person's actions ----------
+
+    /// Try again, for the same item.
+    pub fn paste_retry(&mut self, cx: &mut Context<Self>) {
+        if let Some(f) = self.paste.flow.clone() {
+            self.paste_start(f.item, f.url, f.scope, cx);
+        }
+    }
+
+    /// Stops the read in progress, or closes the line of a finished one.
+    pub fn paste_dismiss(&mut self, cx: &mut Context<Self>) {
+        if let Some(f) = self.paste.flow.take() {
+            if matches!(f.step, PasteStep::Reading(_)) {
+                f.cancel.store(true, Ordering::Relaxed);
+                self.refreshing_context.retain(|id| Some(id) != f.item.as_ref());
+            }
+            cx.notify();
+        }
+    }
+
+    /// "Open in Chrome" and "Add Claude in Chrome": the page to sign in to, or the extension's store page.
+    pub fn paste_open_chrome(&mut self, cx: &mut Context<Self>) {
+        let Some(f) = &self.paste.flow else { return };
+        let url = if f.step == PasteStep::AddExtension { chrome::EXTENSION_URL.to_string() } else { f.url.clone() };
+        self.last_open_url = Some(url.clone());
+        let task = cx.background_executor().spawn(async move { chrome::open_in_chrome(&url, false) });
+        cx.spawn(async move |this, cx| {
+            if let Err(ChromeError::Failed(why)) = task.await {
+                let _ = this.update(cx, |s, cx| s.toast(why, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The quiet offer: connect the source, then read the link with it.
+    pub fn paste_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(f) = self.paste.flow.as_mut() else { return };
+        let Some(source) = f.offer else { return };
+        f.step = PasteStep::Connecting(Box::new(f.step.clone()));
+        self.connect_context_source(source, ContextMenuTarget::Board, window, cx);
+    }
+
+    /// True while a pasted link waits on this source's sign-in.
+    pub fn paste_owns_connect(&self, source: ContextSource) -> bool {
+        self.paste.flow.as_ref().is_some_and(|f| f.source == source && matches!(f.step, PasteStep::Connecting(_)))
+    }
+
+    pub fn paste_sign_in_failed(&mut self, why: String, cx: &mut Context<Self>) {
+        self.paste_sign_in_cancelled(cx);
+        self.toast(why, cx);
+    }
+
+    pub fn paste_sign_in_cancelled(&mut self, cx: &mut Context<Self>) {
+        if let Some(f) = self.paste.flow.as_mut()
+            && let PasteStep::Connecting(before) = f.step.clone()
+        {
+            f.step = *before;
+            cx.notify();
+        }
+    }
+
+    /// A file dropped on the project goes to its thread: the selected one, else my main one. The room keeps files on threads only.
+    pub fn drop_context_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let mine = |c: &ThreadCard| c.owner_id == self.my_id();
+        let main = || self.threads_on_board().into_iter().find(|c| mine(c) && c.parent_id.is_none()).map(|c| c.id);
+        let Some(card_id) = self.selected.clone().or_else(main) else {
+            return self.toast("Add a thread first, then drop the file.", cx);
+        };
+        if let Err(e) = self.add_context_file_from_path(&card_id, &path, cx) {
+            self.toast(e, cx);
+        }
     }
 
     pub fn paste_state(&self) -> serde_json::Value {
@@ -331,22 +499,10 @@ impl CollabCore {
                 "url": f.url,
                 "source": group_of(f.source),
                 "step": f.step.key(),
-                "line": self.paste_line(f),
-                "why": f.why,
+                "line": f.step.line(),
+                "item": f.item,
+                "offer": f.offer.map(|s| s.label()),
             }),
-        }
-    }
-
-    fn paste_line(&self, f: &PasteFlow) -> String {
-        let display = adapter_for(f.source).display_name();
-        match &f.step {
-            PasteStep::Reading(t) => t.clone(),
-            PasteStep::SignIn => format!("{display} isn't connected."),
-            PasteStep::SigningIn => format!("Signing in to {display}…"),
-            PasteStep::Chrome => "No connection could read this.".into(),
-            PasteStep::Consent => "Can I use your Chrome to read this one page? I open it in a background tab, copy its text, and close it.".into(),
-            PasteStep::ChromeFailed(why) => why.clone(),
-            PasteStep::Done(t) => t.clone(),
         }
     }
 
@@ -356,29 +512,20 @@ impl CollabCore {
             self.inputs.paste_url.update(cx, |s, cx| s.set_value("", window, cx));
         }
         let status = self.paste.flow.clone().map(|f| {
-            let line = self.paste_line(&f);
-            let warn = matches!(f.step, PasteStep::ChromeFailed(_));
-            let why = f.why.clone().filter(|_| matches!(f.step, PasteStep::SignIn | PasteStep::Chrome));
-            let actions: Vec<AnyElement> = match f.step {
-                PasteStep::SignIn => vec![
-                    button("paste-sign-in", "Sign in", Kind::Primary, false, cx.listener(|s, _, window, cx| s.paste_sign_in(window, cx))),
-                    button("paste-skip-sign-in", "Can't sign in", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.paste_skip_sign_in(cx))),
-                ],
-                PasteStep::Chrome => vec![
-                    button("paste-chrome", "Read it from Chrome", Kind::Primary, false, cx.listener(|s, _, _, cx| s.paste_chrome(cx))),
-                    button("paste-keep", "Keep as link", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.paste_keep(cx))),
-                ],
-                PasteStep::Consent => vec![
-                    button("paste-use-chrome", "Use Chrome", Kind::Primary, false, cx.listener(|s, _, _, cx| s.paste_use_chrome(cx))),
-                    button("paste-keep", "Keep as link", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.paste_keep(cx))),
-                ],
-                PasteStep::ChromeFailed(_) => vec![
-                    button("paste-use-chrome", "Try again", Kind::Secondary, false, cx.listener(|s, _, _, cx| s.paste_use_chrome(cx))),
-                    button("paste-keep", "Keep as link", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.paste_keep(cx))),
-                ],
-                PasteStep::Done(_) => vec![link("paste-dismiss", "Close", cx.listener(|s, _, _, cx| s.paste_dismiss(cx))).into_any_element()],
-                PasteStep::Reading(_) | PasteStep::SigningIn => vec![],
+            let warn = matches!(f.step, PasteStep::Failed(_));
+            let retry = |cx: &mut Context<Self>| button("paste-retry", "Try again", Kind::Secondary, false, cx.listener(|s, _, _, cx| s.paste_retry(cx)));
+            let open = |label: &str, cx: &mut Context<Self>| button("paste-open-chrome", label.to_string(), Kind::Primary, false, cx.listener(|s, _, _, cx| s.paste_open_chrome(cx)));
+            let mut actions: Vec<AnyElement> = match f.step {
+                PasteStep::NeedsSignIn(_) => vec![open("Open in Chrome", cx), retry(cx)],
+                PasteStep::AddExtension => vec![open("Add Claude in Chrome", cx), retry(cx)],
+                PasteStep::Failed(_) => vec![retry(cx)],
+                PasteStep::Reading(_) | PasteStep::Connecting(_) | PasteStep::Done(_) => vec![],
             };
+            let offer = f.offer.filter(|_| !matches!(f.step, PasteStep::Connecting(_)));
+            if !matches!(f.step, PasteStep::Connecting(_)) {
+                let label = if matches!(f.step, PasteStep::Reading(_)) { "Cancel" } else { "Close" };
+                actions.push(link("paste-dismiss", label, cx.listener(|s, _, _, cx| s.paste_dismiss(cx))).into_any_element());
+            }
             div()
                 .id("paste-status")
                 .max_w(px(620.))
@@ -393,15 +540,15 @@ impl CollabCore {
                 .border_color(c(LINE))
                 .shadow_lg()
                 .child(div().text_size(px(11.5)).text_color(c(MUTED)).truncate().child(f.url.clone()))
-                .when_some(why, |d, w| d.child(div().text_size(px(12.)).text_color(c(MUTED)).child(w)))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(10.))
-                        .child(div().id("paste-line").flex_1().min_w_0().text_color(c(if warn { WARN } else { TEXT })).child(line).test_support())
+                        .child(div().id("paste-line").flex_1().min_w_0().text_color(c(if warn { WARN } else { TEXT })).child(f.step.line()).test_support())
                         .children(actions),
                 )
+                .when_some(offer, |d, s| d.child(div().flex().child(button("paste-connect", format!("Connect {} for faster reads", s.label()), Kind::Ghost, false, cx.listener(|s, _, window, cx| s.paste_connect(window, cx))))))
                 .test_support()
         });
         div()
@@ -471,7 +618,7 @@ pub fn read_public_page(url: &str) -> Result<(String, String), String> {
     if text.chars().count() < 500 {
         return Err("The page showed too little text without a sign-in.".into());
     }
-    let title = title.filter(|t| !t.is_empty()).map(|t| crate::context_adapter::cap_title(&t)).unwrap_or_else(|| default_title_for_url(url));
+    let title = title.filter(|t| !t.is_empty()).map(|t| cap_title(&t)).unwrap_or_else(|| default_title_for_url(url));
     Ok((title, cap_text(&text, MAX_STORED_TEXT_CHARS)))
 }
 
@@ -520,67 +667,4 @@ fn html_text(html: &str) -> (Option<String>, String) {
 
 fn decode(s: &str) -> String {
     s.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&amp;", "&")
-}
-
-/// The AppleScript run by osascript. The URL is `item 1 of argv`, never part of the script text.
-const CHROME_SCRIPT: [&str; 18] = [
-    "on run argv",
-    "set u to item 1 of argv",
-    "tell application \"Google Chrome\"",
-    "if (count of windows) is 0 then make new window",
-    "set w to front window",
-    "set keep to active tab index of w",
-    "set t to make new tab at end of tabs of w with properties {URL:u}",
-    "set active tab index of w to keep",
-    "repeat 80 times",
-    "if not (loading of t) then exit repeat",
-    "delay 0.25",
-    "end repeat",
-    "set r to execute t javascript \"document.title + String.fromCharCode(10) + document.body.innerText\"",
-    "close t",
-    "return r",
-    "end tell",
-    "end run",
-    "",
-];
-
-fn osascript() -> String {
-    #[cfg(feature = "automation")]
-    if let Ok(p) = std::env::var("COLLABCORE_OSASCRIPT") {
-        return p;
-    }
-    "/usr/bin/osascript".into()
-}
-
-/// Reads one page from the user's signed-in Chrome: a background tab, its text, then the tab is closed.
-pub fn read_from_chrome(url: &str) -> Result<(String, String), String> {
-    let mut cmd = std::process::Command::new(osascript());
-    for line in CHROME_SCRIPT.iter().filter(|l| !l.is_empty()) {
-        cmd.arg("-e").arg(line);
-    }
-    cmd.arg(url);
-    let out = cmd.output().map_err(|e| format!("Couldn't start AppleScript ({e})."))?;
-    if !out.status.success() {
-        return Err(chrome_error(&String::from_utf8_lossy(&out.stderr)));
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).to_string();
-    let (title, text) = raw.split_once('\n').unwrap_or(("", raw.as_str()));
-    let text = text.trim();
-    if text.is_empty() {
-        return Err("Chrome showed no text on this page. Keep the link instead.".into());
-    }
-    Ok((title.trim().to_string(), cap_text(text, MAX_STORED_TEXT_CHARS)))
-}
-
-fn chrome_error(err: &str) -> String {
-    if err.contains("-1743") {
-        "macOS blocked CollabCore from using Chrome. Open System Settings › Privacy & Security › Automation, turn on Google Chrome under CollabCore, then click Try again.".into()
-    } else if err.contains("JavaScript through AppleScript") || err.contains("JavaScript from Apple Events") {
-        "In Chrome, choose View › Developer › Allow JavaScript from Apple Events, then click Try again.".into()
-    } else if err.contains("-1728") || err.contains("-10814") || err.contains("-2700") && err.contains("Google Chrome") {
-        "Google Chrome isn't installed. Keep the link instead.".into()
-    } else {
-        let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("unknown error").trim();
-        format!("Chrome couldn't read the page ({}).", first.chars().take(160).collect::<String>())
-    }
 }
