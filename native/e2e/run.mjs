@@ -5342,10 +5342,12 @@ setTimeout(() => {
       const sent = await waitFor(() => t323.control.calls.find((c) => c.name === "t3_thread_launch")?.arguments.message, 15000, "launch message sent");
       check(sent.includes("FEE_RULES_V1") && sent.includes('[from the thread above, "Pricing"]'), "flow: the child's launch message has the parent's page, and says it comes from the parent");
       check(sent.includes(`call the CollabCore tool list_context with cardId "${child.id}"`), "flow: the launch message tells the agent to ask for the newest context before new work");
+      check(/call get_page with an item's id/.test(sent), "flow: the launch message says how to read an item's text");
       const listed = await pull(dataF, "list_context", { cardId: child.id });
       const got = await pull(dataF, "get_page", { id, cardId: child.id });
       check(listed.items.length === 1 && listed.items[0].id === id && listed.items[0].from.cardId === parent.id && listed.items[0].freshness === "latest" && listed.items[0].addedBy === "Ava", "flow: list_context gives the child its parent's item, with who, where from and how fresh");
       check(got.text.includes("FEE_RULES_V1") && !!(await pull(dataF, "get_page", { id })).error, "flow: get_page gives the text to the thread that may see it, and refuses without a thread");
+      check(/call get_page/.test(listed.howToRead), "flow: list_context says how to read a text");
 
       // What the child adds is visible to the parent, marked as the child's.
       const note = path.join(tmp, "fee-notes.txt");

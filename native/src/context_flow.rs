@@ -188,7 +188,7 @@ impl Copies<'_> {
             lines.push(format!("{first} [from {}]{note}", self.from_words(&c.from)));
             lines.extend(rest.map(String::from));
         }
-        lines.push(format!("Before new work, call the CollabCore tool list_context with cardId \"{card_id}\": it always has the newest copy of this thread's context."));
+        lines.push(format!("Before new work, call the CollabCore tool list_context with cardId \"{card_id}\": it always has the newest list of this thread's context. Then call get_page with an item's id and the same cardId to read its text."));
         lines
     }
 

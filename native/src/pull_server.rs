@@ -255,7 +255,7 @@ fn call(data: &Mutex<PullData>, name: &str, args: &Value) -> Result<Value, Strin
                 None => board.maps.values().flat_map(|m| tree_rows(m).into_iter().map(move |(_, i)| page_json(m, i))).collect(),
             };
             let maps: Vec<Value> = board.maps.values().map(|m| json!({ "id": m.id, "title": m.title, "url": m.url, "source": source_word(m.source), "refreshedAt": m.refreshed_at })).collect();
-            Ok(json!({ "items": copies.list(card), "maps": maps, "pages": pages }))
+            Ok(json!({ "howToRead": "This list leaves out the texts. To read the text of an item or a page, call get_page with its id and your cardId.", "items": copies.list(card), "maps": maps, "pages": pages }))
         }
         "get_page" => {
             let id = args["id"].as_str().ok_or("id is required")?;
