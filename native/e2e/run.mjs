@@ -1333,11 +1333,15 @@ try {
   check(db.selectedLaunchPreview.includes("UNIQUE_MCP_BODY_V2"), "DB: launch message includes direct-fetched Notion text");
 
   // Assert room SQLite storage AND room WebSocket traffic contain ZERO content bytes!
-  const roomStorageFiles = listFilesRecursive(path.join(tmp, "room"));
-  const roomStorageHasContent = roomStorageFiles.some((f) => {
-    const buf = readFileSync(f);
-    return buf.includes(Buffer.from("UNIQUE_MCP_BODY_V2")) || buf.includes(Buffer.from("UNIQUE_DIRECT_PDF_MARKER_987654"));
-  });
+  const roomStorage = await waitFor(async () => {
+    try {
+      return listFilesRecursive(path.join(tmp, "room")).map((f) => readFileSync(f));
+    } catch (e) {
+      // SQLite removed its -wal or -shm file after the listing: read all files again.
+      if (e.code !== "ENOENT") throw e;
+    }
+  }, 10000, "room storage read");
+  const roomStorageHasContent = roomStorage.some((buf) => buf.includes(Buffer.from("UNIQUE_MCP_BODY_V2")) || buf.includes(Buffer.from("UNIQUE_DIRECT_PDF_MARKER_987654")));
   check(
     tcpTap.byteCount() > 0 &&
       !tcpTap.contains("UNIQUE_MCP_BODY_V2") &&
