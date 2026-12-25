@@ -290,7 +290,7 @@ impl CollabCore {
         if self.connection == Connection::AwaitingApproval {
             let view = match self.web_view(window, cx) {
                 Ok(view) => view.native.clone().into_any_element(),
-                Err(e) => div().p(px(24.)).text_color(c(MUTED)).child(format!("Couldn't show T3 Code here: {e}")).into_any_element(),
+                Err(e) => div().p(px(24.)).text_color(c(MUTED)).child(format!("Couldn't show the thread here: {e}")).into_any_element(),
             };
             return scrim
                 .child(
