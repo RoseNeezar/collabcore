@@ -251,7 +251,8 @@ impl CollabCore {
             y: 0.,
             updated_at: crate::t3::now_iso(),
             owner_id: self.my_id().into(),
-            parent_id: parent,
+            // A teammate can delete the parent just before.
+            parent_id: parent.filter(|p| self.card(p).is_some()),
             title,
             goal,
             t3: None,
@@ -1015,6 +1016,9 @@ impl CollabCore {
         self.tree.menu = None;
         if act == CardAct::Open {
             return self.open_card(id.to_string(), cx);
+        }
+        if self.card(id).is_none() {
+            return;
         }
         self.select(Some(id.to_string()), cx);
         if act == CardAct::Child {

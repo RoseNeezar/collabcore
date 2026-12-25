@@ -4278,7 +4278,8 @@ try {
     await V.snapTo(shots, "map-attachments.png");
     await V.click(`map-item-${img.id}`);
     const vToken = tokenOf(dataV);
-    const jobText = JSON.stringify((await mcp(vToken, "t3_thread_read", { threadId: v.contextMaps.jobThreads[0], limit: 50 }))?.result?.structuredContent?.items ?? []);
+    const jobItems = (await mcp(vToken, "t3_thread_read", { threadId: v.contextMaps.jobThreads[0], limit: 50, maxCharsPerItem: 20000 }))?.result?.structuredContent?.items ?? [];
+    const jobText = JSON.stringify(jobItems.filter((i) => i.type === "user_message"));
     const at = jobText.indexOf("You run one job of the CollabCore ingest skill");
     check(
       at >= 0 && jobText.includes("The job `read-items` follows them") && jobText.includes("# CollabCore ingest") && jobText.includes("CollabCore holds no source keys"),
@@ -4388,7 +4389,7 @@ try {
       `pull server: the app sends t3_mcp_server_update with the board's project, the name "collabcore", and this app's pull server URL and token (${JSON.stringify(reg && { ...reg, server: { ...reg.server, headers: "…" } })})`,
     );
 
-    console.log("scenario 19: the item cap shows on the map card");
+    console.log("scenario 19: the item cap shows in the source's panel");
     await firstRun(W, "Wyn");
     await storedBoard(W, `Cap board ${TAG}`);
     await connectByPaste(W, tree.rootUrl, "Notion", treeMcp19);
@@ -4400,8 +4401,8 @@ try {
       cmap.items.filter((i) => i.kind === "page").length === 3 && JSON.stringify(w.contextMaps.cut[cmap.id]) === "[3,6]",
       `cap: with the cap at 3 (test build), the crawl kept 3 pages and counted 6 seen (${JSON.stringify(w.contextMaps.cut)}; items ${JSON.stringify(cmap.items.map((i) => i.kind))})`,
     );
-    check(await W.exists(`map-cut-${cmap.id}`), "cap: the map card shows the line \"Map stopped at 3 of 6+ pages\"");
-    await W.reveal(`map-cut-${cmap.id}`);
+    await W.click(`node-map-${cmap.id}`);
+    check(await W.exists(`map-cut-${cmap.id}`), "cap: the source's panel says that the map stopped at 3 of 6+ pages");
     await W.snapTo(shots, "map-cut.png");
 
     v = await V.state();

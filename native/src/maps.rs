@@ -749,7 +749,10 @@ pub fn run_ingest(mut job: IngestJob) -> Result<IngestResult, (MapError, Option<
     let (mut changed, mut remove) = diff(job.existing.as_ref(), &pages);
     // Siblings share a batch, so the agent can compare near-duplicate pages.
     changed.sort_by(|a, b| (a.parent_id.as_deref(), a.title.to_lowercase()).cmp(&(b.parent_id.as_deref(), b.title.to_lowercase())));
-    let (readings, err) = if changed.is_empty() { (HashMap::new(), None) } else { read_items(&runner, job.source, &changed) };
+    let (readings, mut err) = if changed.is_empty() { (HashMap::new(), None) } else { read_items(&runner, job.source, &changed) };
+    if changed.iter().any(|p| !readings.contains_key(&p.id)) {
+        err.get_or_insert(MapError::Failed("The agent left them out.".into()));
+    }
     let now = t3::now_iso();
     let mut upsert = Vec::new();
     let mut raws = Vec::new();
@@ -1103,11 +1106,14 @@ impl CollabCore {
             }
         }
         let version_moved = r.version.is_some() && self.board.as_ref().and_then(|b| b.maps.get(map_id)).and_then(|m| m.version.clone()) != r.version;
+        self.maps.checked.remove(map_id);
         if r.unchanged || (r.upsert.is_empty() && r.remove.is_empty() && !version_moved) {
-            self.maps.checked.insert(map_id.into(), t3::now_iso());
+            // A page that changed and was not read is not "no changes".
+            if r.error.is_none() {
+                self.maps.checked.insert(map_id.into(), t3::now_iso());
+            }
             return;
         }
-        self.maps.checked.remove(map_id);
         let now = t3::now_iso();
         let chunks: Vec<&[MapItem]> = if r.upsert.is_empty() { vec![&[]] } else { r.upsert.chunks(CHUNK).collect() };
         let last = chunks.len() - 1;
