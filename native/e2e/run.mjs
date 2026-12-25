@@ -5905,6 +5905,7 @@ setTimeout(() => {
         throw err;
       });
       check(true, `engine: the thread page shows the chat (${text.length} characters)`);
+      check(/Haiku [\d.]+\n(Max|Extra High|xHigh)\b/i.test(text), `engine: a small model picked by hand runs at its top effort (${/Haiku [\d.]+\n[^\n]*/.exec(text)?.[0].replace("\n", " ")})`);
       await snap(E, "engine-thread.png");
       check(!text.includes("[hidden]"), "engine: the page is live, not paused behind other windows");
       const written = [path.join(data, "engine/engine.log"), path.join(tmp, "Eng1.log")].map((f) => readFileSync(f, "utf8")).join("\n");

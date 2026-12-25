@@ -551,7 +551,7 @@ impl Model {
     }
 
     /// The highest effort the model offers: a small model reads badly at low effort, so its rung runs at its top.
-    fn top_effort_option(&self) -> Option<Value> {
+    pub fn top_effort_option(&self) -> Option<Value> {
         ["max", "xhigh", "high"].iter().find_map(|l| self.effort_option(l))
     }
 

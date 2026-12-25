@@ -2591,7 +2591,7 @@ impl CollabCore {
 
     /// The model a card starts on: the person's pick, else Auto (engine.rs).
     fn launch_model(&self, card: &ThreadCard) -> Option<(Model, Option<Value>)> {
-        self.picked_model().map(|m| (m, None)).or_else(|| crate::engine::auto_model(card, self.board.as_ref()?, &self.models))
+        self.picked_model().map(|m| (m.clone(), crate::t3::is_small(&m).then(|| m.top_effort_option()).flatten())).or_else(|| crate::engine::auto_model(card, self.board.as_ref()?, &self.models))
     }
 
     pub(crate) fn open_external(&mut self, url: &str, cx: &mut Context<Self>) {
