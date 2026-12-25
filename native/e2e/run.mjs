@@ -5621,8 +5621,8 @@ setTimeout(() => {
     const room3 = await makeRoom("Open networks");
     const [O, Q] = [await join("Otto", tcpTap, {}, room3), await join("Quin", tcpTap, {}, room3)];
     const card3 = await O.newThread("Direct thread", { goal: "Share directly" });
-    const direct = await share(O, Q, card3, "direct.pdf", pdf("UNIQUE_RELAY_MARK_4", 48 * 1024), 20000);
-    check(direct.same && direct.via !== "relay" && !tcpTap.contains("/relay/"), `relay: with open networks the file goes straight to the teammate and the relay stays unused (via ${direct.via}, ${direct.seconds} s)`);
+    const direct = await share(O, Q, card3, "direct.pdf", pdf("UNIQUE_RELAY_MARK_4", 24 * 1024 * 1024), 60000);
+    check(direct.same && direct.via !== "relay" && !tcpTap.contains("/relay/"), `relay: with open networks a 24 MB file goes straight to the teammate and the relay stays unused (via ${direct.via}, ${direct.seconds} s)`);
     await Promise.all([O.stop(), Q.stop()]);
     const room4 = await makeRoom("Same network only", { kind: "none" });
     const [K, L] = [await join("Kim", tcpTap, {}, room4), await join("Lou", tcpTap, blocked, room4)];

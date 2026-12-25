@@ -611,6 +611,47 @@ async function main() {
     sigAtAlice.from === bob.id &&
     sigAtAlice.signal.kind === "offer" &&
     !carolGotSignal);
+
+  // 8e. Relay: the two sockets of one transfer get each other's packets, and nobody else does.
+  const relaySocket = (roomId, roomSecret, transfer) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/rooms/${roomId}/relay/${transfer}`, { headers: { Authorization: `Bearer ${roomSecret}` } });
+    ws.binaryType = "arraybuffer";
+    const r = { ws, got: [], code: null };
+    r.opened = new Promise((resolve) => {
+      ws.addEventListener("open", () => resolve(true));
+      for (const e of ["error", "close"]) ws.addEventListener(e, () => resolve(false));
+    });
+    r.closed = new Promise((resolve) => ws.addEventListener("close", (e) => resolve(e.code)));
+    ws.addEventListener("message", (e) => r.got.push(Buffer.from(e.data).toString()));
+    return r;
+  };
+  const relayed = async (r, n) => {
+    for (let i = 0; i < 50 && r.got.length < n; i++) await sleep(50);
+    return r.got;
+  };
+  const [tx1, tx2] = ["transfer-one-0123456789", "transfer-two-0123456789"];
+  const [R1, R2, other] = [relaySocket(dirRoom.id, dirRoom.secret, tx1), relaySocket(dirRoom.id, dirRoom.secret, tx1), relaySocket(dirRoom.id, dirRoom.secret, tx2)];
+  const relayOpen = await Promise.all([R1.opened, R2.opened, other.opened]);
+  const third = relaySocket(dirRoom.id, dirRoom.secret, tx1);
+  const badSecret = relaySocket(dirRoom.id, "wrong-secret", tx2);
+  const storedBoard = relaySocket(id, secret, tx2);
+  const refusedRelays = await Promise.all([third.opened, badSecret.opened, storedBoard.opened]);
+  const before = [DA, DB, DC].map((c) => c.messages.length);
+  R1.ws.send(Buffer.from("packet from one"));
+  R2.ws.send(Buffer.from("packet from two"));
+  check("8e relay passes packets between the two sockets of one transfer only",
+    relayOpen.every(Boolean) &&
+    (await relayed(R2, 1)).join() === "packet from one" &&
+    (await relayed(R1, 1)).join() === "packet from two" &&
+    other.got.length === 0 &&
+    [DA, DB, DC].every((c, i) => c.messages.length === before[i]),
+    JSON.stringify([relayOpen, R1.got, R2.got, other.got]));
+  check("8f relay refuses a third socket, a wrong secret and a board that is not Direct", refusedRelays.every((ok) => ok === false), JSON.stringify(refusedRelays));
+  R1.ws.send("text");
+  other.ws.send(Buffer.alloc(128 * 1024 + 1));
+  const relayCodes = await Promise.all([R1.closed, other.closed].map((p) => Promise.race([p, sleep(5000)])));
+  check("8g relay closes on text and on an oversized message", relayCodes.every((c) => c === 4400), JSON.stringify(relayCodes));
+  R2.ws.close();
   DA.ws.close();
   DB.ws.close();
   DC.ws.close();

@@ -43,7 +43,7 @@ Anyone can run their own room on Cloudflare Workers + Durable Objects + R2:
 - **No paid tier or billing system yet.** There is a single tier seam in `service/src/limits.ts` (`resolvePlanLimits`) where a future paid tier would raise limits, but no checkout, subscription, or payment handling exists today.
 - **macOS only.** The native desktop app targets Apple silicon Macs (macOS 13+). There is no web, Linux, or Windows client.
 - **Board metadata is not end-to-end encrypted.** Shared files and fetched context in **Stored, encrypted** mode are encrypted on your machine with XChaCha20-Poly1305 before upload, while card titles, goals, member names, and history live in the room Durable Object.
-- **No hosted TURN relay.** Direct between teammates uses peer-to-peer WebRTC with STUN address lookup (default, custom `host:port`, or none for same-network only). Networks that block direct UDP need Stored, encrypted mode or a self-hosted setup.
+- **Sharing needs both people online.** Direct between teammates has no server copy, so a first copy waits until the owner is online. Only the owner's machine sends it.
 - **No web dashboard for account management.** Sign-in, usage, and room switching happen inside the desktop app.
 
 ## Install
@@ -76,7 +76,7 @@ cargo +1.100.1 build --release --manifest-path native/Cargo.toml
 A new board is **Direct between teammates**. The other modes are for older boards, and for rooms that turn Stored on.
 
 - **Not shared.** Links and titles only. Files and fetched page text stay on each person's machine.
-- **Direct between teammates.** Content is sent straight from the owner's machine to a teammate while both are online, with nothing stored on a server. Choose the default lookup server, your own `host:port`, or same network only.
+- **Direct between teammates.** Content is sent straight from the owner's machine to a teammate while both are online, with nothing stored on a server. When a network blocks the direct path for 3 seconds, the same encrypted packets go through the room. The room can't read them and keeps nothing. A board set to same network only never does this. Choose the default lookup server, your own `host:port`, or same network only.
 - **Stored, encrypted.** Content is encrypted on your machine with the board's secret key before being uploaded, so teammates can get it even when you are offline. Unsharing or deleting an item removes the stored copy immediately. This mode is off unless the room sets `STORED_MODE_ENABLED` to `"true"`; boards already stored keep working, and Direct is the default choice.
 
 ## Layout

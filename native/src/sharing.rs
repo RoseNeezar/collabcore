@@ -33,7 +33,8 @@ const DIRECT_MSG_OK: u8 = 1;
 const DIRECT_MSG_ERR: u8 = 0;
 const DIRECT_MSG_ACK: u8 = 6;
 const DIRECT_CHUNK_BYTES: usize = 32 * 1024;
-const DIRECT_HIGH_WATER: usize = 512 * 1024;
+/// How much the owner's machine keeps on its way at once. The receiver's window has the same size.
+const DIRECT_IN_FLIGHT_BYTES: usize = 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 /// A transfer may take long on a slow network, but not stand still.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -976,7 +977,7 @@ fn direct_respond_str0m(
     mut relay: Option<&RelayRoom>,
 ) -> Result<(), String> {
     let mut ice = IceSocket::bind(lookup_server)?;
-    let mut rtc = RtcConfig::new().build(Instant::now());
+    let mut rtc = RtcConfig::new().set_sctp_max_buffered_amount(DIRECT_IN_FLIGHT_BYTES).build(Instant::now());
     ice.add_local_candidates(&mut rtc)?;
 
     let offer = SdpOffer::from_sdp_string(offer_sdp).map_err(|e| e.to_string())?;
@@ -1035,13 +1036,14 @@ fn direct_respond_str0m(
                     let mut hdr = [0u8; 9];
                     hdr[0] = DIRECT_MSG_OK;
                     hdr[1..9].copy_from_slice(&(payload.len() as u64).to_be_bytes());
-                    if ch.write(true, &hdr).is_ok() {
+                    if matches!(ch.write(true, &hdr), Ok(true)) {
                         header_sent = true;
                     }
                 }
-                while header_sent && offset < payload.len() && ch.buffered_amount() < DIRECT_HIGH_WATER {
+                while header_sent && offset < payload.len() {
                     let end = (offset + DIRECT_CHUNK_BYTES).min(payload.len());
-                    if ch.write(true, &payload[offset..end]).is_ok() {
+                    // Ok(false): the send buffer is full and nothing was taken.
+                    if matches!(ch.write(true, &payload[offset..end]), Ok(true)) {
                         offset = end;
                         transfer_deadline = Instant::now() + STALL_TIMEOUT;
                     } else {
