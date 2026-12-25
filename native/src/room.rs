@@ -492,7 +492,7 @@ pub fn create_room(
     })
 }
 
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+pub type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
 enum OpenErr {
     LegacyNeedsQuerySecret,
@@ -561,6 +561,15 @@ fn open(url: &str, secret: &str, account_token: Option<&str>, timeout: Duration)
         }
         Err(e) => Err(e),
     }
+}
+
+/// The room passes on what two members send on the same transfer (relay.rs). An older room has no such address: 404.
+pub fn open_relay(service: &str, room_id: &str, secret: &str, transfer_id: &str) -> Result<(Socket, TcpStream), String> {
+    let url = format!("{}/rooms/{room_id}/relay/{transfer_id}", service.trim_end_matches('/').replacen("http", "ws", 1));
+    open_once(&url, Some(secret), None, Duration::from_secs(8)).map_err(|e| match e {
+        OpenErr::Failed(e) => e,
+        OpenErr::Expired | OpenErr::LegacyNeedsQuerySecret => "refused".into(),
+    })
 }
 
 /// Opens and closes a socket, so a bad join link fails on the first screen.

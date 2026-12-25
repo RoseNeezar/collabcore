@@ -58,7 +58,8 @@ const PKCE_VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 
 const ORIGIN = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
 const ROOM_ROUTE = /^\/rooms\/([A-Za-z0-9_-]{1,64})$/;
-const WS_ROUTE = /^\/rooms\/([A-Za-z0-9_-]{1,64})\/ws$/;
+/** The board socket, or the relay socket of one transfer. */
+const WS_ROUTE = /^\/rooms\/([A-Za-z0-9_-]{1,64})\/(?:ws|relay\/[A-Za-z0-9_-]{16,64})$/;
 const CONTENT_ROUTE = /^\/rooms\/([A-Za-z0-9_-]{1,64})\/content\/([A-Za-z0-9_-]{1,128})$/;
 const SECRET = /^[A-Za-z0-9_-]{43}$/;
 const MAX_BODY_BYTES = 4096;

@@ -367,21 +367,28 @@ function listFilesRecursive(dir) {
   return out;
 }
 
-function startTcpTap(targetPort) {
+/** Records the traffic to a port. `bytesPerSecond` makes it a slow network, each way. */
+function startTcpTap(targetPort, { bytesPerSecond = 0 } = {}) {
   const chunks = [];
   const sockets = new Set();
+  const pass = (from, to) => {
+    from.on("data", (d) => {
+      chunks.push(Buffer.from(d));
+      if (bytesPerSecond) {
+        from.pause();
+        setTimeout(() => {
+          if (!to.destroyed) to.write(d);
+          from.resume();
+        }, (d.length / bytesPerSecond) * 1000);
+      } else if (!to.destroyed) to.write(d);
+    });
+  };
   const server = createServer((client) => {
     const upstream = createConnection({ host: "127.0.0.1", port: targetPort });
     sockets.add(client);
     sockets.add(upstream);
-    client.on("data", (d) => {
-      chunks.push(Buffer.from(d));
-      if (!upstream.destroyed) upstream.write(d);
-    });
-    upstream.on("data", (d) => {
-      chunks.push(Buffer.from(d));
-      if (!client.destroyed) client.write(d);
-    });
+    pass(client, upstream);
+    pass(upstream, client);
     const end = () => {
       sockets.delete(client);
       sockets.delete(upstream);
@@ -5547,6 +5554,90 @@ setTimeout(() => {
     check(await U.exists(`inbox-start-${forUma}`), "tree: the teammate's Inbox has the thread, with Start");
     await T.openCard(forUma);
     check((await T.state()).drawer === "Card", "tree: a click on a teammate's thread opens the side panel, never the chat");
+  }
+
+  // ---- scenario 25: a network that blocks direct connections. The same encrypted packets go through the room. ----
+  if (runs(25)) {
+    const blocked = { COLLABCORE_BLOCK_DIRECT: "1" };
+    const join = async (name, tap, env, room) => {
+      const dir = path.join(tmp, `p25-${name.toLowerCase()}`);
+      extraDirs.push(dir);
+      const app = new App(`${name}25`, dir, { COLLABCORE_ROOM_URL: tap.url, T3_ORIGIN: `http://127.0.0.1:${deadT3}`, ...env });
+      apps.push(app);
+      app.start();
+      await app.until((s) => s.screen === "name", 20000, `${name}: first run`);
+      await app.type("in-name", name);
+      await app.click("continue");
+      await app.until((s) => s.screen === "pick", 5000, `${name}: pick a board`);
+      await app.type("in-link", `${tap.url}/rooms/${room.id}#${room.secret}`);
+      await app.click("join-board");
+      await app.until((s) => s.screen === "board" && s.live && s.sharingMode === "direct", 20000, `${name}: on the board`);
+      return app;
+    };
+    const makeRoom = async (name, directLookup) =>
+      (await fetch(`${roomUrl}/rooms`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, sharingMode: "direct", ...(directLookup ? { directLookup } : {}) }) })).json();
+    // The owner's file, and how the teammate got it.
+    const share = async (owner, mate, card, file, bytes, ms) => {
+      writeFileSync(path.join(tmp, file), bytes);
+      await owner.details(card);
+      const { id } = await owner.cmd(`add-file ${path.join(tmp, file)}`);
+      const t0 = Date.now();
+      await mate.until((s) => s.contexts.some((c) => c.id === id), 10000, `${mate.name}: ${file} listed`);
+      await mate.openCard(card);
+      const s = await mate.until((x) => x.contexts.find((c) => c.id === id)?.fetchState === "ready", ms, `${mate.name}: got ${file}`);
+      return { same: Buffer.compare(bytes, readFileSync(s.contexts.find((c) => c.id === id).localPath)) === 0, via: s.lastDirectTransfer?.connectedVia, seconds: Math.round((Date.now() - t0) / 100) / 10 };
+    };
+    const pdf = (mark, size) => Buffer.concat([Buffer.from(`%PDF-1.4\n% ${mark}\n`), randomBytes(size), Buffer.from("\n%%EOF\n")]);
+
+    console.log("scenario 25: two people whose networks block direct connections");
+    tcpTap = await startTcpTap(roomPort);
+    const room = await makeRoom("Blocked networks");
+    const [V, W] = [await join("Vera", tcpTap, blocked, room), await join("Wim", tcpTap, blocked, room)];
+    const card = await V.newThread("Relay thread", { goal: "Share across blocked networks" });
+    const small = await share(V, W, card, "relay-small.pdf", pdf("UNIQUE_RELAY_MARK_1", 48 * 1024), 20000);
+    check(small.same && small.via === "relay", `relay: a file arrives through the room when both networks block direct connections (via ${small.via}, ${small.seconds} s)`);
+    const big = await share(V, W, card, "relay-big.pdf", pdf("UNIQUE_RELAY_MARK_2", 24 * 1024 * 1024), 60000);
+    check(big.same && big.via === "relay", `relay: a 24 MB file arrives whole (${big.seconds} s)`);
+    const roomBytes = Buffer.concat(listFilesRecursive(path.join(tmp, "room")).filter(existsSync).map((f) => readFileSync(f)));
+    check(
+      tcpTap.contains("/relay/") && [1, 2].every((n) => !tcpTap.contains(`UNIQUE_RELAY_MARK_${n}`) && !roomBytes.includes(`UNIQUE_RELAY_MARK_${n}`)),
+      "relay: the room sees only encrypted packets and stores none of the content",
+    );
+    await W.stop();
+    await tcpTap.close();
+
+    console.log("scenario 25: one blocked network, on a slow line");
+    tcpTap = await startTcpTap(roomPort, { bytesPerSecond: 250_000 });
+    const room2 = await makeRoom("Slow line");
+    const [X, Y] = [await join("Xena", tcpTap, {}, room2), await join("Yan", tcpTap, blocked, room2)];
+    const card2 = await X.newThread("Slow thread", { goal: "Share on a slow line" });
+    const slow = await share(X, Y, card2, "relay-slow.pdf", pdf("UNIQUE_RELAY_MARK_3", 4 * 1024 * 1024), 90000);
+    check(slow.same && slow.via === "relay", `relay: a 4 MB file arrives at 2 Mbit/s with one blocked network (${slow.seconds} s)`);
+    await Y.stop();
+    await tcpTap.close();
+
+    console.log("scenario 25: where the room must stay out of it");
+    tcpTap = await startTcpTap(roomPort);
+    const room3 = await makeRoom("Open networks");
+    const [O, Q] = [await join("Otto", tcpTap, {}, room3), await join("Quin", tcpTap, {}, room3)];
+    const card3 = await O.newThread("Direct thread", { goal: "Share directly" });
+    const direct = await share(O, Q, card3, "direct.pdf", pdf("UNIQUE_RELAY_MARK_4", 48 * 1024), 20000);
+    check(direct.same && direct.via !== "relay" && !tcpTap.contains("/relay/"), `relay: with open networks the file goes straight to the teammate and the relay stays unused (via ${direct.via}, ${direct.seconds} s)`);
+    await Promise.all([O.stop(), Q.stop()]);
+    const room4 = await makeRoom("Same network only", { kind: "none" });
+    const [K, L] = [await join("Kim", tcpTap, {}, room4), await join("Lou", tcpTap, blocked, room4)];
+    const card4 = await K.newThread("Local thread", { goal: "Never through a server" });
+    await K.details(card4);
+    writeFileSync(path.join(tmp, "local-only.pdf"), pdf("UNIQUE_RELAY_MARK_5", 1024));
+    const { id: localId } = await K.cmd(`add-file ${path.join(tmp, "local-only.pdf")}`);
+    await L.until((s) => s.contexts.some((c) => c.id === localId), 10000, "Lou: file listed");
+    await L.openCard(card4);
+    const l25 = await L.until((s) => s.contexts.find((c) => c.id === localId)?.fetchError, 25000, "Lou: told that the network blocks it");
+    const why = l25.contexts.find((c) => c.id === localId).fetchError;
+    check(why === "Couldn't connect to Kim's machine. A network may be blocking it." && !tcpTap.contains("/relay/"), `relay: a "same network only" board never uses the room ("${why}")`);
+    await Promise.all([V, X, K, L].map((app) => app.stop()));
+    await tcpTap.close();
+    tcpTap = null;
   }
 
   // ---- Demo (only with SCENARIOS=demo, never in the full run): one board, a lead (Maya) and a developer (Sam) on two app

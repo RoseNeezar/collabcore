@@ -52,7 +52,7 @@ impl SharingMode {
     pub fn description(self) -> &'static str {
         match self {
             Self::None => "Links and titles only. Files and page text stay on each person's machine.",
-            Self::Direct => "Files go straight between machines while you're both online. Board text stays in the room.",
+            Self::Direct => "Files go straight between machines while you're both online, or encrypted through the room when a network blocks that. Board text stays in the room.",
             Self::Stored => "Encrypted on your machine before saving so teammates can get it anytime.",
         }
     }

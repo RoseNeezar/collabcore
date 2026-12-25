@@ -60,6 +60,12 @@ const MAX_ROOM_STORAGE_BYTES = 100 * 1024 * 1024;
 const MAX_ROOM_STORAGE_OBJECTS = 1000;
 const ORPHAN_UPLOAD_TTL_MS = 10 * 60 * 1000;
 const MAX_CONNECTIONS_PER_ROOM = 64;
+/** Relay sockets (two per transfer) of teammates whose networks block the direct path. */
+const MAX_RELAY_SOCKETS_PER_ROOM = 64;
+const MAX_RELAY_MESSAGE_BYTES = 128 * 1024;
+/** What one side may send in a transfer: a file of MAX_FILE_BYTES, packet overhead and repeats. */
+const MAX_RELAY_BYTES = 64 * 1024 * 1024;
+const RELAY_PATH = /\/relay\/([A-Za-z0-9_-]{16,64})$/;
 const MAX_CONNECTIONS_PER_MEMBER = 5;
 const WS_RATE_WINDOW_MS = 5_000;
 const WS_RATE_MAX_MSGS = 120;
@@ -1120,6 +1126,8 @@ export class BoardRoom extends DurableObject<Env> {
   private deletedAt: number | null = null;
   /** Per-socket short-window rate limit counter (in-memory only; hibernation resets cleanly after 10s > 5s window). */
   private rates = new WeakMap<WebSocket, RateBucket>();
+  /** Bytes each relay socket has sent. */
+  private relayed = new WeakMap<WebSocket, number>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1727,7 +1735,10 @@ export class BoardRoom extends DurableObject<Env> {
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response("expected a WebSocket upgrade", { status: 426, headers: hdrs });
     }
-    const active = this.ctx.getWebSockets().filter((s) => s.readyState === WebSocket.OPEN || s.readyState === WebSocket.CONNECTING).length;
+    const relay = RELAY_PATH.exec(url.pathname);
+    if (relay) return this.openRelay(relay[1], hdrs);
+    const relays = new Set(this.ctx.getWebSockets("relay"));
+    const active = this.ctx.getWebSockets().filter((s) => !relays.has(s) && (s.readyState === WebSocket.OPEN || s.readyState === WebSocket.CONNECTING)).length;
     if (active >= MAX_CONNECTIONS_PER_ROOM) {
       logEvent("warn", "ws_connection_rejected", { roomId: this.board.id, reason: "room_connection_limit", status: 429 });
       return new Response("too many connections in room", { status: 429, headers: hdrs });
@@ -1742,12 +1753,44 @@ export class BoardRoom extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client, headers: hdrs });
   }
 
+  /**
+   * The path for two members whose networks block a direct connection. The room hands each binary message to the other
+   * socket of the same transfer. The packets are encrypted between the two machines; nothing is read or stored.
+   */
+  private openRelay(transferId: string, headers: Record<string, string>): Response {
+    if (this.board!.sharingMode !== "direct") return new Response("forbidden", { status: 403, headers });
+    const open = (tag: string) => this.ctx.getWebSockets(tag).filter((s) => s.readyState === WebSocket.OPEN).length;
+    const tag = `relay:${transferId}`;
+    if (open(tag) >= 2 || open("relay") >= MAX_RELAY_SOCKETS_PER_ROOM) {
+      logEvent("warn", "relay_rejected", { roomId: this.board!.id, status: 429 });
+      return new Response("too many relay connections", { status: 429, headers });
+    }
+    const { 0: client, 1: server } = new WebSocketPair();
+    this.ctx.acceptWebSocket(server, ["relay", tag]);
+    return new Response(null, { status: 101, webSocket: client, headers });
+  }
+
+  private relay(ws: WebSocket, tag: string, message: string | ArrayBuffer): void {
+    if (typeof message === "string" || message.byteLength > MAX_RELAY_MESSAGE_BYTES) return ws.close(4400, "packets only");
+    const sent = (this.relayed.get(ws) ?? 0) + message.byteLength;
+    if (sent > MAX_RELAY_BYTES) return ws.close(4413, "transfer too large");
+    this.relayed.set(ws, sent);
+    for (const s of this.ctx.getWebSockets(tag)) {
+      if (s === ws) continue;
+      try {
+        s.send(message);
+      } catch {}
+    }
+  }
+
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const roomId = this.board?.id ?? "unknown";
     try {
       if (!this.board) {
         return void ws.close(4410, "board expired");
       }
+      const relayTag = this.ctx.getTags(ws).find((t) => t.startsWith("relay:"));
+      if (relayTag) return this.relay(ws, relayTag, message);
       if (!this.checkRateLimit(ws)) {
         logEvent("warn", "ws_refused", { roomId, reason: "rate_limit_exceeded", code: 4429 });
         return void ws.close(4429, "rate limit exceeded");

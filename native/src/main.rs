@@ -23,6 +23,7 @@ mod mcp;
 mod proposal_ui;
 mod proposals;
 mod pull_server;
+mod relay;
 mod room;
 mod screen_ui;
 mod screens;

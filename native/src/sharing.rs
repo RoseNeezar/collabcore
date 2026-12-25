@@ -1,9 +1,11 @@
 // Single content-sharing transport seam with two implementations:
 //   - DirectTransport: end-to-end encrypted peer-to-peer via str0m (ICE + DTLS + SCTP DataChannel)
-//     over UDP; the room is used only for tiny SDP/ICE signalling and never carries content.
+//     over UDP; the room is used only for tiny SDP/ICE signalling. When a network blocks that path, the same
+//     encrypted packets go through the room (relay.rs), which can't read them and stores nothing.
 //   - StoredTransport: client-side XChaCha20-Poly1305 encryption with a per-board key from the
 //     invite fragment, stored as opaque ciphertext in the room Worker's R2 bucket.
 use crate::board::{DirectLookup, MAX_FILE_BYTES, PeerSignal, SharingMode};
+use crate::relay::{RELAY_AFTER, Relay, RelayRoom, is_relay};
 use crate::room::send_signal_raw;
 use crate::store::{SavedRoom, sha256_hex};
 use base64::Engine as _;
@@ -18,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::channel::ChannelId;
-use str0m::net::{Protocol, Receive};
+use str0m::net::{Protocol, Receive, Transmit};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, RtcConfig};
 
 const ENVELOPE_VERSION: u8 = 1;
@@ -32,6 +34,9 @@ const DIRECT_MSG_ERR: u8 = 0;
 const DIRECT_MSG_ACK: u8 = 6;
 const DIRECT_CHUNK_BYTES: usize = 32 * 1024;
 const DIRECT_HIGH_WATER: usize = 512 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+/// A transfer may take long on a slow network, but not stand still.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What a teammate sees for a shared context item — computed through the transport seam.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,10 +190,17 @@ pub fn transport_for_mode(
                     }
                 }
             };
+            // "Same network only" means no server at all.
+            let relay = (direct_lookup != Some(&DirectLookup::None)).then(|| RelayRoom {
+                service: room.service.clone(),
+                room_id: room.id.clone(),
+                secret: room.secret.clone(),
+            });
             Some(Arc::new(DirectTransport {
                 signal_tx: tx,
                 sessions: Arc::new(Mutex::new(HashMap::new())),
                 lookup_server,
+                relay,
                 last_transfer: Arc::new(Mutex::new(None)),
             }))
         }
@@ -322,13 +334,14 @@ impl ContentTransport for StoredTransport {
 }
 
 // ---------------------------------------------------------------------------
-// Direct mode transport (str0m 0.26.0 ICE + DTLS + SCTP DataChannel, no relay)
+// Direct mode transport (str0m 0.26.0 ICE + DTLS + SCTP DataChannel, through the room when a network blocks UDP)
 // ---------------------------------------------------------------------------
 
 struct DirectTransport {
     signal_tx: Sender<String>,
     sessions: Arc<Mutex<HashMap<String, Sender<PeerSignal>>>>,
     lookup_server: Option<String>,
+    relay: Option<RelayRoom>,
     last_transfer: Arc<Mutex<Option<DirectTransferInfo>>>,
 }
 
@@ -361,7 +374,7 @@ impl ContentTransport for DirectTransport {
             sessions: self.sessions.clone(),
             transfer_id: transfer_id.clone(),
         };
-        let (res, info) = direct_fetch_str0m(req, &transfer_id, &self.signal_tx, rx, self.lookup_server.as_deref());
+        let (res, info) = direct_fetch_str0m(req, &transfer_id, &self.signal_tx, rx, self.lookup_server.as_deref(), self.relay.as_ref());
         *self.last_transfer.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
         res
     }
@@ -401,6 +414,7 @@ impl ContentTransport for DirectTransport {
         let transfer_id = transfer_id.to_string();
         let item_id = item_id.to_string();
         let lookup_server = self.lookup_server.clone();
+        let relay = self.relay.clone();
         let _ = std::thread::Builder::new().name("direct-send".into()).spawn(move || {
             let _guard = SessionCleanup {
                 sessions,
@@ -428,6 +442,7 @@ impl ContentTransport for DirectTransport {
                 &signal_tx,
                 rx,
                 lookup_server.as_deref(),
+                relay.as_ref(),
             ) {
                 eprintln!("direct send failed ({transfer_id}): {err}");
             }
@@ -440,6 +455,12 @@ struct IceSocket {
     loopback: SocketAddr,
     lan: Option<SocketAddr>,
     srflx: Option<SocketAddr>,
+    relay: Option<Relay>,
+}
+
+/// Tests play a network that drops every direct packet.
+fn direct_blocked() -> bool {
+    cfg!(feature = "automation") && std::env::var_os("COLLABCORE_BLOCK_DIRECT").is_some()
 }
 
 impl IceSocket {
@@ -451,7 +472,45 @@ impl IceSocket {
         let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         let lan = discover_lan_ipv4().map(|ip| SocketAddr::new(IpAddr::V4(ip), port));
         let srflx = lookup_server.and_then(|server| stun_mapped_addr(&sock, server));
-        Ok(Self { sock, loopback, lan, srflx })
+        Ok(Self { sock, loopback, lan, srflx, relay: None })
+    }
+
+    /// Opens the path through the room and tells the teammate about it.
+    fn add_relay(&mut self, rtc: &mut str0m::Rtc, relay: Relay, tell: impl FnOnce(PeerSignal)) {
+        if let Ok(c) = Candidate::relayed(relay.own, self.loopback, Protocol::Udp) {
+            tell(PeerSignal::Candidate { candidate: c.to_sdp_string() });
+            rtc.add_local_candidate(c);
+            self.relay = Some(relay);
+        }
+    }
+
+    fn send(&self, tx: &Transmit) {
+        if is_relay(tx.source) || is_relay(tx.destination) {
+            if let Some(relay) = self.relay.as_ref().filter(|r| tx.source == r.own && tx.destination == r.peer) {
+                relay.send(&tx.contents);
+            }
+        } else if !direct_blocked() {
+            let _ = self.sock.send_to(&tx.contents, tx.destination);
+        }
+    }
+
+    /// The next packet (length, from, to), or nothing within `wait`.
+    fn recv(&self, buf: &mut [u8], wait: Duration) -> std::io::Result<Option<(usize, SocketAddr, SocketAddr)>> {
+        let mut wait = wait.clamp(Duration::from_millis(1), Duration::from_millis(15));
+        if let Some(relay) = &self.relay {
+            if let Some(p) = relay.recv().filter(|p| p.len() <= buf.len()) {
+                buf[..p.len()].copy_from_slice(&p);
+                return Ok(Some((p.len(), relay.peer, relay.own)));
+            }
+            wait = wait.min(Duration::from_millis(2));
+        }
+        let _ = self.sock.set_read_timeout(Some(wait));
+        match self.sock.recv_from(buf) {
+            Ok(_) if direct_blocked() => Ok(None),
+            Ok((n, source)) => Ok(Some((n, source, self.destination_for(source)))),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn add_local_candidates(&self, rtc: &mut str0m::Rtc) -> Result<(), String> {
@@ -573,6 +632,7 @@ fn direct_fetch_str0m(
     signal_tx: &Sender<String>,
     signal_rx: Receiver<PeerSignal>,
     lookup_server: Option<&str>,
+    mut relay: Option<&RelayRoom>,
 ) -> (Result<Vec<u8>, String>, DirectTransferInfo) {
     let mut info = DirectTransferInfo {
         use_stun: lookup_server.is_some(),
@@ -583,7 +643,7 @@ fn direct_fetch_str0m(
         connected: false,
         connected_via: None,
     };
-    let ice = match IceSocket::bind(lookup_server) {
+    let mut ice = match IceSocket::bind(lookup_server) {
         Ok(i) => i,
         Err(e) => return (Err(e), info),
     };
@@ -617,8 +677,9 @@ fn direct_fetch_str0m(
         },
     );
 
-    let connect_deadline = Instant::now() + Duration::from_secs(12);
-    let transfer_deadline = Instant::now() + Duration::from_secs(60);
+    let relay_at = Instant::now() + RELAY_AFTER;
+    let connect_deadline = Instant::now() + CONNECT_TIMEOUT;
+    let mut transfer_deadline = Instant::now() + STALL_TIMEOUT;
     let mut connected = false;
     let mut expected_len: Option<usize> = None;
     let mut received: Vec<u8> = Vec::new();
@@ -647,12 +708,17 @@ fn direct_fetch_str0m(
 
     loop {
         let now = Instant::now();
+        if !connected && now >= relay_at {
+            if let Some(room) = relay.take() {
+                info.local_candidates.push("relay".into());
+                ice.add_relay(&mut rtc, Relay::start(room, transfer_id, true), |signal| {
+                    send_signal_raw(signal_tx, &req.owner_id, transfer_id, &req.item_id, signal)
+                });
+            }
+        }
         if !connected && now >= connect_deadline {
             return finalize(
-                Err(format!(
-                    "Couldn't connect directly to {}. Your network may block direct connections.",
-                    req.owner_name
-                )),
+                Err(format!("Couldn't connect to {}'s machine. A network may be blocking it.", req.owner_name)),
                 info,
                 connected,
                 active_peer,
@@ -740,7 +806,7 @@ fn direct_fetch_str0m(
                     if connected && active_peer.is_none() {
                         active_peer = Some(tx.destination);
                     }
-                    let _ = ice.sock.send_to(&tx.contents, tx.destination);
+                    ice.send(&tx);
                 }
                 Output::Event(ev) => match ev {
                     Event::ChannelOpen(_, _) => {
@@ -823,6 +889,7 @@ fn direct_fetch_str0m(
                                 );
                             }
                             received.extend_from_slice(&cd.data);
+                            transfer_deadline = Instant::now() + STALL_TIMEOUT;
                             if received.len() == target {
                                 send_ack_and_flush(&mut rtc, cid, &ice);
                                 return finalize(Ok(received), info, connected, active_peer, &remote_cand_map);
@@ -837,10 +904,7 @@ fn direct_fetch_str0m(
                     }
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                         return finalize(
-                            Err(format!(
-                                "Direct connection to {} dropped. Your network may block direct connections.",
-                                req.owner_name
-                            )),
+                            Err(format!("The connection to {}'s machine dropped.", req.owner_name)),
                             info,
                             connected,
                             active_peer,
@@ -853,21 +917,15 @@ fn direct_fetch_str0m(
             }
         };
 
-        let wait = timeout
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(15))
-            .max(Duration::from_millis(1));
-        let _ = ice.sock.set_read_timeout(Some(wait));
-        let input = match ice.sock.recv_from(&mut buf) {
-            Ok((n, source)) => {
+        let input = match ice.recv(&mut buf, timeout.saturating_duration_since(Instant::now())) {
+            Ok(Some((n, source, dst))) => {
                 last_recv_source = Some(source);
-                let dst = ice.destination_for(source);
                 match Receive::new(Protocol::Udp, source, dst, &buf[..n]) {
                     Ok(r) => Input::Receive(Instant::now(), r),
                     Err(_) => Input::Timeout(Instant::now()),
                 }
             }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Input::Timeout(Instant::now()),
+            Ok(None) => Input::Timeout(Instant::now()),
             Err(e) => {
                 return finalize(
                     Err(format!("Direct connection read failed ({e})")),
@@ -898,7 +956,7 @@ fn send_ack_and_flush(rtc: &mut str0m::Rtc, cid: ChannelId, ice: &IceSocket) {
     while let Ok(out) = rtc.poll_output() {
         match out {
             Output::Transmit(tx) => {
-                let _ = ice.sock.send_to(&tx.contents, tx.destination);
+                ice.send(&tx);
             }
             Output::Timeout(_) => break,
             Output::Event(_) => {}
@@ -915,8 +973,9 @@ fn direct_respond_str0m(
     signal_tx: &Sender<String>,
     signal_rx: Receiver<PeerSignal>,
     lookup_server: Option<&str>,
+    mut relay: Option<&RelayRoom>,
 ) -> Result<(), String> {
-    let ice = IceSocket::bind(lookup_server)?;
+    let mut ice = IceSocket::bind(lookup_server)?;
     let mut rtc = RtcConfig::new().build(Instant::now());
     ice.add_local_candidates(&mut rtc)?;
 
@@ -932,8 +991,8 @@ fn direct_respond_str0m(
         },
     );
 
-    let connect_deadline = Instant::now() + Duration::from_secs(12);
-    let transfer_deadline = Instant::now() + Duration::from_secs(60);
+    let connect_deadline = Instant::now() + CONNECT_TIMEOUT;
+    let mut transfer_deadline = Instant::now() + STALL_TIMEOUT;
     let mut connected = false;
     let mut channel_id: Option<ChannelId> = None;
     let mut header_sent = false;
@@ -958,6 +1017,12 @@ fn direct_respond_str0m(
         while let Ok(sig) = signal_rx.try_recv() {
             if let PeerSignal::Candidate { candidate } = sig {
                 if let Ok(c) = Candidate::from_sdp_string(&candidate) {
+                    // The teammate's direct path is blocked: meet them in the room.
+                    if let Some(room) = relay.take_if(|_| is_relay(c.addr())) {
+                        ice.add_relay(&mut rtc, Relay::start(room, transfer_id, false), |signal| {
+                            send_signal_raw(signal_tx, to, transfer_id, item_id, signal)
+                        });
+                    }
                     rtc.add_remote_candidate(c);
                 }
             }
@@ -978,6 +1043,7 @@ fn direct_respond_str0m(
                     let end = (offset + DIRECT_CHUNK_BYTES).min(payload.len());
                     if ch.write(true, &payload[offset..end]).is_ok() {
                         offset = end;
+                        transfer_deadline = Instant::now() + STALL_TIMEOUT;
                     } else {
                         break;
                     }
@@ -991,7 +1057,7 @@ fn direct_respond_str0m(
         let timeout = loop {
             match rtc.poll_output().map_err(|e| e.to_string())? {
                 Output::Transmit(tx) => {
-                    let _ = ice.sock.send_to(&tx.contents, tx.destination);
+                    ice.send(&tx);
                 }
                 Output::Event(ev) => match ev {
                     Event::ChannelOpen(cid, _) => {
@@ -1019,20 +1085,14 @@ fn direct_respond_str0m(
             }
         };
 
-        let wait = timeout
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(15))
-            .max(Duration::from_millis(1));
-        let _ = ice.sock.set_read_timeout(Some(wait));
-        let input = match ice.sock.recv_from(&mut buf) {
-            Ok((n, source)) => {
-                let dst = ice.destination_for(source);
+        let input = match ice.recv(&mut buf, timeout.saturating_duration_since(Instant::now())) {
+            Ok(Some((n, source, dst))) => {
                 match Receive::new(Protocol::Udp, source, dst, &buf[..n]) {
                     Ok(r) => Input::Receive(Instant::now(), r),
                     Err(_) => Input::Timeout(Instant::now()),
                 }
             }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Input::Timeout(Instant::now()),
+            Ok(None) => Input::Timeout(Instant::now()),
             Err(e) => return Err(e.to_string()),
         };
         rtc.handle_input(input).map_err(|e| e.to_string())?;
