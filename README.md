@@ -1,12 +1,15 @@
 # CollabCore
 
-Open-source (MIT) shared board for developers who each run their own agents in [T3 Code](https://github.com/pingdotgg/t3code).
+Open-source (MIT) shared board for a team that builds with coding agents. Everyone sees what is built, from which design, with which APIs, and in which thread.
 
-Your threads stay on your machine. CollabCore puts one card per thread on a board your team shares: its goal, status, pull requests, and the agent's latest line. Teammates see cards update live. They never see the chat.
+![A CollabCore board: sources, the project, the screens of the design, their APIs, and the threads that build them](docs/board.png)
+
+Your threads run on your machine, in the coding engine inside the app. CollabCore puts one card per thread on a board your team shares: its goal, status, pull requests, and the agent's latest line. Teammates see cards update live. They never see the chat.
 
 - **One tree.** One canvas shows the sources, the main thread, the screens of the design, their APIs, and the threads that build them.
 - **New thread.** Type it in the box at the bottom, or click **Start** on a screen. Your own thread opens at once. A thread for a teammate waits in their Inbox.
-- **Any link works.** Paste a Notion, Google Drive, Figma, Slack or GitHub link, or drop a file. A Figma link adds its screens to the tree.
+- **Any link works.** Paste a Notion, Google Drive, Figma, Slack or GitHub link, or drop a file. A Figma link adds its screens to the tree. CollabCore reads a page through a connected MCP server, or in your own Chrome with Claude or Codex, where you are signed in already.
+- **Context goes down the tree.** A thread gets the context of every thread above it, and can add its own. Teammates get it from your machine while you are online and keep a copy. A copy that is behind says so.
 - **Status comes from the agent.** Working, Needs someone, In review, Idle, or Merged when every PR is merged. You mark a thread Done or Dropped; it stays on the tree.
 - **Inbox.** One list of what waits for you: asks, questions, proposals, notices, and the decisions the team made.
 
@@ -32,7 +35,7 @@ Anyone can run their own room on Cloudflare Workers + Durable Objects + R2:
 
 - Follow [docs/self-hosting.md](docs/self-hosting.md) using `service/wrangler.selfhost.jsonc`.
 - Sign-in, free-tier limits, and idle expiry are **off by default** for self-hosters (and can be turned on optionally).
-- Point the app at your room from inside the app: click **Room** in the top-right bar (or **Use our own room** on the welcome/board picker screen), enter your Worker URL, and save. You can also set `COLLABCORE_ROOM_URL` for scripted launches.
+- Point the app at your room from inside the app: open **Room settings** in the menu under the board's name (or **Use our own room** on the board picker screen), enter your Worker URL, and save. You can also set `COLLABCORE_ROOM_URL` for scripted launches.
 - Each saved board remembers the room service it belongs to, so switching rooms for new boards never breaks existing saved boards.
 
 ### What is not built
@@ -51,7 +54,9 @@ The desktop app is native (Rust and GPUI) and runs on Apple silicon Macs (macOS 
 brew install --cask roseneezar/collabcore/collabcore
 ```
 
-Then open CollabCore from Applications. The app updates itself: every push to `master` publishes a release, the app checks for it at launch and every 6 hours, and **Restart to update** in the header installs it. The version shows next to the title. To update through Homebrew instead, run `brew upgrade --cask --greedy collabcore`.
+Then open CollabCore from Applications. The coding engine is inside the app, so there is nothing else to install. It runs the agents that you have on your Mac: sign in to Claude Code or Codex once, as usual.
+
+The app updates itself: every push to `master` publishes a release, the app checks for it at launch and every 6 hours, and **Restart to update** installs it. To update through Homebrew instead, run `brew upgrade --cask --greedy collabcore`.
 
 To build from source instead (requires Rust toolchain `1.100.1`):
 
@@ -78,6 +83,7 @@ A new board is **Direct between teammates**. The other modes are for older board
 
 - `native/`: the desktop app (Rust and GPUI), including `native/src/board.rs` (`apply_op`, `status_of`).
 - `src/shared/board.ts`: the shared board contract (`applyOp`) run by the room service.
+- `native/engine.lock`: the version and the checksum of the coding engine that the app bundles.
 - `service/`: the Cloudflare Worker, SQLite Durable Objects (`BoardRoom` and `AccountLedger`), GitHub OAuth sign-in, limits (`service/src/limits.ts`), and encrypted content bucket.
 - `docs/self-hosting.md`: step-by-step guide to running your own room on Cloudflare.
 
@@ -86,8 +92,12 @@ A new board is **Direct between teammates**. The other modes are for older board
 ```sh
 npm run typecheck
 npm run test:room       # room service E2E against local wrangler dev (self-host + hosted modes)
-node native/e2e/run.mjs # native app E2E against real rooms and T3 Code
+node native/e2e/run.mjs # native app E2E against real rooms and the real engine
 ```
+
+## Credits
+
+The coding engine is [collabcore-engine](https://github.com/RoseNeezar/collabcore-engine), our fork of [T3 Code](https://github.com/pingdotgg/t3code) by T3 Tools Inc. (MIT). The threads, the agent runtime and the thread view are their work, and CollabCore builds the shared board on top of it. Thank you to the T3 Code team and its contributors.
 
 ## License
 
