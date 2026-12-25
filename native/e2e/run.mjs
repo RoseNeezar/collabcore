@@ -4081,7 +4081,7 @@ try {
     const pickIdx = amb.candidates.findIndex((c) => c !== sam.id);
     const picked = amb.candidates[pickIdx];
     await L.click(`q-pick-${amb.id}-${pickIdx}`);
-    l = await L.until((x) => item(x, picked)?.state === "confirmed" && item(x, sam.id)?.state === "open" && !item(x, sam.id).flags.includes("ambiguous"), 15000, "picked");
+    l = await L.until((x) => item(x, picked)?.state === "confirmed" && item(x, sam.id)?.state === "open" && !item(x, sam.id).flags.includes("ambiguous") && x.decisions.some((d) => d.ledgerId === picked), 15000, "picked");
     check(l.decisions.some((d) => d.ledgerId === picked && d.outcome === "confirmed" && d.byName === "Lea"), "row 6: a person picks the question the reply answers; it is confirmed and the others return to open");
     // Row 8: the lead picks the main copy.
     await snap(M, `q-${dup.id}`, "duplicate-spec.png");
