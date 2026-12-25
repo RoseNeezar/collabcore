@@ -751,8 +751,10 @@ try {
       if (!left) throw new Error(`${app.name}: T3 Code did not sign in: ${s.connectError}`);
       await app.click("connect-cancel");
     }
-    await app.webClick("Supervised");
-    await waitFor(async () => (await app.cmd("web-find Supervised")).checked, 10000, `${app.name}: Supervised chosen`);
+    // The app's own engine runs threads with full access. A run against a private T3 Code can do the same: E2E_ACCESS="Full access".
+    const access = process.env.E2E_ACCESS || "Supervised";
+    await app.webClick(access);
+    await waitFor(async () => (await app.cmd(`web-find ${access}`)).checked, 10000, `${app.name}: ${access} chosen`);
     await app.webClick("Approve", true);
     const s = await app.until((s) => s.t3 === "connected" && s.projects.includes("No project") && s.modelKeys.includes(MODEL), 30000, "connected with projects and models");
     // Every thread of the run starts on the cheap model.
@@ -2673,7 +2675,7 @@ try {
       const read = await waitFor(async () => {
         const r = await mcp(lt, "t3_thread_read", { threadId: L.card(l, MAIN).threadId });
         return JSON.stringify(r).includes("Report from the board") && r;
-      }, 30000, "the report reaches the T3 thread");
+      }, 4 * 60000, "the report reaches the T3 thread"); // it waits in the queue until the first run ends
       check(!!read, "phase 1: T3 Code's own thread holds the pulled report (read back with t3_thread_read)");
 
       // A second report, skipped.
