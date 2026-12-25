@@ -694,6 +694,15 @@ impl CollabCore {
                     .child(line())
                     .child(div().flex().flex_col().gap(px(6.)).px(px(10.)).py(px(2.)).child(self.code_folder_line(cx)).child(self.model_line(cx)).children(self.render_skill_line(cx)).children(self.render_import_sync(cx)))
                     .child(line())
+                    // Boards from before sharing was the default.
+                    .when(self.live && self.board.as_ref().is_some_and(|b| b.sharing_mode == SharingMode::None), |d| {
+                        d.child(menu_item("sharing-on", "Turn on sharing", false, cx.listener(|s, _, _, cx| {
+                            s.nav.board_menu = false;
+                            if s.send(Op::BoardSharing { mode: SharingMode::Direct, direct_lookup: None }, cx) {
+                                s.toast("Teammates now get what you add. For older links and files, open them and click Share with the team.", cx);
+                            }
+                        })))
+                    })
                     .child(menu_item("room-settings-btn", "Room settings", false, cx.listener(|s, _, window, cx| {
                         s.nav.board_menu = false;
                         s.open_room_settings(window, cx)
@@ -1222,9 +1231,10 @@ impl CollabCore {
         if mine && link {
             push(format!("ctx-refresh-{id}"), if busy { "Reading…" } else { "Refresh" }, Kind::Secondary, busy, Box::new(|s, id, cx| s.refresh_context(id, cx)));
         }
-        let stored = self.board.as_ref().is_some_and(|b| b.sharing_mode != SharingMode::Direct);
-        if mine && stored && self.can_share_item(item) {
-            let sharing = self.sharing_context.contains(&id);
+        // On a Direct board only an item from before sharing was the default is not shared.
+        let direct = self.board.as_ref().is_some_and(|b| b.sharing_mode == SharingMode::Direct);
+        let sharing = self.sharing_context.contains(&id);
+        if mine && !(direct && (item.is_shared() || sharing)) && self.can_share_item(item) {
             if item.is_shared() {
                 push(format!("ctx-unshare-{id}"), "Stop sharing", Kind::Ghost, false, Box::new(|s, id, cx| s.unshare_context(id, cx)));
             } else {

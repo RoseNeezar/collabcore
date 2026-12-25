@@ -122,7 +122,7 @@ class App {
   }
   // The click that shows a control which is not on screen.
   home(id) {
-    if (/^(switch-boards|saved-board-|board-owner-|reset-identity-|board-project|project-folder|import-open|imp-sync|skill-add|room-settings-btn|leave-board|app-version|pick-model)/.test(id)) return "board-name";
+    if (/^(switch-boards|sharing-on|saved-board-|board-owner-|reset-identity-|board-project|project-folder|import-open|imp-sync|skill-add|room-settings-btn|leave-board|app-version|pick-model)/.test(id)) return "board-name";
     if (id.startsWith("model-opt-")) return "pick-model";
     if (id.startsWith("q-") && id !== "q-check") return "view-questions";
     if (/^(new-child|edit-card|assign-change|ask-review|tab-attach|mark-done|reopen|drop|delete-card)$/.test(id)) return "card-menu-open";
@@ -5419,6 +5419,28 @@ setTimeout(() => {
       const t1 = Date.now();
       b = await B.until((s) => s.contexts.find((c) => c.id === lateId)?.freshness === "latest", 60000, "the copy is tried again");
       check(readFileSync(b.contexts.find((c) => c.id === lateId).localPath, "utf8") === "LATE_FILE", `flow: a failed copy ("${firstError}") is tried again by itself while the owner is online (${((Date.now() - t1) / 1000).toFixed(1)} s later)`);
+
+      // A board from before sharing was the default: nothing is shared until somebody turns it on.
+      const made = await (await fetch(`${roomUrl}/rooms`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "Old board" }) })).json();
+      for (const app of [A, B]) {
+        await app.click("switch-boards");
+        await app.until((s) => s.screen === "pick", 5000, "pick the old board");
+        await app.type("in-link", `${roomUrl}/rooms/${made.id}#${made.secret}`);
+        await app.click("join-board");
+        await app.until((s) => s.screen === "board" && s.live && s.board === "Old board", 20000, "old board open");
+      }
+      await A.addLink(URL23);
+      a = await A.until((s) => s.paste?.step === "done" && item(s)?.hasLocalText, 20000, "page read on the old board");
+      b = await B.until((s) => item(s), 10000, "B sees the link");
+      const oldId = item(a).id;
+      check(a.sharingMode === "none" && !item(a).shared && item(b).freshness !== "latest", `flow: on an old "Not shared" board a page stays on its owner's machine (B: ${item(b).freshness})`);
+      await A.click("sharing-on");
+      await A.until((s) => s.sharingMode === "direct", 5000, "sharing turned on");
+      check(!(await A.exists("sharing-on")) && !item(await A.state()).shared, "flow: Turn on sharing goes away, and an older page is not shared without a click");
+      await A.click(`node-source-${oldId}`);
+      await A.click(`ctx-share-${oldId}`);
+      b = await B.until((s) => item(s)?.freshness === "latest", 20000, "B has the older page");
+      check(cached(dataF, oldId).includes("FEE_RULES_V") && !(await A.exists(`ctx-share-${oldId}`)), "flow: one click on the older page gives it to the team");
     } finally {
       await t323.close();
       page23.closeAllConnections();
