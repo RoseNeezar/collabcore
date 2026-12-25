@@ -13,15 +13,18 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader};
+#[cfg(feature = "automation")]
+use std::{io::{ErrorKind, Write}, net::TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const AUTH_FILE: &str = "auth.json";
+#[cfg(feature = "automation")]
 pub const SIGN_IN_CANCELLED: &str = "sign-in cancelled";
+#[cfg(feature = "automation")]
 const SCOPE: &str = "orchestration:read orchestration:operate";
 const HEARTBEAT_MS: i64 = 30_000;
 
@@ -55,22 +58,34 @@ pub enum T3Error {
 impl std::fmt::Display for T3Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            T3Error::NeedsAuth => write!(f, "T3 Code needs you to connect again"),
+            T3Error::NeedsAuth => write!(f, "The coding engine needs you to connect again"),
             T3Error::Failed(e) => write!(f, "{e}"),
         }
     }
 }
 
 pub struct T3 {
-    pub origin: String,
+    /// Changes when the engine has to move to another port.
+    origin: Mutex<String>,
     data_dir: PathBuf,
+    /// The engine this app starts itself: a missing, ending or refused token is renewed without asking.
+    cli: Option<crate::engine::Cli>,
     agent: ureq::Agent,
     session: Mutex<Option<String>>,
 }
 
 impl T3 {
-    pub fn new(origin: String, data_dir: PathBuf) -> T3 {
-        T3 { origin, data_dir, agent: http(), session: Mutex::new(None) }
+    pub fn new(origin: String, data_dir: PathBuf, cli: Option<crate::engine::Cli>) -> T3 {
+        T3 { origin: Mutex::new(origin), data_dir, cli, agent: http(), session: Mutex::new(None) }
+    }
+
+    pub fn origin(&self) -> String {
+        self.origin.lock().unwrap().clone()
+    }
+
+    pub fn set_origin(&self, origin: &str) {
+        *self.session.lock().unwrap() = None;
+        *self.origin.lock().unwrap() = origin.to_string();
     }
 
     pub fn connected(&self) -> bool {
@@ -79,11 +94,13 @@ impl T3 {
 
     /// True once this data dir has started or completed OAuth with T3 Code (so prewarming WebKit won't touch an app
     /// that has never connected).
+    #[cfg(feature = "automation")]
     pub fn has_connected_before(&self) -> bool {
         let auth: AuthState = store::read(&self.data_dir, AUTH_FILE);
         auth.client.is_some() || auth.tokens.is_some()
     }
 
+    #[cfg(feature = "automation")]
     pub fn has_token(&self) -> bool {
         self.token().is_some()
     }
@@ -95,8 +112,9 @@ impl T3 {
     }
 
     /// True when something answers at T3 Code's address.
+    #[cfg(feature = "automation")]
     pub fn reachable(&self) -> bool {
-        self.agent.get(&format!("{}/.well-known/oauth-authorization-server", self.origin)).call().is_ok()
+        self.agent.get(&format!("{}/.well-known/oauth-authorization-server", self.origin())).call().is_ok()
     }
 
     /// Subscribes to T3 Code's MCP SSE event streams using the existing OAuth Bearer token so thread status changes
@@ -133,7 +151,7 @@ impl T3 {
                         }
                     });
                     let res = agent
-                        .post(&format!("{}/mcp", t3.origin))
+                        .post(&format!("{}/mcp", t3.origin()))
                         .header("Authorization", &format!("Bearer {token}"))
                         .header("Accept", "application/json, text/event-stream")
                         .header("MCP-Protocol-Version", "2026-07-28")
@@ -175,7 +193,7 @@ impl T3 {
     fn post(&self, token: &str, session: Option<&str>, body: &Value) -> Result<(u16, Option<String>, Option<Value>), String> {
         let mut req = self
             .agent
-            .post(&format!("{}/mcp", self.origin))
+            .post(&format!("{}/mcp", self.origin()))
             .header("Authorization", &format!("Bearer {token}"))
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", "2025-06-18");
@@ -202,19 +220,80 @@ impl T3 {
     pub fn connect(&self) -> T3Status {
         let mut session = self.session.lock().unwrap();
         *session = None;
-        let Some(token) = self.token() else { return T3Status::NeedsAuth };
         let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "collabcore", "version": env!("CARGO_PKG_VERSION")}}});
-        match self.post(&token, None, &init) {
-            Ok((401 | 403, _, _)) => T3Status::NeedsAuth,
-            Ok((200, Some(sid), Some(msg))) if msg.get("result").is_some() => {
-                let _ = self.post(&token, Some(&sid), &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-                *session = Some(sid);
-                T3Status::Connected
-            }
-            Ok((status, _, _)) => T3Status::Offline(format!("T3 Code answered {status}")),
-            Err(e) => T3Status::Offline(e),
+        let mut token = self.token().filter(|_| self.cli.is_none() || !self.token_ends_soon());
+        let mut renewed = false;
+        loop {
+            let Some(t) = token.take() else {
+                let (Some(cli), false) = (&self.cli, renewed) else { return T3Status::NeedsAuth };
+                renewed = true;
+                match self.sign_in(cli) {
+                    Ok(t) => token = Some(t),
+                    Err(e) => return T3Status::Offline(e),
+                }
+                continue;
+            };
+            return match self.post(&t, None, &init) {
+                Ok((401 | 403, _, _)) => continue,
+                Ok((200, Some(sid), Some(msg))) if msg.get("result").is_some() => {
+                    let _ = self.post(&t, Some(&sid), &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+                    *session = Some(sid);
+                    T3Status::Connected
+                }
+                Ok((status, _, _)) => T3Status::Offline(format!("The coding engine answered {status}")),
+                Err(e) => T3Status::Offline(e),
+            };
         }
+    }
+
+    /// True in the last days of the token's life (the engine gives 30 days and no refresh token).
+    fn token_ends_soon(&self) -> bool {
+        let auth: AuthState = store::read(&self.data_dir, AUTH_FILE);
+        let ends = auth.tokens.as_ref().and_then(|t| t.get("ends_at")?.as_i64());
+        ends.is_none_or(|e| e - chrono::Utc::now().timestamp() < 3 * 24 * 3600)
+    }
+
+    /// Signs in to our own engine without a page or a click: its command makes a pairing code, and the code approves
+    /// this app's OAuth request. Errors name the step, never a code or token.
+    fn sign_in(&self, cli: &crate::engine::Cli) -> Result<String, String> {
+        let origin = self.origin();
+        let post = |step: &str, path: &str, body: Value| -> Result<Value, String> {
+            let mut res = self.agent.post(&format!("{origin}/oauth/mcp/{path}")).send_json(body).map_err(|e| format!("{step}: {e}"))?;
+            if !res.status().is_success() {
+                return Err(format!("{step}: answered {}", res.status().as_u16()));
+            }
+            res.body_mut().read_json().map_err(|_| format!("{step}: no answer"))
+        };
+        let redirect = "http://127.0.0.1/callback";
+        let resource = format!("{origin}/mcp");
+        let client = post("register", "register", json!({"client_name": "CollabCore", "redirect_uris": [redirect], "token_endpoint_auth_method": "none"}))?;
+        let client_id = client["client_id"].as_str().ok_or("register: no client id")?;
+        let (verifier, challenge) = pkce();
+        let (code, _) = cli.pairing(&origin).ok_or("pairing: the engine gave no code")?;
+        let decided = post("approve", "decision", json!({
+            "authorization": {"response_type": "code", "client_id": client_id, "redirect_uri": redirect, "code_challenge": challenge,
+                              "code_challenge_method": "S256", "state": "collabcore", "resource": resource},
+            "decision": {"_tag": "pairing-code", "access": "full-access", "code": code}}))?;
+        let code = decided["redirectTo"]
+            .as_str()
+            .and_then(|u| u.split_once('?')?.1.split('&').find_map(|p| p.strip_prefix("code=")))
+            .map(crate::room::decode)
+            .ok_or("approve: no code")?;
+        let mut res = self
+            .agent
+            .post(&format!("{origin}/oauth/mcp/token"))
+            .send_form([("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect), ("client_id", client_id),
+                ("code_verifier", verifier.as_str()), ("resource", resource.as_str())])
+            .map_err(|e| format!("token: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("token: answered {}", res.status().as_u16()));
+        }
+        let mut tokens: Value = res.body_mut().read_json().map_err(|_| "token: no answer")?;
+        let token = tokens["access_token"].as_str().ok_or("token: none given")?.to_string();
+        tokens["ends_at"] = json!(chrono::Utc::now().timestamp() + tokens["expires_in"].as_i64().unwrap_or(0));
+        store::write(&self.data_dir, AUTH_FILE, &AuthState { client: None, tokens: Some(tokens) }).map_err(|e| e.to_string())?;
+        Ok(token)
     }
 
     /// Calls a T3 MCP tool and returns its structured result (or parsed text), like T3.call in t3.ts.
@@ -236,6 +315,11 @@ impl T3 {
                 T3Error::Failed(e)
             })?;
             match status {
+                // Our own engine: connecting again renews the token.
+                401 if attempt == 0 && self.cli.is_some() => {
+                    *self.session.lock().unwrap() = None;
+                    continue;
+                }
                 401 | 403 => {
                     *self.session.lock().unwrap() = None;
                     return Err(T3Error::NeedsAuth);
@@ -247,7 +331,7 @@ impl T3 {
                 }
                 _ => {}
             }
-            let msg = msg.ok_or_else(|| T3Error::Failed(format!("{name}: T3 Code answered {status}")))?;
+            let msg = msg.ok_or_else(|| T3Error::Failed(format!("{name}: the coding engine answered {status}")))?;
             if let Some(err) = msg.get("error") {
                 return Err(T3Error::Failed(format!("{name}: {}", err.get("message").and_then(Value::as_str).unwrap_or("error"))));
             }
@@ -265,20 +349,21 @@ impl T3 {
             let text = text.unwrap_or_default();
             return Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)));
         }
-        Err(T3Error::Failed(format!("{name}: T3 Code session expired")))
+        Err(T3Error::Failed(format!("{name}: the coding engine session expired")))
     }
 
     /// Starts OAuth (PKCE, public client, loopback redirect): returns T3 Code's approval page URL.
+    #[cfg(feature = "automation")]
     pub fn begin_sign_in(&self) -> Result<(String, SignIn), String> {
         let agent = &self.agent;
         let meta: Value = agent
-            .get(&format!("{}/.well-known/oauth-authorization-server", self.origin))
+            .get(&format!("{}/.well-known/oauth-authorization-server", self.origin()))
             .call()
             .map_err(|e| e.to_string())?
             .body_mut()
             .read_json()
             .map_err(|e| e.to_string())?;
-        let endpoint = |k: &str| meta.get(k).and_then(Value::as_str).map(String::from).ok_or(format!("T3 Code has no {k}"));
+        let endpoint = |k: &str| meta.get(k).and_then(Value::as_str).map(String::from).ok_or(format!("The coding engine has no {k}"));
         let mut auth: AuthState = store::read(&self.data_dir, AUTH_FILE);
         // Listen on the port the saved client was registered with, so signing in again doesn't register another client.
         let saved_port = auth.client.as_ref().and_then(|c| c["redirect_uris"][0].as_str()).and_then(|u| u.strip_prefix("http://127.0.0.1:")?.strip_suffix("/callback")?.parse::<u16>().ok());
@@ -298,18 +383,15 @@ impl T3 {
                         "response_types": ["code"], "token_endpoint_auth_method": "none", "scope": SCOPE}))
                     .map_err(|e| e.to_string())?;
                 if !res.status().is_success() {
-                    return Err(format!("T3 Code refused to register CollabCore ({})", res.status().as_u16()));
+                    return Err(format!("The coding engine refused to register CollabCore ({})", res.status().as_u16()));
                 }
                 res.body_mut().read_json::<Value>().map_err(|e| e.to_string())?
             }
         };
-        let client_id = client["client_id"].as_str().ok_or("T3 Code gave no client id")?.to_string();
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let random: Vec<u8> = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()].iter().flat_map(|u| u.into_bytes()).collect();
-        let verifier = b64.encode(random);
-        let challenge = b64.encode(Sha256::digest(verifier.as_bytes()));
+        let client_id = client["client_id"].as_str().ok_or("The coding engine gave no client id")?.to_string();
+        let (verifier, challenge) = pkce();
         let state = uuid::Uuid::new_v4().to_string();
-        let resource = format!("{}/mcp", self.origin);
+        let resource = format!("{}/mcp", self.origin());
         auth.client = Some(client);
         store::write(&self.data_dir, AUTH_FILE, &auth).map_err(|e| e.to_string())?;
         let q = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| format!("{k}={}", crate::room::encode(v))).collect::<Vec<_>>().join("&");
@@ -323,6 +405,7 @@ impl T3 {
     }
 
     /// Waits for T3 Code's approval to come back to the loopback redirect (or for `cancel`), then trades the code for a token.
+    #[cfg(feature = "automation")]
     pub fn finish_sign_in(&self, s: SignIn, cancel: &AtomicBool) -> Result<(), String> {
         s.listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let code = loop {
@@ -373,7 +456,7 @@ impl T3 {
             ])
             .map_err(|e| e.to_string())?;
         if !res.status().is_success() {
-            return Err(format!("T3 Code refused the sign-in ({})", res.status().as_u16()));
+            return Err(format!("The coding engine refused the sign-in ({})", res.status().as_u16()));
         }
         let tokens: Value = res.body_mut().read_json().map_err(|e| e.to_string())?;
         let mut auth: AuthState = store::read(&self.data_dir, AUTH_FILE);
@@ -382,6 +465,16 @@ impl T3 {
     }
 }
 
+/// A PKCE verifier and its S256 challenge.
+fn pkce() -> (String, String) {
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let random: Vec<u8> = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()].iter().flat_map(|u| u.into_bytes()).collect();
+    let verifier = b64.encode(random);
+    let challenge = b64.encode(Sha256::digest(verifier.as_bytes()));
+    (verifier, challenge)
+}
+
+#[cfg(feature = "automation")]
 pub struct SignIn {
     listener: TcpListener,
     redirect: String,
@@ -392,6 +485,7 @@ pub struct SignIn {
     resource: String,
 }
 
+#[cfg(feature = "automation")]
 impl SignIn {
     /// The loopback address T3 Code sends the approval to.
     pub fn redirect(&self) -> &str {
@@ -451,7 +545,7 @@ impl PartialEq for Model {
 
 impl Model {
     /// `modelSelection.options` for one effort level, when this model offers that level.
-    fn effort_option(&self, level: &str) -> Option<Value> {
+    pub fn effort_option(&self, level: &str) -> Option<Value> {
         let id = self.effort_id.as_deref()?;
         self.efforts.iter().any(|e| e == level).then(|| json!({ id: level }))
     }
@@ -468,11 +562,10 @@ impl Model {
     }
 }
 
-/// Asks T3 Code's own command (`~/.t3/bin/t3`) for a short-lived pairing link; None when it is missing, fails, takes
-/// over 10 s or answers in a shape that is not understood. Never logs the link.
-pub fn create_pairing_link(origin: &str) -> Option<String> {
-    let cli = std::env::var_os("COLLABCORE_T3_CLI").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".t3/bin/t3"));
-    let mut child = std::process::Command::new(cli)
+/// Runs a T3 Code command's `auth pairing create`: its short-lived code, and the link that signs a web page in. None
+/// when it is missing, fails, takes over 30 s or answers in a shape that is not understood. Never logs either.
+pub fn create_pairing(mut command: std::process::Command, origin: &str) -> Option<(String, String)> {
+    let mut child = command
         .args(["auth", "pairing", "create", "--label", "CollabCore", "--ttl", "5m", "--base-url", origin, "--json"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -486,7 +579,7 @@ pub fn create_pairing_link(origin: &str) -> Option<String> {
         let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
         let _ = tx.send(out);
     });
-    let Ok(out) = rx.recv_timeout(Duration::from_secs(10)) else {
+    let Ok(out) = rx.recv_timeout(Duration::from_secs(30)) else {
         let _ = child.kill();
         let _ = child.wait();
         return None;
@@ -495,7 +588,7 @@ pub fn create_pairing_link(origin: &str) -> Option<String> {
         return None;
     }
     let issued: Value = serde_json::from_str(&out[out.find('{')?..]).ok()?;
-    issued.get("pairUrl")?.as_str().map(String::from)
+    Some((issued["credential"].as_str()?.to_string(), issued["pairUrl"].as_str()?.to_string()))
 }
 
 /// `https://app.t3.codes/threads/<environmentId>/<threadId>` -> environmentId.
@@ -613,10 +706,11 @@ impl Bridge {
     }
 
     /// Facts for the cards `me` drives whose facts changed (or whose heartbeat is due).
-    pub fn patches(&mut self, t3: &T3, board: &Board, me: &str) -> Result<Vec<(String, ThreadFacts)>, T3Error> {
+    /// With `env`, only threads that live in that T3 Code: the others can't be read from here.
+    pub fn patches(&mut self, t3: &T3, board: &Board, me: &str, env: Option<&str>) -> Result<Vec<(String, ThreadFacts)>, T3Error> {
         let mut out = Vec::new();
         for card in board.cards.values().filter_map(ThreadCard::from_json) {
-            let Some(r) = card.t3.as_ref().filter(|_| card.driver() == me) else { continue };
+            let Some(r) = card.t3.as_ref().filter(|r| card.driver() == me && env.is_none_or(|e| e == r.environment_id)) else { continue };
             // Gone from T3 Code: keep the last facts, and read once whether it was archived or deleted.
             let Some(thread) = self.listed.get(&r.thread_id).cloned() else {
                 if !self.gone.contains_key(&r.thread_id) {
@@ -850,13 +944,17 @@ pub fn load_projects(t3: &T3) -> Result<(Vec<Project>, Vec<Model>), T3Error> {
 }
 
 /// Launches the thread in T3 Code and returns the card patch fields (t3 + facts), like POST /api/cards/:id/launch.
-pub fn launch(t3: &T3, card_id: &str, project_id: &str, title: &str, message: &str, model: &Model) -> Result<(T3Ref, ThreadFacts), T3Error> {
+pub fn launch(t3: &T3, card_id: &str, project_id: &str, title: &str, message: &str, model: &Model, options: Option<&Value>) -> Result<(T3Ref, ThreadFacts), T3Error> {
+    let mut selection = json!({"instanceId": model.instance_id, "model": model.model});
+    if let Some(options) = options {
+        selection["options"] = options.clone();
+    }
     let r = t3.call(
         "t3_thread_launch",
         json!({"projectId": project_id, "title": title, "message": message,
-               "modelSelection": {"instanceId": model.instance_id, "model": model.model}, "clientRequestId": format!("collabcore:{card_id}")}),
+               "modelSelection": selection, "clientRequestId": format!("collabcore:{card_id}")}),
     )?;
-    let thread_id = r["threadId"].as_str().ok_or(T3Error::Failed("T3 Code didn't return a thread".into()))?.to_string();
+    let thread_id = r["threadId"].as_str().ok_or(T3Error::Failed("The coding engine didn't return a thread".into()))?.to_string();
     let environment_id = match environment_of(r["link"].as_str()) {
         Some(e) => e,
         None => Bridge::default()
@@ -864,7 +962,7 @@ pub fn launch(t3: &T3, card_id: &str, project_id: &str, title: &str, message: &s
             .into_iter()
             .find(|t| t.thread_id == thread_id)
             .map(|t| t.environment_id)
-            .ok_or(T3Error::Failed("T3 Code started the thread but didn't say where it lives".into()))?,
+            .ok_or(T3Error::Failed("The coding engine started the thread but didn't say where it lives".into()))?,
     };
     let facts = ThreadFacts { run: run_of(r["status"].as_str().unwrap_or("idle")), pending_requests: 0, pull_requests: vec![], latest: None, seen_at: now_iso(), files: vec![] };
     Ok((T3Ref { environment_id, thread_id, spec_version: None }, facts))
@@ -924,7 +1022,7 @@ pub struct AgentTarget {
 /// Words that mark a provider's small, cheap models.
 const SMALL_MODEL_WORDS: [&str; 8] = ["haiku", "mini", "flash", "lite", "nano", "luna", "hydrogen", "small"];
 
-fn is_small(m: &Model) -> bool {
+pub fn is_small(m: &Model) -> bool {
     let name = format!("{} {}", m.model, m.label).to_lowercase();
     SMALL_MODEL_WORDS.iter().any(|w| name.contains(w))
 }
@@ -937,7 +1035,8 @@ pub fn version(id: &str) -> Vec<u32> {
 /// The newest model of a family ("sonnet", "opus", "haiku") by version, not by list order.
 pub fn newest<'a>(models: impl IntoIterator<Item = &'a Model>, family: &str) -> Option<&'a Model> {
     let of = |m: &Model| [version(&m.model), version(&m.label)].into_iter().max().unwrap_or_default();
-    models.into_iter().filter(|m| m.model.to_lowercase().contains(family)).max_by_key(|m| of(m))
+    // The first one listed when two are equally new.
+    models.into_iter().filter(|m| m.model.to_lowercase().contains(family)).fold(None, |best: Option<&Model>, m| if best.is_some_and(|b| of(b) >= of(m)) { best } else { Some(m) })
 }
 
 /// The model ladder for helper jobs, inside the provider the user picked: a small model at its highest effort,
@@ -1069,26 +1168,12 @@ pub enum AgentFetchOutcome {
     Fetched {
         doc: NormalizedContext,
         agent_name: String,
-        /// Which model read it, e.g. "Sonnet 5.5 (retry)"; empty when unknown.
+        /// Which model read it, e.g. "Sonnet 5.6 (retry)"; empty when unknown.
         read_by: String,
-        #[allow(dead_code)]
-        connector_name: Option<String>,
     },
-    NoConnector {
-        connector_name: String,
-        agent_name: String,
-    },
-    AuthRequired {
-        connector_name: String,
-        agent_name: String,
-    },
-    ApprovalNeeded {
-        agent_name: String,
-    },
-    Failed {
-        agent_name: String,
-        reason: String,
-    },
+    /// The agent has no connector for this source that works.
+    NoConnector,
+    Failed,
     Cancelled,
 }
 
@@ -1227,12 +1312,12 @@ pub fn upload_image(t3: &T3, name: &str, bytes: &[u8]) -> Result<Value, T3Error>
         "t3_attachment_prepare_upload",
         json!({ "upload": { "type": kind, "name": name, "mimeType": mime, "sizeBytes": bytes.len() } }),
     )?;
-    let id = prep["attachmentId"].as_str().ok_or_else(|| T3Error::Failed("T3 Code gave no attachment id".into()))?;
+    let id = prep["attachmentId"].as_str().ok_or_else(|| T3Error::Failed("The coding engine gave no attachment id".into()))?;
     let url = prep["uploadUrl"]
         .as_str()
         .map(String::from)
-        .or_else(|| prep["relativeUrl"].as_str().map(|r| format!("{}{}", t3.origin, r)))
-        .ok_or_else(|| T3Error::Failed("T3 Code gave no upload address".into()))?;
+        .or_else(|| prep["relativeUrl"].as_str().map(|r| format!("{}{}", t3.origin(), r)))
+        .ok_or_else(|| T3Error::Failed("The coding engine gave no upload address".into()))?;
     let res = t3.agent.post(&url).header("Content-Type", mime).send(bytes).map_err(|e| T3Error::Failed(format!("Image upload failed: {e}")))?;
     if !res.status().is_success() {
         return Err(T3Error::Failed(format!("Image upload failed (HTTP {})", res.status().as_u16())));
@@ -1298,7 +1383,7 @@ pub fn run_agent_job(
     let thread_id = launched["threadId"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| T3Error::Failed("T3 Code didn't start the helper thread".into()))?
+        .ok_or_else(|| T3Error::Failed("The coding engine didn't start the helper thread".into()))?
         .to_string();
     on_thread(&thread_id);
 
@@ -1464,26 +1549,19 @@ pub fn fetch_context_via_agent(
     let obj = match out {
         AgentJobOutcome::Output(v) => v,
         AgentJobOutcome::NoConnectorProof => {
-            return Ok(AgentFetchOutcome::NoConnector { connector_name: fallback_connector, agent_name });
+            return Ok(AgentFetchOutcome::NoConnector);
         }
-        AgentJobOutcome::ApprovalNeeded => return Ok(AgentFetchOutcome::ApprovalNeeded { agent_name }),
-        AgentJobOutcome::Failed(reason) => return Ok(AgentFetchOutcome::Failed { agent_name, reason }),
+        AgentJobOutcome::ApprovalNeeded | AgentJobOutcome::Failed(_) => return Ok(AgentFetchOutcome::Failed),
         AgentJobOutcome::Cancelled => return Ok(AgentFetchOutcome::Cancelled),
     };
 
     let status = obj["status"].as_str().unwrap_or("error").trim().to_ascii_lowercase();
-    let connector = obj["connectorName"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| fallback_connector.clone());
 
     match status.as_str() {
         "ok" => {
             let raw_text = obj["text"].as_str().map(str::trim).unwrap_or("");
             if raw_text.is_empty() {
-                return Ok(AgentFetchOutcome::NoConnector { connector_name: connector, agent_name });
+                return Ok(AgentFetchOutcome::NoConnector);
             }
             let title = obj["title"]
                 .as_str()
@@ -1510,20 +1588,10 @@ pub fn fetch_context_via_agent(
                 doc,
                 agent_name,
                 read_by,
-                connector_name: Some(connector),
             })
         }
-        "no_connector" => Ok(AgentFetchOutcome::NoConnector { connector_name: connector, agent_name }),
-        "auth_required" => Ok(AgentFetchOutcome::AuthRequired { connector_name: connector, agent_name }),
-        _ => {
-            let reason = obj["reason"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| format!("Couldn't read from {connector}"));
-            Ok(AgentFetchOutcome::Failed { agent_name, reason })
-        }
+        "no_connector" | "auth_required" => Ok(AgentFetchOutcome::NoConnector),
+        _ => Ok(AgentFetchOutcome::Failed),
     }
 }
 

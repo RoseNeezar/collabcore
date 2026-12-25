@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 pub const MAX_STORED_TEXT_CHARS: usize = 16_000;
 pub const MAX_AGENT_TEXT_CHARS: usize = 6_000;
 
-/// Ordered sources shown in the Add context menu.
-pub const MENU_SOURCES: [ContextSource; 7] = [
+/// Every source, for the state that the tests read.
+#[cfg(feature = "automation")]
+pub const ALL_SOURCES: [ContextSource; 7] = [
     ContextSource::Notion,
     ContextSource::GoogleDrive,
     ContextSource::Figma,
@@ -37,18 +38,6 @@ pub struct NormalizedContext {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<String>,
     pub via: ContextVia,
-}
-
-/// One searchable / browsable item returned by an adapter's picker query.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ContextSearchHit {
-    pub id: String,
-    pub url: String,
-    pub title: String,
-    pub doc_kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subtitle: Option<String>,
 }
 
 /// Pre-registered OAuth client IDs (public, non-secret).
@@ -83,7 +72,6 @@ fn slack_callback_port() -> u16 {
 pub enum McpSupport {
     Supported {
         endpoint: String,
-        can_search: bool,
         scopes: Vec<String>,
         oauth: crate::mcp::OAuthOptions,
     },
@@ -122,16 +110,7 @@ pub trait ContextAdapter: Send + Sync {
     #[allow(dead_code)]
     fn source(&self) -> ContextSource;
     fn key(&self) -> &'static str;
-    fn menu_id(&self) -> &'static str;
     fn display_name(&self) -> &'static str;
-    fn menu_label(&self) -> &'static str {
-        self.display_name()
-    }
-    fn badge(&self) -> &'static str;
-    fn url_placeholder(&self) -> &'static str;
-    fn form_heading(&self) -> String {
-        format!("Add a {} link", self.display_name())
-    }
     fn mcp_support(&self) -> McpSupport;
 
     /// Always-available fallback: normalizes a pasted https:// URL using this source's URL rules.
@@ -154,11 +133,6 @@ pub trait ContextAdapter: Send + Sync {
 
     fn infer_doc_kind(&self, _url: &str) -> String {
         "link".into()
-    }
-
-    /// Searches or browses (when `query` is empty) items from the remote MCP server.
-    fn search(&self, _mcp: &mut McpSession, _query: &str) -> Result<Vec<ContextSearchHit>, AdapterError> {
-        Err(AdapterError::Unsupported(format!("{} does not support searching items here", self.display_name())))
     }
 
     /// Fetches full normalized markdown content for an item ID or URL via remote MCP.
@@ -324,24 +298,14 @@ impl ContextAdapter for NotionAdapter {
     fn key(&self) -> &'static str {
         "notion"
     }
-    fn menu_id(&self) -> &'static str {
-        "ctx-menu-notion"
-    }
     fn display_name(&self) -> &'static str {
         "Notion"
-    }
-    fn badge(&self) -> &'static str {
-        "N"
-    }
-    fn url_placeholder(&self) -> &'static str {
-        "https://www.notion.so/..."
     }
     fn mcp_support(&self) -> McpSupport {
         let endpoint = env_url("COLLABCORE_MCP_NOTION_URL").unwrap_or_else(|| "https://mcp.notion.com/mcp".into());
         // Notion official docs: omit scope in OAuth request (default workspace access).
         McpSupport::Supported {
             endpoint,
-            can_search: true,
             scopes: vec![],
             oauth: crate::mcp::OAuthOptions::default(),
         }
@@ -353,48 +317,6 @@ impl ContextAdapter for NotionAdapter {
         } else {
             "page".into()
         }
-    }
-
-    fn search(&self, mcp: &mut McpSession, query: &str) -> Result<Vec<ContextSearchHit>, AdapterError> {
-        let q = query.trim();
-        let val = if q.is_empty() && mcp.has_tool("notion-list-recent-pages") {
-            mcp.call_tool("notion-list-recent-pages", json!({ "limit": 20 }))?
-        } else {
-            let tool = if mcp.has_tool("search") && !mcp.has_tool("notion-search") { "search" } else { "notion-search" };
-            mcp.call_tool(tool, json!({ "query": q, "page_size": 20 }))?
-        };
-        let arr = val
-            .get("results")
-            .or_else(|| val.get("pages"))
-            .or_else(|| val.get("items"))
-            .and_then(Value::as_array)
-            .or_else(|| val.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mut hits = Vec::new();
-        for item in arr {
-            let url = str_field(&item, &["url", "uri"]).unwrap_or("").to_string();
-            let id = str_field(&item, &["id"]).unwrap_or(&url).to_string();
-            if id.is_empty() && url.is_empty() {
-                continue;
-            }
-            let title = str_field(&item, &["title", "name"])
-                .map(cap_title)
-                .unwrap_or_else(|| if url.is_empty() { "Untitled Notion page".into() } else { default_title_for_url(&url) });
-            let kind = str_field(&item, &["type", "docKind", "kind"])
-                .map(|k| sanitize_doc_kind(k, "page"))
-                .unwrap_or_else(|| self.infer_doc_kind(&url));
-            let subtitle = str_field(&item, &["highlight", "snippet", "path", "last_edited_time", "timestamp"]).map(String::from);
-            let canonical_url = if url.starts_with("https://") { url } else { format!("https://www.notion.so/{}", id.replace('-', "")) };
-            hits.push(ContextSearchHit {
-                id,
-                url: canonical_url,
-                title,
-                doc_kind: kind,
-                subtitle,
-            });
-        }
-        Ok(hits)
     }
 
     fn fetch(&self, mcp: &mut McpSession, id_or_url: &str, fallback_title: Option<&str>) -> Result<NormalizedContext, AdapterError> {
@@ -463,17 +385,8 @@ impl ContextAdapter for GoogleDriveAdapter {
     fn key(&self) -> &'static str {
         "google-drive"
     }
-    fn menu_id(&self) -> &'static str {
-        "ctx-menu-drive"
-    }
     fn display_name(&self) -> &'static str {
         "Google Drive"
-    }
-    fn badge(&self) -> &'static str {
-        "D"
-    }
-    fn url_placeholder(&self) -> &'static str {
-        "https://docs.google.com/document/d/..."
     }
     fn mcp_support(&self) -> McpSupport {
         let client_id = resolve_client_id(GOOGLE_DRIVE_OAUTH_CLIENT_ID, "COLLABCORE_MCP_GOOGLE_DRIVE_CLIENT_ID");
@@ -493,7 +406,6 @@ impl ContextAdapter for GoogleDriveAdapter {
             };
             McpSupport::Supported {
                 endpoint,
-                can_search: true,
                 scopes: vec!["https://www.googleapis.com/auth/drive.readonly".into()],
                 oauth,
             }
@@ -515,39 +427,6 @@ impl ContextAdapter for GoogleDriveAdapter {
         } else {
             "file".into()
         }
-    }
-
-    fn search(&self, mcp: &mut McpSession, query: &str) -> Result<Vec<ContextSearchHit>, AdapterError> {
-        let q = query.trim();
-        let val = if q.is_empty() && mcp.has_tool("list_recent_files") {
-            mcp.call_tool("list_recent_files", json!({ "pageSize": 20 }))?
-        } else {
-            let drive_query = if q.is_empty() {
-                "trashed = false".to_string()
-            } else if q.contains(" contains ") || q.contains('=') {
-                q.to_string()
-            } else {
-                let escaped = q.replace('\\', "\\\\").replace('\'', "\\'");
-                format!("fullText contains '{escaped}' and trashed = false")
-            };
-            mcp.call_tool("search_files", json!({ "query": drive_query, "pageSize": 20 }))?
-        };
-        let arr = val.get("files").or_else(|| val.get("results")).and_then(Value::as_array).cloned().unwrap_or_default();
-        let mut hits = Vec::new();
-        for f in arr {
-            let id = str_field(&f, &["id", "fileId"]).unwrap_or("").to_string();
-            let url = str_field(&f, &["viewUrl", "webViewLink", "url"])
-                .map(String::from)
-                .unwrap_or_else(|| format!("https://drive.google.com/file/d/{id}/view"));
-            if id.is_empty() {
-                continue;
-            }
-            let title = str_field(&f, &["title", "name"]).map(cap_title).unwrap_or_else(|| default_title_for_url(&url));
-            let kind = str_field(&f, &["docKind"]).map(|k| sanitize_doc_kind(k, "doc")).unwrap_or_else(|| self.infer_doc_kind(&url));
-            let subtitle = str_field(&f, &["contentSnippet", "modifiedTime"]).map(String::from);
-            hits.push(ContextSearchHit { id, url, title, doc_kind: kind, subtitle });
-        }
-        Ok(hits)
     }
 
     fn fetch(&self, mcp: &mut McpSession, id_or_url: &str, fallback_title: Option<&str>) -> Result<NormalizedContext, AdapterError> {
@@ -619,23 +498,13 @@ impl ContextAdapter for FigmaAdapter {
     fn key(&self) -> &'static str {
         "figma"
     }
-    fn menu_id(&self) -> &'static str {
-        "ctx-menu-figma"
-    }
     fn display_name(&self) -> &'static str {
         "Figma"
-    }
-    fn badge(&self) -> &'static str {
-        "F"
-    }
-    fn url_placeholder(&self) -> &'static str {
-        "https://www.figma.com/design/..."
     }
     fn mcp_support(&self) -> McpSupport {
         if let Some(endpoint) = env_url("COLLABCORE_MCP_FIGMA_URL") {
             McpSupport::Supported {
                 endpoint,
-                can_search: false,
                 scopes: vec!["mcp:connect".into()],
                 oauth: crate::mcp::OAuthOptions::default(),
             }
@@ -712,22 +581,12 @@ impl ContextAdapter for LinearAdapter {
     fn key(&self) -> &'static str {
         "linear"
     }
-    fn menu_id(&self) -> &'static str {
-        "ctx-menu-linear"
-    }
     fn display_name(&self) -> &'static str {
         "Linear"
-    }
-    fn badge(&self) -> &'static str {
-        "Li"
-    }
-    fn url_placeholder(&self) -> &'static str {
-        "https://linear.app/team/issue/ENG-123/..."
     }
     fn mcp_support(&self) -> McpSupport {
         McpSupport::Supported {
             endpoint: env_url("COLLABCORE_MCP_LINEAR_URL").unwrap_or_else(|| "https://mcp.linear.app/mcp".into()),
-            can_search: false,
             scopes: vec![],
             oauth: crate::mcp::OAuthOptions::default(),
         }
@@ -787,17 +646,8 @@ impl ContextAdapter for SlackAdapter {
     fn key(&self) -> &'static str {
         "slack"
     }
-    fn menu_id(&self) -> &'static str {
-        "ctx-menu-slack"
-    }
     fn display_name(&self) -> &'static str {
         "Slack"
-    }
-    fn badge(&self) -> &'static str {
-        "S"
-    }
-    fn url_placeholder(&self) -> &'static str {
-        "https://your-team.slack.com/archives/..."
     }
     fn mcp_support(&self) -> McpSupport {
         let client_id = resolve_client_id(SLACK_OAUTH_CLIENT_ID, "COLLABCORE_MCP_SLACK_CLIENT_ID");
@@ -820,7 +670,6 @@ impl ContextAdapter for SlackAdapter {
             };
             McpSupport::Supported {
                 endpoint,
-                can_search: true,
                 scopes: vec![
                     "search:read.public".into(),
                     "search:read.private".into(),
@@ -846,45 +695,6 @@ impl ContextAdapter for SlackAdapter {
     fn infer_doc_kind(&self, url: &str) -> String {
         let (_, ts) = Self::parse_slack_url(url);
         if ts.is_some() { "thread".into() } else { "channel".into() }
-    }
-
-    fn search(&self, mcp: &mut McpSession, query: &str) -> Result<Vec<ContextSearchHit>, AdapterError> {
-        let q = query.trim();
-        let val = if q.is_empty() && mcp.has_tool("slack_search_channels") {
-            mcp.call_tool("slack_search_channels", json!({ "query": "", "limit": 20 }))?
-        } else if mcp.has_tool("slack_search_public_and_private") {
-            mcp.call_tool("slack_search_public_and_private", json!({ "query": q, "limit": 20 }))?
-        } else {
-            mcp.call_tool("slack_search_public", json!({ "query": q, "limit": 20 }))?
-        };
-        let arr = val
-            .get("results")
-            .or_else(|| val.get("channels"))
-            .or_else(|| val.get("messages"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut hits = Vec::new();
-        for item in arr {
-            let url = str_field(&item, &["permalink", "url"]).unwrap_or("").to_string();
-            let id = str_field(&item, &["id", "channel_id"]).unwrap_or(&url).to_string();
-            if id.is_empty() && url.is_empty() {
-                continue;
-            }
-            let title = str_field(&item, &["title", "name", "text"]).map(cap_title).unwrap_or_else(|| "Slack item".into());
-            let doc_kind = str_field(&item, &["type", "docKind"])
-                .map(|k| sanitize_doc_kind(k, "thread"))
-                .unwrap_or_else(|| self.infer_doc_kind(&url));
-            let canonical_url = if url.starts_with("https://") { url } else { format!("https://slack.com/app_redirect?channel={id}") };
-            hits.push(ContextSearchHit {
-                id,
-                url: canonical_url,
-                title,
-                doc_kind,
-                subtitle: str_field(&item, &["channel", "snippet"]).map(String::from),
-            });
-        }
-        Ok(hits)
     }
 
     fn fetch(&self, mcp: &mut McpSession, id_or_url: &str, fallback_title: Option<&str>) -> Result<NormalizedContext, AdapterError> {
@@ -952,17 +762,8 @@ impl ContextAdapter for GitHubAdapter {
     fn key(&self) -> &'static str {
         "github"
     }
-    fn menu_id(&self) -> &'static str {
-        "ctx-menu-github"
-    }
     fn display_name(&self) -> &'static str {
         "GitHub"
-    }
-    fn badge(&self) -> &'static str {
-        "G"
-    }
-    fn url_placeholder(&self) -> &'static str {
-        "https://github.com/owner/repo/issues/..."
     }
     fn mcp_support(&self) -> McpSupport {
         let client_id = resolve_client_id(GITHUB_OAUTH_CLIENT_ID, "COLLABCORE_MCP_GITHUB_CLIENT_ID");
@@ -985,7 +786,6 @@ impl ContextAdapter for GitHubAdapter {
             };
             McpSupport::Supported {
                 endpoint,
-                can_search: true,
                 scopes,
                 oauth,
             }
@@ -1004,33 +804,6 @@ impl ContextAdapter for GitHubAdapter {
             Some("blob") | Some("tree") => "file".into(),
             _ => "repo".into(),
         }
-    }
-
-    fn search(&self, mcp: &mut McpSession, query: &str) -> Result<Vec<ContextSearchHit>, AdapterError> {
-        let q = query.trim();
-        let val = if q.is_empty() && mcp.has_tool("search_repositories") {
-            mcp.call_tool("search_repositories", json!({ "query": "is:public", "perPage": 20 }))?
-        } else {
-            mcp.call_tool("search_issues", json!({ "query": q, "perPage": 20 }))?
-        };
-        let arr = val
-            .get("items")
-            .or_else(|| val.get("results"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut hits = Vec::new();
-        for item in arr {
-            let url = str_field(&item, &["html_url", "url"]).unwrap_or("").to_string();
-            if !url.starts_with("https://") {
-                continue;
-            }
-            let title = str_field(&item, &["title", "full_name", "name"]).map(cap_title).unwrap_or_else(|| default_title_for_url(&url));
-            let doc_kind = self.infer_doc_kind(&url);
-            let subtitle = str_field(&item, &["state", "description"]).map(String::from);
-            hits.push(ContextSearchHit { id: url.clone(), url, title, doc_kind, subtitle });
-        }
-        Ok(hits)
     }
 
     fn fetch(&self, mcp: &mut McpSession, id_or_url: &str, fallback_title: Option<&str>) -> Result<NormalizedContext, AdapterError> {
@@ -1092,23 +865,8 @@ impl ContextAdapter for LinkAdapter {
     fn key(&self) -> &'static str {
         "link"
     }
-    fn menu_id(&self) -> &'static str {
-        "ctx-menu-link"
-    }
     fn display_name(&self) -> &'static str {
         "Link"
-    }
-    fn menu_label(&self) -> &'static str {
-        "Paste a link"
-    }
-    fn badge(&self) -> &'static str {
-        "L"
-    }
-    fn url_placeholder(&self) -> &'static str {
-        "https://..."
-    }
-    fn form_heading(&self) -> String {
-        "Add a link".into()
     }
     fn mcp_support(&self) -> McpSupport {
         McpSupport::AgentMcp

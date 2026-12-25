@@ -9,7 +9,9 @@ use crate::store;
 use crate::t3::{self, MyThread};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "automation")]
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::time::Duration;
 
@@ -23,9 +25,6 @@ const FILE: &str = "import.json";
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Saved {
-    /// The user said "Not now" to the offer.
-    #[serde(default)]
-    pub not_now: bool,
     /// Room id -> the board's name and the T3 threads on it, as this app last saw it.
     #[serde(default)]
     pub boards: BTreeMap<String, BoardRec>,
@@ -48,8 +47,6 @@ struct Job {
     room: Option<String>,
     threads: VecDeque<MyThread>,
     seen: BTreeSet<String>,
-    origin: Option<(f64, f64)>,
-    placed: usize,
     project_sent: bool,
 }
 
@@ -71,22 +68,12 @@ pub struct ImportUi {
     pub ticked: BTreeSet<String>,
     pub this_board: bool,
     pub sync: bool,
-    /// Open the sheet once T3 Code is connected and its chats are listed.
-    pub after_connect: bool,
     /// The chats have been listed at least once.
     pub listed: bool,
     pub list_ms: Option<u128>,
-    /// T3 Code answers at its address (checked while it is not connected), and a check is running.
-    pub reachable: bool,
-    probing: bool,
     pub gone: std::collections::HashMap<String, &'static str>,
     pub run: Option<ImportRun>,
     pub message: Option<String>,
-}
-
-pub enum Offer {
-    Connect,
-    Count(usize),
 }
 
 pub struct ProjectRow {
@@ -148,22 +135,6 @@ impl CollabCore {
             .filter(|(id, _)| self.saved_rooms.iter().any(|r| &r.id == *id))
             .find(|(_, rec)| rec.threads.contains(thread_id))
             .map(|(_, rec)| rec.name.clone())
-    }
-
-    /// Chats that are on none of my boards.
-    pub fn unplaced_chats(&self) -> usize {
-        self.threads.iter().filter(|t| self.board_of_thread(&t.thread_id).is_none()).count()
-    }
-
-    pub fn import_offer(&self) -> Option<Offer> {
-        if self.imp.saved.not_now || self.imp.open {
-            return None;
-        }
-        match &self.connection {
-            Connection::Connected { .. } if self.imp.listed => Some(self.unplaced_chats()).filter(|n| *n > 0).map(Offer::Count),
-            Connection::Disconnected if self.imp.reachable => Some(Offer::Connect),
-            _ => None,
-        }
     }
 
     /// The open board's project chats that are not on it and were not offered before: what Sync would bring in.
@@ -231,10 +202,6 @@ impl CollabCore {
     }
 
     pub fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.connection.connected() {
-            self.imp.after_connect = true;
-            return self.connect_t3(window, cx);
-        }
         self.inputs.imp_search.update(cx, |s, cx| s.set_value("", window, cx));
         self.reset_sheet();
         cx.notify();
@@ -294,42 +261,14 @@ impl CollabCore {
         }
     }
 
-    pub fn import_not_now(&mut self, cx: &mut Context<Self>) {
-        self.imp.saved.not_now = true;
-        self.imp.after_connect = false;
-        self.save_import(cx);
-        cx.notify();
-    }
-
     /// Called after each T3 Code poll: notes the open board's threads and opens the sheet after a connect.
     pub fn import_after_poll(&mut self, listed: bool, list_ms: u128, gone: std::collections::HashMap<String, &'static str>, cx: &mut Context<Self>) {
         self.imp.gone = gone;
-        if self.connection == Connection::Disconnected && !self.imp.probing {
-            self.imp.probing = true;
-            let t3 = self.t3.clone();
-            let task = cx.background_executor().spawn(async move { t3.reachable() });
-            cx.spawn(async move |this, cx| {
-                let reachable = task.await;
-                this.update(cx, |s, cx| {
-                    s.imp.probing = false;
-                    if s.imp.reachable != reachable {
-                        s.imp.reachable = reachable;
-                        cx.notify();
-                    }
-                })
-                .ok();
-            })
-            .detach();
-        }
         if listed {
             if !self.imp.listed {
                 self.imp.list_ms = Some(list_ms);
             }
             self.imp.listed = true;
-        }
-        if self.imp.after_connect && self.imp.listed && self.connection.connected() {
-            self.imp.after_connect = false;
-            self.reset_sheet();
         }
         if let (Some(r), Some(b), true) = (&self.room, &self.board, self.live) {
             let threads: BTreeSet<String> = self.here_threads().into_iter().collect();
@@ -361,7 +300,7 @@ impl CollabCore {
         let mut jobs = VecDeque::new();
         if self.imp.this_board && self.can_use_this_board() {
             let seen = self.imp.picked.iter().flat_map(|p| in_picked(self, p)).collect();
-            jobs.push_back(Job { project: None, room: self.room.as_ref().map(|r| r.id.clone()), threads: chosen.iter().cloned().collect(), seen, origin: None, placed: 0, project_sent: true });
+            jobs.push_back(Job { project: None, room: self.room.as_ref().map(|r| r.id.clone()), threads: chosen.iter().cloned().collect(), seen, project_sent: true });
         } else {
             for row in self.import_projects().into_iter().filter(|r| self.imp.picked.contains(&r.id)) {
                 let threads: VecDeque<MyThread> = chosen.iter().filter(|t| t.project_id.as_deref() == Some(row.id.as_str())).cloned().collect();
@@ -370,7 +309,7 @@ impl CollabCore {
                 }
                 let seen = in_picked(self, &row.id);
                 let title: String = row.title.chars().take(MAX_BOARD_NAME).collect();
-                jobs.push_back(Job { project: Some(BoardProject { id: row.id, title }), room: None, threads, seen, origin: None, placed: 0, project_sent: false });
+                jobs.push_back(Job { project: Some(BoardProject { id: row.id, title }), room: None, threads, seen, project_sent: false });
             }
         }
         let total = jobs.iter().map(|j| j.threads.len()).sum();
@@ -444,17 +383,6 @@ impl CollabCore {
         let board = self.board.as_ref().expect("checked above");
         let here = self.here_threads();
         let mut left = MAX_CARDS.saturating_sub(board.cards.len());
-        // A tidy grid under every card already on the board.
-        let (ox, oy) = *job.origin.get_or_insert_with(|| {
-            let cards = self.threads_on_board();
-            if cards.is_empty() {
-                (0., 0.)
-            } else {
-                let x = cards.iter().map(|c| c.x).fold(f64::MAX, f64::min);
-                let y = cards.iter().map(|c| c.y).fold(f64::MIN, f64::max);
-                (x, y + CARD_H as f64 + 80.)
-            }
-        });
         let mut sent = 0;
         while sent < BATCH {
             let Some(t) = job.threads.pop_front() else { break };
@@ -465,12 +393,11 @@ impl CollabCore {
             if left == 0 {
                 return Err(format!("This board is full: a board holds at most {MAX_CARDS} cards."));
             }
-            let (col, row) = ((job.placed % 4) as f64, (job.placed / 4) as f64);
             let card = ThreadCard {
                 id: uuid::Uuid::new_v4().to_string(),
                 kind: "thread".into(),
-                x: ox + col * (CARD_W as f64 + 36.),
-                y: oy + row * 200.,
+                x: 0.,
+                y: 0.,
                 updated_at: t3::now_iso(),
                 owner_id: self.my_id().into(),
                 parent_id: None,
@@ -487,7 +414,6 @@ impl CollabCore {
                 job.threads.push_front(t);
                 break;
             }
-            job.placed += 1;
             run.done += 1;
             sent += 1;
             left -= 1;
@@ -509,7 +435,7 @@ impl CollabCore {
         let token = self.session_for_service(&service).map(|s| s.token.clone());
         let mode = self.create_sharing_mode;
         let lookup = if mode == SharingMode::Direct {
-            Some(self.resolve_direct_lookup(self.create_direct_lookup, cx)?)
+            Some(DirectLookup::Default)
         } else {
             None
         };
@@ -557,13 +483,8 @@ impl CollabCore {
         };
         let projects = self.import_projects();
         json!({
-            "open": imp.open, "step": imp.step, "sync": imp.sync, "notNow": imp.saved.not_now,
-            "offer": match self.import_offer() {
-                Some(Offer::Connect) => json!({ "kind": "connect" }),
-                Some(Offer::Count(n)) => json!({ "kind": "count", "count": n }),
-                None => Value::Null,
-            },
-            "listed": imp.listed, "listMs": imp.list_ms, "chatCount": self.threads.len(), "unplaced": self.unplaced_chats(),
+            "open": imp.open, "step": imp.step, "sync": imp.sync,
+            "listed": imp.listed, "listMs": imp.list_ms, "chatCount": self.threads.len(),
             "projects": projects.iter().map(|p| json!({ "id": p.id, "title": p.title, "chats": p.chats, "picked": imp.picked.contains(&p.id) })).collect::<Vec<_>>(),
             "chats": chats,
             "willImport": if imp.open { self.import_selection(cx).len() } else { 0 },

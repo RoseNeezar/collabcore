@@ -1,8 +1,8 @@
-// Context maps on screen: the map tree in the Context view, a page with its provenance, and the scope picker.
+// A context map on screen: its pages or frames in the drawer, a page with its provenance, and the scope picker.
 use crate::app::CollabCore;
-use crate::board::{ContextMap, MapItem, MapItemKind, MapSource, ThreadCard};
+use crate::board::{ContextMap, MapItem, MapItemKind, MapSource, ThreadCard, is_https_url};
 use crate::maps::{cards_using, source_word, tree_rows};
-use crate::ui::{GROUND, Kind, LINE, MUTED, RAISED, TEXT, WARN, ago, button, c, chip, h_label, text_input};
+use crate::ui::{GROUND, Kind, LINE, MUTED, PANEL, RAISED, TEXT, WARN, ago, button, c, chip, h_label};
 use gpui_kit::TestSupportExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -36,235 +36,99 @@ impl CollabCore {
         Some(if online { format!("{head} Only {name} can refresh it.") } else { format!("{head} Refresh needs {name} online.") })
     }
 
-    /// The "Context maps" section of the board's Context view.
-    pub fn render_maps(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(board) = self.board.as_ref() else { return div().into_any_element() };
-        let owner = self.is_board_owner();
-        let mut col = div().id("maps").flex().flex_col().gap(px(12.)).child(
+    /// The page trees that are being read and have no map on the board yet, and those that failed.
+    pub(crate) fn render_new_maps(&self) -> Vec<AnyElement> {
+        let Some(board) = self.board.as_ref() else { return vec![] };
+        let new = |id: &String| !board.maps.contains_key(id) && !self.paste.maps.iter().any(|(m, _)| m == id);
+        let line = |id: String, ink: u32, text: &String| {
             div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Context maps"))
-                        .child(div().text_size(px(12.5)).text_color(c(MUTED)).child("One link to a page tree. Summaries come from your own agent.")),
-                )
-                .child(button("map-add", "Add a map", Kind::Secondary, false, cx.listener(|s, _, window, cx| s.open_map_form(window, cx)))),
-        );
-
-        if self.maps.form_open {
-            let model = self.map_model();
-            let model_line = match &model {
-                Some(m) if self.maps.model.is_none() => format!("Summaries by {} (cheapest)", m.label),
-                Some(m) => format!("Summaries by {}", m.label),
-                None => "Connect T3 Code to pick a model for summaries".into(),
-            };
-            let mut form = div()
-                .id("map-form")
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .p(px(14.))
-                .rounded(px(10.))
+                .id(ElementId::Name(id.into()))
+                .occlude()
+                .max_w(px(620.))
+                .px(px(12.))
+                .py(px(9.))
+                .rounded(px(9.))
+                .bg(c(PANEL))
                 .border_1()
                 .border_color(c(LINE))
-                .child(h_label("Parent link (Notion page, Google Drive folder or doc, or Figma file)"))
-                .child(text_input("in-map-url", &self.inputs.map_url))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(div().id("map-model").text_size(px(12.)).text_color(c(MUTED)).child(model_line).test_support())
-                        .when(!self.models.is_empty(), |d| {
-                            d.child(button("map-model-change", "Change", Kind::Ghost, false, cx.listener(|s, _, _, cx| {
-                                s.maps.model_open = !s.maps.model_open;
-                                cx.notify();
-                            })))
-                        }),
-                );
-            if self.maps.model_open {
-                let mut list = div().id("map-model-list").flex().flex_wrap().gap(px(6.));
-                for (i, m) in self.models.iter().enumerate() {
-                    let pick = m.clone();
-                    let kind = if model.as_ref() == Some(m) { Kind::Primary } else { Kind::Secondary };
-                    list = list.child(button(format!("map-model-{i}"), m.label.clone(), kind, false, cx.listener(move |s, _, _, cx| s.pick_map_model(pick.clone(), cx))));
-                }
-                form = form.child(list);
-            }
-            form = form.child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(button("map-build", "Build map", Kind::Primary, model.is_none(), cx.listener(|s, _, window, cx| {
-                        s.build_map(cx);
-                        if !s.maps.form_open {
-                            s.inputs.map_url.update(cx, |i, cx| i.set_value("", window, cx));
-                        }
-                    })))
-                    .child(button("map-cancel", "Cancel", Kind::Ghost, false, cx.listener(|s, _, _, cx| {
-                        s.maps.form_open = false;
-                        cx.notify();
-                    }))),
-            );
-            col = col.child(form);
-        }
-
-        // A map that is being built is not on the board yet.
-        for (id, what) in self.maps.busy.iter().filter(|(id, _)| !board.maps.contains_key(*id)) {
-            col = col.child(div().id(SharedString::from(format!("map-pending-{id}"))).text_size(px(12.5)).text_color(c(MUTED)).child(what.clone()).test_support());
-        }
-        for (id, err) in self.maps.errors.iter().filter(|(id, _)| !board.maps.contains_key(*id)) {
-            col = col.child(div().id(SharedString::from(format!("map-error-{id}"))).text_size(px(12.5)).text_color(c(WARN)).child(err.clone()).test_support());
-        }
-
-        if !board.maps.is_empty() {
-            if let Some(p) = &self.maps.pull {
-                let reg = self.maps.registered;
-                col = col.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
-                        .child(div().text_size(px(12.)).text_color(c(MUTED)).child(format!("Threads can read full pages from CollabCore at 127.0.0.1:{}.", p.port)))
-                        .child(if reg {
-                            button("pull-unregister", "Stop letting threads read it", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.register_pull_server(false, cx)))
-                        } else {
-                            button("pull-register", "Let this project's threads read this board", Kind::Secondary, board.project.is_none(), cx.listener(|s, _, _, cx| s.register_pull_server(true, cx)))
-                        }),
-                );
-            }
-        }
-
-        for map in board.maps.values() {
-            col = col.child(self.render_map(map, owner, cx));
-        }
-        col.test_support().into_any_element()
+                .shadow_lg()
+                .text_color(c(ink))
+                .child(text.clone())
+                .test_support()
+                .into_any_element()
+        };
+        let busy = self.maps.busy.iter().filter(|(id, _)| new(id)).map(|(id, what)| line(format!("map-pending-{id}"), TEXT, what));
+        let failed = self.maps.errors.iter().filter(|(id, _)| new(id)).map(|(id, e)| line(format!("map-error-{id}"), WARN, e));
+        busy.chain(failed).collect()
     }
 
-    fn render_map(&self, map: &ContextMap, owner: bool, cx: &mut Context<Self>) -> AnyElement {
-        let board = self.board.as_ref().expect("board");
-        let mine = map.by == self.my_id();
+    /// A page tree or a design file in the drawer: where it came from, how new it is, and what is in it.
+    pub(crate) fn render_map(&self, map: &ContextMap, cx: &mut Context<Self>) -> Div {
+        let Some(board) = self.board.as_ref() else { return div() };
+        let (mine, owner) = (map.by == self.my_id(), self.is_board_owner());
         let busy = self.maps.busy.get(&map.id);
         let refreshed = match (&map.refreshed_at, self.maps.checked.get(&map.id)) {
             (_, Some(t)) => format!("checked {}, no changes", ago(t)),
-            (Some(t), None) => format!("refreshed {}", ago(t)),
+            (Some(t), None) => format!("read {}", ago(t)),
             (None, None) => "not read yet".into(),
         };
         let screens = matches!(map.source, MapSource::Figma | MapSource::File);
-        let noun = if screens { "frames" } else { "pages" };
         let n_files = map.items.values().filter(|i| i.kind == MapItemKind::Attachment).count();
+        let n = map.items.len() - n_files;
+        let noun = match (screens, n) {
+            (true, 1) => "screen",
+            (true, _) => "screens",
+            (false, 1) => "page",
+            (false, _) => "pages",
+        };
         let files = match n_files {
             0 => String::new(),
             1 => " · 1 attachment".into(),
             n => format!(" · {n} attachments"),
         };
-        let meta = format!("{} · {} {noun}{files} · {} · added by {}", source_word(map.source), map.items.len() - n_files, refreshed, self.member_name(&map.by));
-        let (mid, mid2) = (map.id.clone(), map.id.clone());
-        let mut head = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .min_w_0()
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(map.title.clone()))
-                    .child(div().id(SharedString::from(format!("map-meta-{}", map.id))).text_size(px(11.5)).text_color(c(MUTED)).child(meta).test_support()),
-            );
-        let mut actions = div().flex().gap(px(6.));
-        if mine && screens {
-            let m = map.id.clone();
-            actions = actions.child(button(format!("map-add-image-{}", map.id), "Add a screen image", Kind::Ghost, false, cx.listener(move |s, _, _, cx| s.pick_screen_image(Some(m.clone()), cx))));
+        let who = if mine { "you".into() } else { self.member_name(&map.by) };
+        let meta = format!("{} · {n} {noun}{files} · {refreshed} · added by {who}", source_word(map.source));
+        let line = |name: &str, ink: u32, text: String| div().id(SharedString::from(format!("{name}-{}", map.id))).text_size(px(12.)).text_color(c(ink)).child(text).test_support();
+        let mut actions = div().flex().flex_wrap().gap(px(6.));
+        if is_https_url(&map.url) {
+            let url = map.url.clone();
+            actions = actions.child(button(format!("map-open-{}", map.id), "Open page", Kind::Secondary, false, cx.listener(move |s, _, _, cx| s.open_https(&url, cx))));
         }
         if mine && map.source != MapSource::File {
-            actions = actions.child(button(
-                format!("map-refresh-{}", map.id),
-                if busy.is_some() { "Refreshing…" } else { "Refresh" },
-                Kind::Secondary,
-                busy.is_some(),
-                cx.listener(move |s, _, _, cx| s.refresh_map(mid.clone(), cx)),
-            ));
+            let id = map.id.clone();
+            let label = if busy.is_some() { "Reading…" } else { "Refresh" };
+            actions = actions.child(button(format!("map-refresh-{}", map.id), label, Kind::Secondary, busy.is_some(), cx.listener(move |s, _, _, cx| s.refresh_map(id.clone(), cx))));
+        }
+        if mine && screens {
+            let id = map.id.clone();
+            actions = actions.child(button(format!("map-add-image-{}", map.id), "Add an image", Kind::Ghost, false, cx.listener(move |s, _, _, cx| s.pick_screen_image(Some(id.clone()), cx))));
         }
         if mine || owner {
-            actions = actions.child(button(format!("map-del-{}", map.id), "Remove", Kind::Ghost, false, cx.listener(move |s, _, _, cx| s.delete_map(mid2.clone(), cx))));
+            let id = map.id.clone();
+            actions = actions.child(button(format!("map-del-{}", map.id), "Remove", Kind::Ghost, false, cx.listener(move |s, _, _, cx| {
+                s.delete_map(id.clone(), cx);
+                s.close_drawer(cx)
+            })));
         }
-        head = head.child(actions);
-
-        let mut card = div()
-            .id(SharedString::from(format!("map-{}", map.id)))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .p(px(14.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(c(LINE))
-            .when(mine && screens, |d| {
-                let m = map.id.clone();
-                d.on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
-                    for p in paths.paths() {
-                        let is_image = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"));
-                        if !is_image {
-                            s.drop_context_file(p.clone(), cx);
-                        } else if let Err(e) = s.add_screen_image(p.clone(), Some(m.clone()), cx) {
-                            s.toast(e, cx);
-                        }
-                    }
-                }))
-            })
-            .child(head);
-        if let Some(b) = busy {
-            card = card.child(div().text_size(px(12.)).text_color(c(MUTED)).child(b.clone()));
-        }
-        if let Some(e) = self.maps.errors.get(&map.id) {
-            card = card.child(div().id(SharedString::from(format!("map-err-{}", map.id))).text_size(px(12.)).text_color(c(WARN)).child(e.clone()).test_support());
-        }
-        if let Some((kept, seen)) = self.maps.cut.get(&map.id) {
-            card = card.child(
-                div()
-                    .id(SharedString::from(format!("map-cut-{}", map.id)))
-                    .text_size(px(12.))
-                    .text_color(c(WARN))
-                    .child(format!("Map stopped at {kept} of {seen}+ {noun}. Pages past the limit are not in the map; add a lower page as its own map."))
-                    .test_support(),
-            );
-        }
-        if let Some(note) = self.map_owner_note(map) {
-            card = card.child(div().id(SharedString::from(format!("map-owner-{}", map.id))).text_size(px(12.)).text_color(c(MUTED)).child(note).test_support());
-        }
-        let users = cards_using(board, &map.id);
-        if !users.is_empty() {
-            let names: Vec<String> = users.iter().map(|c| c.title.clone()).collect();
-            card = card.child(div().id(SharedString::from(format!("map-used-{}", map.id))).text_size(px(12.)).text_color(c(MUTED)).child(format!("Used by: {}", names.join(", "))).test_support());
-        }
-        if let Some(other) = map.canonical_of.as_ref().and_then(|o| board.maps.get(o)) {
-            card = card.child(div().text_size(px(12.)).text_color(c(TEXT)).child(format!("Main copy. “{}” is the older one.", other.title)));
-        }
-        if owner {
-            for other in board.maps.values().filter(|o| o.id != map.id && map.canonical_of.as_ref() != Some(&o.id)) {
-                let (a, b) = (map.id.clone(), other.id.clone());
-                card = card.child(button(format!("map-canon-{}-{}", map.id, other.id), format!("Use this over “{}”", short(&other.title, 40)), Kind::Ghost, false, cx.listener(move |s, _, _, cx| s.mark_canonical(a.clone(), Some(b.clone()), cx))));
-            }
-        }
-        let mut rows = div().flex().flex_col();
-        for (depth, item) in tree_rows(map) {
-            rows = rows.child(self.render_map_row(map, item, depth, cx));
-        }
-        card.child(rows).test_support().into_any_element()
-    }
-
-    fn provenance(&self, map: &ContextMap, item: &MapItem) -> String {
-        format!("{} · read {} by {} with {}", source_word(map.source), ago(&item.ingested.at), self.member_name(&item.ingested.by), item.ingested.model)
+        let others = board.maps.values().filter(|o| owner && o.id != map.id && o.source == map.source && !screens && map.canonical_of.as_ref() != Some(&o.id));
+        let canon = others.map(|other| {
+            let (a, b) = (map.id.clone(), other.id.clone());
+            button(format!("map-canon-{}-{}", map.id, other.id), format!("Use this over “{}”", short(&other.title, 40)), Kind::Ghost, false, cx.listener(move |s, _, _, cx| s.mark_canonical(a.clone(), Some(b.clone()), cx)))
+        });
+        let canon: Vec<AnyElement> = canon.collect();
+        let used: Vec<String> = cards_using(board, &map.id).iter().map(|c| c.title.clone()).collect();
+        let main_copy = map.canonical_of.as_ref().and_then(|o| board.maps.get(o));
+        div()
+            .child(line("map-meta", MUTED, meta))
+            .children(busy.map(|b| div().text_size(px(12.)).text_color(c(MUTED)).child(b.clone())))
+            .children(self.maps.errors.get(&map.id).map(|e| line("map-err", WARN, e.clone())))
+            .children(self.maps.cut.get(&map.id).map(|(kept, seen)| line("map-cut", WARN, format!("Stopped at {kept} of {seen}+ {noun}. Paste the link of a lower page to add the rest."))))
+            .children(self.map_owner_note(map).map(|n| line("map-owner", MUTED, n)))
+            .when(!used.is_empty(), |d| d.child(line("map-used", MUTED, format!("Used by {}", used.join(", ")))))
+            .children(main_copy.map(|o| div().text_size(px(12.)).child(format!("Main copy. “{}” is the older one.", o.title))))
+            .child(actions)
+            .children(canon.into_iter().map(|b| div().flex().child(b)))
+            .child(div().flex().flex_col().mx(px(-8.)).children(tree_rows(map).into_iter().map(|(depth, item)| self.render_map_row(map, item, depth, cx))))
     }
 
     fn render_map_row(&self, map: &ContextMap, item: &MapItem, depth: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -278,7 +142,6 @@ impl CollabCore {
             .min_w_0()
             .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(if item.kind == MapItemKind::Attachment { c(MUTED) } else { c(TEXT) }).child(item.title.clone()))
             .child(div().text_size(px(12.)).text_color(c(MUTED)).child(if open { item.summary.clone() } else { short(&item.summary, 180) }))
-            .child(div().text_size(px(11.)).text_color(c(MUTED)).opacity(0.8).child(self.provenance(map, item)))
             .when_some(dup, |d, t| d.child(div().text_size(px(11.5)).text_color(c(WARN)).child(t)))
             .when(self.maps.stale.get(&map.id).is_some_and(|s| s.contains(&item.id)), |d| {
                 d.child(
@@ -292,8 +155,8 @@ impl CollabCore {
             });
         // A frame shows its image next to the text.
         let thumb = (item.kind == MapItemKind::Frame).then(|| match crate::figma::cached_image(&self.cfg.data_dir, &map.id, &item.id, item.hash.as_deref()) {
-            Some(p) => div().w(px(44.)).h(px(64.)).flex_none().rounded(px(4.)).overflow_hidden().bg(c(RAISED)).child(img(p).size_full().object_fit(ObjectFit::Contain)),
-            None => div().w(px(44.)).h(px(64.)).flex_none().rounded(px(4.)).border_1().border_color(c(LINE)),
+            Some(p) => div().w(px(64.)).h(px(48.)).flex_none().rounded(px(4.)).overflow_hidden().bg(c(RAISED)).child(img(p).size_full().object_fit(ObjectFit::Contain)),
+            None => div().w(px(64.)).h(px(48.)).flex_none().rounded(px(4.)).border_1().border_color(c(LINE)),
         });
         let mut row = div()
             .id(SharedString::from(format!("map-item-{}", item.id)))
@@ -320,8 +183,6 @@ impl CollabCore {
 
     fn render_page_detail(&self, map: &ContextMap, item: &MapItem, depth: usize, cx: &mut Context<Self>) -> AnyElement {
         let url = item.url.clone();
-        let (mid, iid) = (map.id.clone(), item.id.clone());
-        let can_send = self.selected.as_deref().and_then(|id| self.card(id)).is_some_and(|c| c.t3.is_some() && self.drives(&c));
         let mut d = div()
             .id("map-page-detail")
             .flex()
@@ -333,14 +194,14 @@ impl CollabCore {
             .rounded(px(8.))
             .bg(c(GROUND))
             .child(div().text_size(px(11.5)).text_color(c(MUTED)).child(format!("Source: {} · edited {}", if url.is_empty() { "no link" } else { url.as_str() }, ago(&item.edited_at))))
-            .child(div().text_size(px(11.5)).text_color(c(MUTED)).child(format!("Ingested by {} with {} at {}", self.member_name(&item.ingested.by), item.ingested.model, item.ingested.at)))
-            .child(div().text_size(px(11.5)).text_color(c(MUTED)).child(if item.content_id.is_some() { "Full copy stored, encrypted, on the board." } else { "Full copy kept only on the adder's computer." }));
+            .child(div().text_size(px(11.5)).text_color(c(MUTED)).child(format!("Read {} by {} with {}", ago(&item.ingested.at), self.member_name(&item.ingested.by), item.ingested.model)))
+            .child(div().text_size(px(11.5)).text_color(c(MUTED)).child(if item.content_id.is_some() { "The full copy is on the board, encrypted.".into() } else { format!("The full copy is only on the computer of {}.", self.member_name(&item.ingested.by)) }));
         if !item.contracts.is_empty() {
             let mut chips = div().flex().flex_wrap().gap(px(4.));
             for name in item.contracts.iter().take(24) {
                 chips = chips.child(chip(name.clone(), 1.));
             }
-            d = d.child(h_label(format!("Contract ({} names)", item.contracts.len()))).child(chips);
+            d = d.child(h_label("APIs")).child(chips);
         }
         let mut actions = div().flex().gap(px(6.));
         if !url.is_empty() {
@@ -348,18 +209,12 @@ impl CollabCore {
         }
         if item.kind == MapItemKind::Frame {
             let (m, i) = (map.id.clone(), item.id.clone());
-            actions = actions.child(button("map-page-screen", "Open in Screens", Kind::Secondary, false, cx.listener(move |s, _, _, cx| {
-                s.pick_frame(m.clone(), i.clone(), cx);
-                s.set_view(crate::app::BoardView::Screens, cx);
-            })));
-        }
-        if can_send {
-            actions = actions.child(button("map-page-send", if self.maps.sending_page { "Sending…" } else { "Send to thread" }, Kind::Secondary, self.maps.sending_page, cx.listener(move |s, _, _, cx| s.send_page_to_thread(mid.clone(), iid.clone(), cx))));
+            actions = actions.child(button("map-page-screen", "Open the screen", Kind::Secondary, false, cx.listener(move |s, _, _, cx| s.open_frame(m.clone(), i.clone(), cx))));
         }
         d.child(actions).test_support().into_any_element()
     }
 
-    /// The card panel's "Context" section: the maps and pages this branch covers.
+    /// The maps and pages this thread covers.
     pub fn render_scope_picker(&self, card: &ThreadCard, cx: &mut Context<Self>) -> Option<AnyElement> {
         let board = self.board.as_ref()?;
         if board.maps.is_empty() {
@@ -386,7 +241,7 @@ impl CollabCore {
             );
         }
         let mut col = div().id("scope").flex().flex_col().gap(px(6.)).child(
-            div().flex().items_center().justify_between().child(h_label("Context this branch covers")).when(can, |d| {
+            div().flex().items_center().justify_between().child(h_label("What this thread covers")).when(can, |d| {
                 d.child(crate::ui::link("scope-edit", "Done", cx.listener(|s, _, _, cx| {
                     s.nav.scope_open = false;
                     cx.notify()

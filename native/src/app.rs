@@ -1,54 +1,50 @@
 // The one app state entity: identity, room, board, T3 Code, and view state. Rendering lives in ui.rs.
 use crate::board::*;
-use crate::context_adapter::{AdapterError, ContextSearchHit, McpSupport, NormalizedContext, adapter_for, text_preview};
+use crate::context_adapter::{McpSupport, NormalizedContext, adapter_for, text_preview};
 use crate::context_flow::{Copies, Freshness};
-use crate::mcp::{self, McpError, McpSession};
+use crate::engine::EngineState;
+use crate::mcp::{self, McpError};
+use crate::nav_ui::Drawer;
 use crate::room::{self, AccountUsage, CreateRoomError, RoomEvent, RoomLink, ServiceConfig};
 use crate::sharing::{self, ContentTransport, FetchAvailability, FetchRequest};
 use crate::store::{
     self, AppSettings, ContextAuthMap, FetchedHashes, LocalFiles, RoomAccountStore, RoomSession, Rooms, SavedRoom,
 };
-use crate::t3::{self, Bridge, Model, MyThread, Project, SignIn, T3, T3Error, T3McpServer, T3Status};
-use crate::webview::{self, Pending, Probe, ThreadView};
+use crate::t3::{self, Bridge, Model, MyThread, Project, T3, T3Error, T3McpServer, T3Status};
+use crate::webview::{self, Pending, ThreadView};
 use chrono::Utc;
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 use serde_json::{Value, json};
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const COLORS: [&str; 6] = ["#F5A04C", "#8C9BFF", "#4FD3A6", "#F07FB0", "#E2D05C", "#6FC3F0"];
-pub const CARD_W: f32 = 224.;
-/// A fitted tree starts this far under the canvas top (the "N threads" label sits above it) and stops above the New thread button.
-const FIT_TOP: f32 = 78.;
-const FIT_BOTTOM: f32 = 72.;
-const FIT_SIDE: f32 = 24.;
-pub const CARD_H: f32 = 160.;
 
-const LINK_EXPIRED: &str = "That link has expired or was already used. Create a new one in T3 Code.";
-const NO_AUTO_LINK: &str = "Could not create a link automatically. Paste one from T3 Code.";
-const NOT_RUNNING: &str = "T3 Code isn't running. Open it, then try again.";
+pub const NOT_RUNNING: &str = "The coding engine isn't running.";
 pub const MUST_REVIEW_FIRST: &str = "A must-review notice waits in the inbox. Pull it into the thread before you mark this done.";
 
-/// Where CollabCore stands with the user's T3 Code. NeedsLink, Pairing and AwaitingApproval show the connect screen.
+/// Where CollabCore stands with its coding engine. NeedsLink, Pairing and AwaitingApproval show the test harness's
+/// connect screen (connect.rs).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Connection {
     /// Not known yet, or being checked again.
     Checking,
-    /// No working sign-in; the rail offers Connect.
+    /// No working sign-in; the tree offers Connect.
     Disconnected,
     /// The connect screen asks for a link from T3 Code.
+    #[cfg(feature = "automation")]
     NeedsLink { error: Option<String> },
     /// The web view is signing in to T3 Code (with a pasted link, or checking it already is).
+    #[cfg(feature = "automation")]
     Pairing,
     /// T3 Code's approval page is open in the web view, waiting for the user's choice.
+    #[cfg(feature = "automation")]
     AwaitingApproval,
     Connected { can_launch: bool },
     Failed { reason: String },
@@ -60,70 +56,30 @@ impl Connection {
     }
 
     pub fn connecting(&self) -> bool {
-        matches!(self, Connection::NeedsLink { .. } | Connection::Pairing | Connection::AwaitingApproval)
+        #[cfg(feature = "automation")]
+        return matches!(self, Connection::NeedsLink { .. } | Connection::Pairing | Connection::AwaitingApproval);
+        #[cfg(not(feature = "automation"))]
+        false
     }
 }
 
 pub struct Config {
     pub data_dir: PathBuf,
     pub room_url: String,
-    pub t3_origin: String,
-}
-
-#[derive(Default)]
-pub struct Geometry {
-    pub canvas: Bounds<Pixels>,
-    pub zoom: f32,
-    pub cards: HashMap<String, Bounds<Pixels>>,
-}
-
-pub enum Gesture {
-    Pan { last: Point<Pixels>, moved: bool },
-    Card { id: String, start: Point<Pixels>, origin: (f64, f64), moved: bool },
+    /// Test builds: the T3 Code the harness runs itself, instead of our own engine.
+    pub test_t3: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum BoardView {
-    ForYou,
     Map,
-    Lanes,
-    Context,
-    Decisions,
+    /// A screen at full size.
     Screens,
-    Questions,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum ContextMenuTarget {
-    Thread(String),
-    Board,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ContextMenu {
-    pub target: ContextMenuTarget,
-    pub from_strip: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentContextNote {
-    pub kind: &'static str,
-    pub message: String,
-    pub connector: Option<String>,
-    pub agent: Option<String>,
 }
 
 pub(crate) enum AgentFetchPlan {
     CardThread { thread_id: String },
     ChosenModel(t3::AgentTarget),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ContextForm {
-    pub source: ContextSource,
-    pub thread_id: Option<String>,
-    pub fallback_reason: Option<String>,
-    pub resolving: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,38 +91,7 @@ pub enum SourceConnectStage {
 #[derive(Clone, Debug)]
 pub struct SourceConnect {
     pub source: ContextSource,
-    pub target: ContextMenuTarget,
     pub stage: SourceConnectStage,
-}
-
-#[derive(Clone, Debug)]
-pub struct ContextPicker {
-    pub source: ContextSource,
-    pub thread_id: Option<String>,
-    pub loading: bool,
-    pub picking: Option<String>,
-    pub hits: Vec<ContextSearchHit>,
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum Tab {
-    Launch,
-    Attach,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Picker {
-    Project,
-    Model,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DirectLookupChoice {
-    #[default]
-    Default,
-    Custom,
-    None,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,22 +111,16 @@ pub struct Inputs {
     pub name: Entity<InputState>,
     pub board: Entity<InputState>,
     pub link: Entity<InputState>,
-    pub title: Entity<InputState>,
-    pub goal: Entity<TextareaState>,
     pub edit_title: Entity<InputState>,
     pub edit_goal: Entity<TextareaState>,
     pub reason: Entity<InputState>,
     pub search: Entity<InputState>,
+    #[cfg(feature = "automation")]
     pub t3_link: Entity<InputState>,
     pub note: Entity<InputState>,
-    pub context_url: Entity<InputState>,
-    pub context_title: Entity<InputState>,
-    pub context_search: Entity<InputState>,
-    pub direct_lookup_server: Entity<InputState>,
     pub room_url: Entity<InputState>,
     pub summary: Entity<InputState>,
     pub spec: Entity<TextareaState>,
-    pub map_url: Entity<InputState>,
     pub proposal_change: Entity<InputState>,
     pub proposal_reason: Entity<InputState>,
     pub proposal_target: Entity<InputState>,
@@ -215,7 +134,7 @@ pub struct Inputs {
     pub q_note: Entity<InputState>,
     pub q_decision: Entity<InputState>,
     pub region_endpoint: Entity<InputState>,
-    pub paste_url: Entity<InputState>,
+    pub paste_url: Entity<TextareaState>,
 }
 
 pub struct CollabCore {
@@ -252,7 +171,8 @@ pub struct CollabCore {
     pub pending_ops: Vec<Op>,
     pub(crate) t3: Arc<T3>,
     pub connection: Connection,
-    connect_cancel: Arc<AtomicBool>,
+    #[cfg(feature = "automation")]
+    pub connect_cancel: Arc<AtomicBool>,
     pub(crate) poll_wake: UnboundedSender<()>,
     watch_stop: Arc<AtomicBool>,
     watching: bool,
@@ -262,23 +182,13 @@ pub struct CollabCore {
     bridge: Option<Bridge>,
     pub inputs: Inputs,
     _subs: Vec<Subscription>,
-    pub pan: Point<f32>,
-    pub zoom: f32,
-    fit_passes: u8,
-    fit_window: Size<Pixels>,
-    pub hand_moved: bool,
-    pub center_selected: bool,
-    pub geometry: Rc<RefCell<Geometry>>,
-    pub gesture: Option<Gesture>,
-    pub drag_pos: Option<(String, f64, f64)>,
+    pub tree: crate::tree_ui::TreeUi,
     pub selected: Option<String>,
-    pending_select: Option<String>,
     pub pending_edit_load: bool,
-    pub dialog: Option<Option<String>>,
     pub view: BoardView,
     pub header_drag: bool,
-    pub tab: Tab,
-    pub picker: Option<Picker>,
+    /// The list of models is open in the board menu.
+    pub picking_model: bool,
     pub project: Option<String>,
     pub model: Option<Model>,
     pub dropping: bool,
@@ -294,9 +204,6 @@ pub struct CollabCore {
     toast_seq: u64,
     pub last_open_url: Option<String>,
     pub thread_view: Option<ThreadView>,
-    pub context_menu: Option<ContextMenu>,
-    pub context_form: Option<ContextForm>,
-    pub context_picker: Option<ContextPicker>,
     pub source_connect: Option<SourceConnect>,
     source_connect_cancel: Arc<AtomicBool>,
     pub context_auth: ContextAuthMap,
@@ -304,13 +211,7 @@ pub struct CollabCore {
     pub fetched_hashes: FetchedHashes,
     pub local_text_ids: HashSet<String>,
     pub local_text_previews: HashMap<String, String>,
-    pub agent_fetching_context: HashMap<String, String>,
-    agent_fetch_cancels: HashMap<String, Arc<AtomicBool>>,
-    pub context_agent_notes: HashMap<String, AgentContextNote>,
     pub create_sharing_mode: SharingMode,
-    pub create_direct_lookup: DirectLookupChoice,
-    pub board_sharing_picker: Option<SharingMode>,
-    pub upgrade_direct_lookup: DirectLookupChoice,
     pub(crate) transport: Option<Arc<dyn ContentTransport>>,
     pub sharing_context: HashSet<String>,
     pub fetching_context: HashSet<String>,
@@ -318,8 +219,6 @@ pub struct CollabCore {
     pub pending_send_context: HashSet<(String, String)>,
     pub sending_context: HashSet<(String, String)>,
     pub refreshing_context: HashSet<String>,
-    pub pending_form_prefill: Option<(String, String, String)>,
-    pub pending_picker_focus: Option<String>,
     pub t3_mcp_servers: Vec<T3McpServer>,
     pub last_launch_message: Option<String>,
     pub last_send_context_message: Option<String>,
@@ -334,8 +233,6 @@ pub struct CollabCore {
     pub finishing: Option<String>,
     pub editing_spec: bool,
     pub assigning: bool,
-    /// Assignee picked in the new-thread dialog.
-    pub dialog_assignee: Option<String>,
     pub board_project_open: bool,
     pub maps: crate::maps::MapsUi,
     pub props: crate::proposals::ProposalsUi,
@@ -345,8 +242,8 @@ pub struct CollabCore {
     pub paste: crate::paste::PasteUi,
     pub flow: crate::context_flow::FlowUi,
     pub nav: crate::nav_ui::NavUi,
-    pub skill: crate::skill::SkillUi,
     pub engine: crate::engine::EngineState,
+    pub run: crate::engine::EngineRun,
     /// The card whose thread fills the window.
     pub open_thread: Option<String>,
 }
@@ -367,22 +264,16 @@ impl CollabCore {
             name: input(window, cx, "How teammates will see you"),
             board: input(window, cx, "e.g. Checkout revamp"),
             link: input(window, cx, "Paste the board link"),
-            title: input(window, cx, "What is this thread for?"),
-            goal: textarea(window, cx, "What does done look like?"),
             edit_title: input(window, cx, ""),
             edit_goal: textarea(window, cx, ""),
             reason: input(window, cx, "Optional"),
             search: input(window, cx, "Search by title"),
+            #[cfg(feature = "automation")]
             t3_link: input(window, cx, "Paste the link from T3 Code"),
             note: input(window, cx, "A short note"),
-            context_url: input(window, cx, "https://..."),
-            context_title: input(window, cx, "Title (optional)"),
-            context_search: input(window, cx, "Search..."),
-            direct_lookup_server: input(window, cx, "lookup.example.com:3478"),
             room_url: input(window, cx, "https://collabcore-room.your-team.workers.dev"),
             summary: input(window, cx, "What got done"),
-            spec: textarea(window, cx, "What every branch must follow"),
-            map_url: input(window, cx, "Paste a Notion page, Google Drive folder or Figma file link"),
+            spec: textarea(window, cx, "What every thread must follow"),
             proposal_change: input(window, cx, "e.g. Add a currency field to POST /quotes"),
             proposal_reason: input(window, cx, "What it fixes or makes possible"),
             proposal_target: input(window, cx, "e.g. DELETE /quotes/{id}"),
@@ -396,23 +287,19 @@ impl CollabCore {
             q_note: input(window, cx, "Anything to add (optional)"),
             q_decision: input(window, cx, "e.g. The summary layout is final. Agreed on the Tuesday call."),
             region_endpoint: input(window, cx, "e.g. POST /quotes"),
-            paste_url: input(window, cx, "Paste a link: Notion, Figma, Drive, any page"),
+            paste_url: cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6).submit_on_enter(true)),
         };
         let mut subs = Vec::new();
         for state in [
             &inputs.name,
             &inputs.board,
             &inputs.link,
-            &inputs.title,
             &inputs.edit_title,
             &inputs.reason,
             &inputs.search,
+            #[cfg(feature = "automation")]
             &inputs.t3_link,
             &inputs.note,
-            &inputs.context_url,
-            &inputs.context_title,
-            &inputs.context_search,
-            &inputs.direct_lookup_server,
             &inputs.room_url,
             &inputs.summary,
             &inputs.proposal_change,
@@ -426,16 +313,22 @@ impl CollabCore {
             &inputs.imp_search,
             &inputs.q_note,
             &inputs.q_decision,
-            &inputs.paste_url,
         ] {
-            subs.push(cx.subscribe_in(state, window, |this: &mut Self, state, ev: &InputEvent, window, cx| {
+            subs.push(cx.subscribe_in(state, window, |this: &mut Self, state, ev: &InputEvent, _, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
-                    this.on_enter(state.entity_id(), window, cx);
+                    this.on_enter(state.entity_id(), cx);
                 }
                 cx.notify();
             }));
         }
-        for state in [&inputs.goal, &inputs.edit_goal, &inputs.spec] {
+        // Enter sends what is in the box; Shift+Enter breaks the line.
+        subs.push(cx.subscribe(&inputs.paste_url, |this, _, ev: &InputEvent, cx| {
+            if let InputEvent::PressEnter { shift: false, .. } = ev {
+                if this.open_thread.is_some() { this.add_link(cx) } else { this.submit_box(cx) }
+            }
+            cx.notify();
+        }));
+        for state in [&inputs.edit_goal, &inputs.spec] {
             subs.push(cx.subscribe(state, |_, _, _: &InputEvent, cx| cx.notify()));
         }
         let settings: AppSettings = store::read(&cfg.data_dir, "settings.json");
@@ -460,9 +353,17 @@ impl CollabCore {
                 }
             }
         }
-        let t3 = Arc::new(T3::new(cfg.t3_origin.clone(), cfg.data_dir.clone()));
+        let run = crate::engine::EngineRun::new(cfg.test_t3.is_none(), &cfg.data_dir);
+        let t3 = Arc::new(match &cfg.test_t3 {
+            Some(origin) => {
+                webview::set_origin(origin);
+                T3::new(origin.clone(), cfg.data_dir.clone(), None)
+            }
+            None => T3::new(String::new(), cfg.data_dir.join("engine"), run.cli.clone()),
+        });
         let (poll_wake, wake_rx) = futures::channel::mpsc::unbounded();
         let room_settings_custom = settings.custom_room_url.is_some();
+        let tree = crate::tree_ui::TreeUi::load(&cfg.data_dir);
         let mut app = CollabCore {
             cfg,
             settings,
@@ -495,6 +396,7 @@ impl CollabCore {
             pending_ops: vec![],
             t3,
             connection: Connection::Checking,
+            #[cfg(feature = "automation")]
             connect_cancel: Arc::default(),
             poll_wake,
             watch_stop: Arc::default(),
@@ -505,23 +407,12 @@ impl CollabCore {
             bridge: Some(Bridge::default()),
             inputs,
             _subs: subs,
-            pan: point(0., 0.),
-            zoom: 1.,
-            fit_passes: 0,
-            fit_window: Size::default(),
-            hand_moved: false,
-            center_selected: false,
-            geometry: Rc::default(),
-            gesture: None,
-            drag_pos: None,
+            tree,
             selected: None,
-            pending_select: None,
             pending_edit_load: false,
-            dialog: None,
             view: BoardView::Map,
             header_drag: false,
-            tab: Tab::Launch,
-            picker: None,
+            picking_model: false,
             project: None,
             model: None,
             dropping: false,
@@ -535,9 +426,6 @@ impl CollabCore {
             toast_seq: 0,
             last_open_url: None,
             thread_view: None,
-            context_menu: None,
-            context_form: None,
-            context_picker: None,
             source_connect: None,
             source_connect_cancel: Arc::default(),
             context_auth,
@@ -545,13 +433,7 @@ impl CollabCore {
             fetched_hashes,
             local_text_ids,
             local_text_previews,
-            agent_fetching_context: HashMap::new(),
-            agent_fetch_cancels: HashMap::new(),
-            context_agent_notes: HashMap::new(),
             create_sharing_mode: SharingMode::Direct,
-            create_direct_lookup: DirectLookupChoice::Default,
-            board_sharing_picker: None,
-            upgrade_direct_lookup: DirectLookupChoice::Default,
             transport: None,
             sharing_context: HashSet::new(),
             fetching_context: HashSet::new(),
@@ -559,8 +441,6 @@ impl CollabCore {
             pending_send_context: HashSet::new(),
             sending_context: HashSet::new(),
             refreshing_context: HashSet::new(),
-            pending_form_prefill: None,
-            pending_picker_focus: None,
             t3_mcp_servers: vec![],
             last_launch_message: None,
             last_send_context_message: None,
@@ -571,7 +451,6 @@ impl CollabCore {
             finishing: None,
             editing_spec: false,
             assigning: false,
-            dialog_assignee: None,
             board_project_open: false,
             maps: crate::maps::MapsUi::default(),
             props: crate::proposals::ProposalsUi::default(),
@@ -581,8 +460,8 @@ impl CollabCore {
             paste: Default::default(),
             flow: Default::default(),
             nav: Default::default(),
-            skill: Default::default(),
             engine: crate::engine::EngineState::Starting,
+            run,
             open_thread: None,
         };
         app.imp = crate::import::ImportUi::load(&app.cfg.data_dir);
@@ -595,10 +474,12 @@ impl CollabCore {
         {
             app.open_room(r, cx);
         }
+        app.start_engine(window, cx);
         // Prewarm the hidden web view only for an app that has connected before: an app that never connects keeps
         // no web view (teammates viewing summary cards never spawn WebKit). When a token is already saved, defer
         // prewarming past startup so signed-in startup stays fast.
-        if app.t3.has_connected_before() {
+        #[cfg(feature = "automation")]
+        if app.run.cli.is_none() && app.t3.has_connected_before() {
             if !app.t3.has_token() {
                 cx.defer_in(window, |s, window, cx| {
                     let _ = s.prewarm_web_view(window, cx);
@@ -946,13 +827,7 @@ impl CollabCore {
     }
 
     pub fn threads_on_board(&self) -> Vec<ThreadCard> {
-        let mut cards: Vec<ThreadCard> = self.board.iter().flat_map(|b| b.cards.values()).filter_map(ThreadCard::from_json).collect();
-        if let Some((id, x, y)) = &self.drag_pos
-            && let Some(c) = cards.iter_mut().find(|c| &c.id == id)
-        {
-            (c.x, c.y) = (*x, *y);
-        }
-        cards
+        self.board.iter().flat_map(|b| b.cards.values()).filter_map(ThreadCard::from_json).collect()
     }
 
     pub fn card(&self, id: &str) -> Option<ThreadCard> {
@@ -999,29 +874,19 @@ impl CollabCore {
         .detach();
     }
 
-    fn on_enter(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_enter(&mut self, id: EntityId, cx: &mut Context<Self>) {
         if id == self.inputs.name.entity_id() {
             self.submit_name(cx);
         } else if id == self.inputs.board.entity_id() {
             self.create_board(cx);
         } else if id == self.inputs.link.entity_id() {
             self.join_board(cx);
-        } else if id == self.inputs.title.entity_id() {
-            self.add_card(cx);
         } else if id == self.inputs.reason.entity_id()
             && let Some(card) = self.selected.clone()
         {
             self.close_card(card, CloseAs::Dropped, cx);
-        } else if id == self.inputs.t3_link.entity_id() {
-            self.submit_link(window, cx);
         } else if id == self.inputs.note.entity_id() {
             self.send_ask(cx);
-        } else if id == self.inputs.context_url.entity_id() || id == self.inputs.context_title.entity_id() {
-            self.submit_context_link(cx);
-        } else if id == self.inputs.paste_url.entity_id() {
-            self.submit_paste(cx);
-        } else if id == self.inputs.context_search.entity_id() {
-            self.search_context_picker(cx);
         } else if id == self.inputs.room_url.entity_id() {
             self.save_room_settings(cx);
         } else if id == self.inputs.summary.entity_id()
@@ -1089,23 +954,9 @@ impl CollabCore {
         self.board_expiry = None;
         self.board_expired = false;
         self.pending_ops.clear();
-        self.selected = None;
+        self.clear_view(cx);
         self.refresh_service_state(cx);
         cx.notify();
-    }
-
-    pub fn resolve_direct_lookup(&self, choice: DirectLookupChoice, cx: &App) -> Result<DirectLookup, String> {
-        match choice {
-            DirectLookupChoice::Default => Ok(DirectLookup::Default),
-            DirectLookupChoice::None => Ok(DirectLookup::None),
-            DirectLookupChoice::Custom => {
-                let server = self.inputs.direct_lookup_server.read(cx).value().trim().to_string();
-                if !is_valid_host_port(&server) {
-                    return Err("Enter a lookup server as host:port, like lookup.example.com:3478".into());
-                }
-                Ok(DirectLookup::Custom { server })
-            }
-        }
     }
 
     pub fn create_board(&mut self, cx: &mut Context<Self>) {
@@ -1119,14 +970,7 @@ impl CollabCore {
         let service = self.active_room_url();
         let account_token = self.session_for_service(&service).map(|s| s.token.clone());
         let mode = self.create_sharing_mode;
-        let direct_lookup = if mode == SharingMode::Direct {
-            match self.resolve_direct_lookup(self.create_direct_lookup, cx) {
-                Ok(l) => Some(l),
-                Err(e) => return self.toast(e, cx),
-            }
-        } else {
-            None
-        };
+        let direct_lookup = (mode == SharingMode::Direct).then_some(DirectLookup::Default);
         self.busy = true;
         self.limit_notice = None;
         cx.notify();
@@ -1220,7 +1064,6 @@ impl CollabCore {
         self.room = Some(r);
         self.board = None;
         self.transport = None;
-        self.board_sharing_picker = None;
         self.context_fetch_errors.clear();
         self.flow.board_opened();
         self.live = false;
@@ -1230,8 +1073,7 @@ impl CollabCore {
         self.board_expiry = None;
         self.board_expired = false;
         self.pending_ops.clear();
-        self.fit_passes = 0;
-        self.hand_moved = false;
+        self.clear_view(cx);
         cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.next().await {
                 if this.update(cx, |s, cx| s.on_room(ev, cx)).is_err() {
@@ -1361,11 +1203,6 @@ impl CollabCore {
                         }
                         self.local_text_ids.remove(&cid);
                         self.local_text_previews.remove(&cid);
-                        self.agent_fetching_context.remove(&cid);
-                        if let Some(cancel) = self.agent_fetch_cancels.remove(&cid) {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                        self.context_agent_notes.remove(&cid);
                         self.context_fetch_errors.remove(&cid);
                         store::remove_context_text(&self.cfg.data_dir, &cid);
                         self.pending_send_context.retain(|(_, item_id)| item_id != &cid);
@@ -1378,17 +1215,13 @@ impl CollabCore {
                     }
                 }
                 if mode_changed {
-                    self.board_sharing_picker = None;
                     self.sync_transport();
-                }
-                if let Some(id) = self.pending_select.clone()
-                    && self.card(&id).is_some()
-                {
-                    self.pending_select = None;
-                    self.select(Some(id), None, cx);
                 }
                 if self.selected.as_ref().is_some_and(|id| self.card(id).is_none()) {
                     self.selected = None;
+                    if matches!(self.nav.drawer, Some(Drawer::Card | Drawer::Context)) {
+                        self.nav.drawer = None;
+                    }
                 }
             }
             RoomEvent::Message(ServerMessage::Presence { online }) => {
@@ -1528,12 +1361,6 @@ impl CollabCore {
                     apply_op(b, &op);
                 }
                 self.pending_ops.push(op);
-                if let Some(id) = self.pending_select.clone()
-                    && self.card(&id).is_some()
-                {
-                    self.pending_select = None;
-                    self.select(Some(id), None, cx);
-                }
                 cx.notify();
                 true
             }
@@ -1544,13 +1371,29 @@ impl CollabCore {
         }
     }
 
+    /// Sends a change and shows it at once, without the room's answer.
+    pub(crate) fn send_now(&mut self, op: Op, cx: &mut Context<Self>) -> bool {
+        let sent = self.send(op.clone(), cx);
+        if let (true, Some(b)) = (sent, self.board.as_mut()) {
+            apply_op(b, &op);
+        }
+        cx.notify();
+        sent
+    }
+
     pub(crate) fn patch(&mut self, id: &str, patch: Value, cx: &mut Context<Self>) {
         let Value::Object(patch) = patch else { return };
         self.send(Op::CardPatch { id: id.into(), patch }, cx);
     }
 
-    fn prewarm_web_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
-        let session = format!("{}/api/auth/session", self.cfg.t3_origin);
+    /// `patch`, shown at once.
+    pub(crate) fn patch_now(&mut self, id: &str, patch: Value, cx: &mut Context<Self>) {
+        let Value::Object(patch) = patch else { return };
+        self.send_now(Op::CardPatch { id: id.into(), patch }, cx);
+    }
+
+    pub fn prewarm_web_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let session = format!("{}/api/auth/session", self.t3.origin());
         let view = self.web_view(window, cx)?;
         if !view.on_t3() {
             view.open(&session, &session);
@@ -1558,7 +1401,7 @@ impl CollabCore {
         Ok(())
     }
 
-    fn ensure_watching(&mut self) {
+    pub fn ensure_watching(&mut self) {
         if !self.watching && self.connection.connected() {
             self.watching = true;
             self.t3.watch_events(self.poll_wake.clone(), self.watch_stop.clone());
@@ -1571,13 +1414,13 @@ impl CollabCore {
         cx.spawn(async move |this, cx| {
             loop {
                 let job = this.update(cx, |s, _| {
-                    let bridge = s.bridge.take()?;
+                    let bridge = if s.engine == EngineState::Ready { s.bridge.take()? } else { return None };
                     let board = s.board.clone().filter(|_| s.live);
                     let status = if s.connection.connected() { T3Status::Connected } else { T3Status::NeedsAuth };
-                    Some((s.t3.clone(), bridge, board, s.my_id().to_string(), status, s.projects.is_empty()))
+                    Some((s.t3.clone(), bridge, board, s.my_id().to_string(), status, s.run.catalog_due(s.models.is_empty()), s.run.env.clone()))
                 });
                 let Ok(job) = job else { break };
-                if let Some((t3, mut bridge, board, me, mut status, need_projects)) = job {
+                if let Some((t3, mut bridge, board, me, mut status, need_projects, env)) = job {
                     // Shows Connected as soon as T3 Code answers, not after projects, threads and card facts load.
                     if status != T3Status::Connected {
                         status = cx.background_executor().spawn({
@@ -1610,7 +1453,7 @@ impl CollabCore {
                                     }
                                     result.threads = Some(bridge.list(&t3)?);
                                     if let Some(board) = &board {
-                                        result.patches = bridge.patches(&t3, board, &me)?;
+                                        result.patches = bridge.patches(&t3, board, &me, env.as_deref())?;
                                     }
                                     Ok(())
                                 })();
@@ -1644,7 +1487,7 @@ impl CollabCore {
     fn poll_done(&mut self, bridge: Bridge, r: PollResult, cx: &mut Context<Self>) {
         let (listed, list_ms, gone) = (r.threads.is_some(), bridge.list_ms, bridge.gone.clone());
         self.bridge = Some(bridge);
-        if !self.connection.connecting() {
+        if !self.connection.connecting() && self.engine == EngineState::Ready {
             self.connection = self.from_status(r.status);
             self.ensure_watching();
         }
@@ -1665,268 +1508,20 @@ impl CollabCore {
             }
             self.patch(&id, json!({ "facts": facts }), cx);
         }
+        self.start_waiting(cx);
         self.import_after_poll(listed, list_ms, gone, cx);
         cx.notify();
     }
 
-    fn from_status(&self, status: T3Status) -> Connection {
+    pub fn from_status(&self, status: T3Status) -> Connection {
         match status {
             T3Status::Connected => Connection::Connected { can_launch: self.t3.can_launch() },
+            // Our own engine: engine.rs watches it and says when it can't run.
+            _ if self.run.cli.is_some() => Connection::Checking,
             T3Status::NeedsAuth => Connection::Disconnected,
-            T3Status::Offline(e) if e.starts_with("T3 Code answered") => Connection::Failed { reason: e },
+            T3Status::Offline(e) if e.starts_with("The coding engine answered") => Connection::Failed { reason: e },
             T3Status::Offline(_) => Connection::Failed { reason: NOT_RUNNING.into() },
         }
-    }
-
-    /// Ends any connect attempt in progress and starts a new one.
-    fn new_attempt(&mut self) -> Arc<AtomicBool> {
-        self.connect_cancel.store(true, Ordering::Relaxed);
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.connect_cancel = cancel.clone();
-        cancel
-    }
-
-    /// Connect, Reconnect: when the web view is still signed in to T3 Code this goes straight to T3 Code's approval
-    /// page; otherwise the connect screen asks for a link.
-    pub fn connect_t3(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.connection.connecting() {
-            return;
-        }
-        let cancel = self.new_attempt();
-        // The session page is enough for the probe: loading T3 Code's app here is slower, and its own routing (to a
-        // new draft) can land after, and replace, the approval page.
-        if let Err(e) = self.prewarm_web_view(window, cx) {
-            return self.toast(format!("Couldn't show T3 Code here: {e}"), cx);
-        }
-        // When returning with an existing client registration, start OAuth discovery + loopback bind in parallel
-        // with the web view's session probe so approval opens as soon as sign-in is confirmed.
-        let prefetched = self.t3.has_connected_before().then(|| {
-            let t3 = self.t3.clone();
-            cx.background_executor().spawn(async move { t3.begin_sign_in() })
-        });
-        self.connection = Connection::Pairing;
-        cx.notify();
-        self.await_sign_in(cancel, 0., false, prefetched, cx);
-    }
-
-    /// Opens a `/pair` URL for `code` in the existing web view and waits for sign-in to complete.
-    fn open_pair_code(&mut self, code: &str, cancel: Arc<AtomicBool>, cx: &mut Context<Self>) {
-        let origin = &self.cfg.t3_origin;
-        let since = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.);
-        // The query makes this a new page load even when the view is already on /pair (a change to the #fragment alone
-        // would not reload, and T3 Code reads the token when the page loads).
-        if let Some(view) = self.thread_view.as_mut() {
-            view.open(&format!("{origin}/pair?attempt={since}#token={code}"), &format!("{origin}/pair#token=(hidden)"));
-            self.connection = Connection::Pairing;
-            self.await_sign_in(cancel, since, true, None, cx);
-        }
-    }
-
-    /// The connect screen's Connect: takes the whole link or just its code and opens it in the web view, which signs
-    /// the web view in to T3 Code.
-    pub fn submit_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.connection, Connection::NeedsLink { .. }) {
-            return;
-        }
-        let text = self.inputs.t3_link.read(cx).value().trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        self.inputs.t3_link.update(cx, |s, cx| s.set_value("", window, cx));
-        let Some(code) = pairing_code(&text) else {
-            self.connection = Connection::NeedsLink { error: Some(LINK_EXPIRED.into()) };
-            return cx.notify();
-        };
-        let cancel = self.new_attempt();
-        if let Err(e) = self.web_view(window, cx) {
-            return self.toast(format!("Couldn't show T3 Code here: {e}"), cx);
-        }
-        self.open_pair_code(&code, cancel, cx);
-        cx.notify();
-    }
-
-    /// The web view is not signed in: asks T3 Code's own command for a pairing link and opens it, as a pasted one would
-    /// be. When that fails the connect screen asks for a pasted link instead.
-    fn pair_automatically(&mut self, cancel: Arc<AtomicBool>, cx: &mut Context<Self>) {
-        let origin = self.cfg.t3_origin.clone();
-        let created = cx.background_executor().spawn(async move { t3::create_pairing_link(&origin) });
-        cx.spawn(async move |this, cx| {
-            let code = created.await.as_deref().and_then(pairing_code);
-            this.update(cx, |s, cx| {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                match code {
-                    Some(code) if s.thread_view.is_some() => s.open_pair_code(&code, cancel, cx),
-                    _ => s.connection = Connection::NeedsLink { error: Some(NO_AUTO_LINK.into()) },
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Asks T3 Code's page in the web view whether it is signed in, until it is (then approval follows), it shows an
-    /// error (a used or expired link), or time runs out. Only pages that started loading after `since` count.
-    fn await_sign_in(&mut self, cancel: Arc<AtomicBool>, since: f64, pasted: bool, prefetched: Option<Task<Result<(String, SignIn), String>>>, cx: &mut Context<Self>) {
-        let origin = self.cfg.t3_origin.clone();
-        let t3 = self.t3.clone();
-        cx.spawn(async move |this, cx| {
-            let deadline = Instant::now() + Duration::from_secs(12);
-            let mut first = true;
-            let mut pair_doc: Option<f64> = None;
-            let outcome: Result<(), Option<String>> = loop {
-                if !std::mem::take(&mut first) {
-                    cx.background_executor().timer(Duration::from_millis(20)).await;
-                }
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let Ok(pending) = this.update(cx, |s, _| s.thread_view.as_ref().filter(|v| v.on_t3()).map(|v| v.probe())) else { return };
-                let probe = match pending {
-                    Some(p) => answer(p, cx).await.and_then(|text| serde_json::from_str::<Probe>(&text).ok()),
-                    None => None,
-                };
-                if let Some(p) = probe.filter(|p| p.origin == origin && p.since >= since) {
-                    let on_pair = p.path.starts_with("/pair") || p.nav_path.starts_with("/pair");
-                    if on_pair {
-                        pair_doc.get_or_insert(p.since);
-                    }
-                    // After /pair exchanges the token, T3 Code replaces history with "/" and calls
-                    // window.location.reload(). Wait until that reload has committed a non-/pair document so it
-                    // cannot cancel /connect-agent.
-                    let settled = !on_pair && (!pasted || pair_doc.is_none_or(|t| p.since > t));
-                    if p.signed_in && settled {
-                        break Ok(());
-                    }
-                    if !pasted && !p.signed_in {
-                        break Err(None);
-                    }
-                    if p.path.starts_with("/pair") && !p.alert.trim().is_empty() {
-                        break Err(Some(LINK_EXPIRED.into()));
-                    }
-                }
-                if Instant::now() > deadline {
-                    let reachable = cx.background_executor().spawn({
-                        let t3 = t3.clone();
-                        async move { t3.reachable() }
-                    });
-                    break Err(Some(if !reachable.await { NOT_RUNNING.into() } else if pasted { LINK_EXPIRED.into() } else { "T3 Code didn't answer. Try again.".into() }));
-                }
-            };
-            this.update(cx, |s, cx| {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                match outcome {
-                    Ok(()) => s.begin_approval(cancel, prefetched, cx),
-                    Err(None) => s.pair_automatically(cancel, cx),
-                    Err(error) => s.connection = Connection::NeedsLink { error },
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Opens T3 Code's approval page in the web view. The user picks what CollabCore may do and approves there; T3 Code
-    /// then redirects to the loopback address, where the sign-in picks up the code and trades it for a token.
-    fn begin_approval(&mut self, cancel: Arc<AtomicBool>, prefetched: Option<Task<Result<(String, SignIn), String>>>, cx: &mut Context<Self>) {
-        self.connection = Connection::AwaitingApproval;
-        let t3 = self.t3.clone();
-        let begin = prefetched.unwrap_or_else(|| {
-            let t3 = t3.clone();
-            cx.background_executor().spawn(async move { t3.begin_sign_in() })
-        });
-        cx.spawn(async move |this, cx| {
-            let sign_in = match begin.await {
-                Ok((url, sign_in)) => {
-                    let redirect = sign_in.redirect().to_string();
-                    let opened = this.update(cx, |s, _| {
-                        if cancel.load(Ordering::Relaxed) {
-                            return false;
-                        }
-                        webview::allow_redirect(Some(&redirect));
-                        if let Some(view) = s.thread_view.as_mut() {
-                            view.open(&url, &url);
-                        }
-                        true
-                    });
-                    if !matches!(opened, Ok(true)) {
-                        return;
-                    }
-                    sign_in
-                }
-                Err(e) => {
-                    this.update(cx, |s, cx| {
-                        if !cancel.load(Ordering::Relaxed) {
-                            s.connection = s.from_status(T3Status::Offline(e));
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                    return;
-                }
-            };
-            let result = cx
-                .background_executor()
-                .spawn({
-                    let cancel = cancel.clone();
-                    async move { t3.finish_sign_in(sign_in, &cancel).map(|_| t3.connect()) }
-                })
-                .await;
-            this.update(cx, |s, cx| {
-                webview::allow_redirect(None);
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                s.connection = match result {
-                    Ok(status) => s.from_status(status),
-                    Err(e) if e == "access_denied" => {
-                        s.toast("CollabCore wasn't approved. Connect again when you're ready.", cx);
-                        Connection::Disconnected
-                    }
-                    Err(e) => Connection::Failed { reason: format!("Couldn't connect T3 Code: {e}") },
-                };
-                s.ensure_watching();
-                let _ = s.poll_wake.unbounded_send(());
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Cancel on the connect screen or the rail: stops the attempt and leaves the web view's approval page.
-    pub fn cancel_connect(&mut self, cx: &mut Context<Self>) {
-        self.connect_cancel.store(true, Ordering::Relaxed);
-        webview::allow_redirect(None);
-        if let Some(view) = self.thread_view.as_mut() {
-            view.open("about:blank", "about:blank");
-        }
-        self.connection = Connection::Checking;
-        cx.notify();
-    }
-
-    /// Try again after T3 Code was unreachable.
-    pub fn retry_t3(&mut self, cx: &mut Context<Self>) {
-        self.connection = Connection::Checking;
-        cx.notify();
-        let t3 = self.t3.clone();
-        let task = cx.background_executor().spawn(async move { t3.connect() });
-        cx.spawn(async move |this, cx| {
-            let status = task.await;
-            this.update(cx, |s, cx| {
-                if s.connection == Connection::Checking {
-                    s.connection = s.from_status(status);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     pub fn copy_link(&mut self, cx: &mut Context<Self>) {
@@ -1948,16 +1543,7 @@ impl CollabCore {
         .detach();
     }
 
-    pub fn open_dialog(&mut self, parent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialog = Some(parent);
-        self.dialog_assignee = None;
-        self.inputs.title.update(cx, |s, cx| s.set_value("", window, cx));
-        self.inputs.goal.update(cx, |s, cx| s.set_value("", window, cx));
-        self.inputs.title.update(cx, |s, cx| s.focus(window, cx));
-        cx.notify();
-    }
-
-    fn validate_title_goal(&mut self, title: &str, goal: &str, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn validate_title_goal(&mut self, title: &str, goal: &str, cx: &mut Context<Self>) -> bool {
         if title.chars().count() > MAX_TITLE {
             self.toast(format!("Keep the title under {MAX_TITLE} characters"), cx);
             return false;
@@ -1969,53 +1555,8 @@ impl CollabCore {
         true
     }
 
-    pub fn add_card(&mut self, cx: &mut Context<Self>) {
-        let Some(parent) = self.dialog.clone() else { return };
-        let title = self.inputs.title.read(cx).value().trim().to_string();
-        let goal = self.inputs.goal.read(cx).value().trim().to_string();
-        if title.is_empty() || !self.validate_title_goal(&title, &goal, cx) {
-            return;
-        }
-        let cards = self.threads_on_board();
-        let (x, y) = match parent.as_ref().and_then(|p| cards.iter().find(|c| &c.id == p)) {
-            Some(p) => {
-                let siblings = cards.iter().filter(|c| c.parent_id.as_deref() == Some(p.id.as_str())).count() as f64;
-                (p.x + siblings * 300., p.y + 240.)
-            }
-            None => {
-                let c = self.geometry.borrow().canvas;
-                let (w, h) = (f32::from(c.size.width), f32::from(c.size.height));
-                (((w / 2. - self.pan.x) / self.zoom - 130.).round() as f64, ((h / 2. - self.pan.y) / self.zoom - 60.).round() as f64)
-            }
-        };
-        let card = ThreadCard {
-            id: uuid::Uuid::new_v4().to_string(),
-            kind: "thread".into(),
-            x,
-            y,
-            updated_at: t3::now_iso(),
-            owner_id: self.my_id().into(),
-            parent_id: parent,
-            title,
-            goal,
-            t3: None,
-            facts: None,
-            closed: None,
-            assignee_id: self.dialog_assignee.clone().filter(|a| a.as_str() != self.my_id()),
-            spec: None,
-            scope: CardScope::default(),
-        };
-        let id = card.id.clone();
-        if self.send(Op::CardAdd { card: card.to_json() }, cx) {
-            self.pending_select = Some(id);
-            self.dialog = None;
-        }
-        cx.notify();
-    }
-
-    pub fn select(&mut self, id: Option<String>, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        self.center_selected = id.is_some() && id != self.selected;
-        self.selected = id.clone();
+    pub fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.selected = id;
         self.dropping = false;
         self.asking = None;
         self.deleting = None;
@@ -2024,34 +1565,20 @@ impl CollabCore {
         self.assigning = false;
         self.history_all = false;
         self.editing = false;
-        self.picker = None;
-        self.context_menu = None;
-        self.context_form = None;
-        self.context_picker = None;
-        self.tab = Tab::Launch;
-        match window {
-            Some(window) => self.load_edit(window, cx),
-            None => self.pending_edit_load = true,
-        }
+        self.nav.attaching = false;
+        self.nav.card_menu = false;
+        self.nav.item = None;
+        self.pending_edit_load = true;
         cx.notify();
     }
 
-    pub fn set_view(&mut self, view: BoardView, cx: &mut Context<Self>) {
-        if view == BoardView::Map && view != self.view {
-            self.center_selected = self.selected.is_some();
-        }
-        self.context_menu = None;
-        self.context_form = None;
-        self.context_picker = None;
-        self.nav.header_menu = false;
-        if !matches!(view, BoardView::Map | BoardView::Lanes) {
-            self.nav.sources_open = false;
-        }
-        if crate::nav_ui::is_inbox(view) {
-            self.nav.inbox = Some(view);
-        }
-        self.view = view;
-        cx.notify();
+    /// Nothing open, nothing selected: for another board.
+    fn clear_view(&mut self, cx: &mut Context<Self>) {
+        self.tree.reset();
+        self.nav = Default::default();
+        self.open_thread = None;
+        self.view = BoardView::Map;
+        self.select(None, cx);
     }
 
     pub fn can_send_to_agent(&self) -> bool {
@@ -2068,74 +1595,16 @@ impl CollabCore {
             .is_some_and(|a| a.access_token().is_some() && a.endpoint.as_deref() == Some(endpoint.as_str()))
     }
 
-    pub fn toggle_context_menu(&mut self, target: ContextMenuTarget, from_strip: bool, cx: &mut Context<Self>) {
-        let next = ContextMenu { target, from_strip };
-        if self.context_menu.as_ref() == Some(&next) {
-            self.context_menu = None;
-        } else {
-            self.context_menu = Some(next);
-            self.context_form = None;
-            self.context_picker = None;
-        }
-        cx.notify();
-    }
-
-    pub fn close_context_overlays(&mut self, cx: &mut Context<Self>) {
-        self.context_menu = None;
-        self.context_form = None;
-        self.context_picker = None;
-        cx.notify();
-    }
-
-    /// Entry point from the Add context menu: direct MCP when supported (e.g. Notion picker),
-    /// otherwise opens the clean paste-a-link form whose URL will be read through the card's agent.
-    pub fn choose_context_source(&mut self, source: ContextSource, target: ContextMenuTarget, window: &mut Window, cx: &mut Context<Self>) {
-        self.context_menu = None;
+    pub fn connect_context_source(&mut self, source: ContextSource, window: &mut Window, cx: &mut Context<Self>) {
         let adapter = adapter_for(source);
-        match adapter.mcp_support() {
-            McpSupport::AgentMcp => {
-                self.open_context_form(source, target, None, None, None, Some(window), cx);
-            }
-            McpSupport::Supported { can_search, .. } => {
-                if self.is_source_connected(source) {
-                    if can_search {
-                        self.open_context_picker(source, target, Some(window), cx);
-                    } else {
-                        self.open_context_form(source, target, None, None, None, Some(window), cx);
-                    }
-                } else {
-                    self.connect_context_source(source, target, window, cx);
-                }
-            }
-        }
-    }
-
-    pub fn connect_context_source(&mut self, source: ContextSource, target: ContextMenuTarget, window: &mut Window, cx: &mut Context<Self>) {
-        let adapter = adapter_for(source);
-        let McpSupport::Supported { endpoint, can_search, scopes, oauth } = adapter.mcp_support() else {
-            return self.open_context_form(source, target, None, None, None, Some(window), cx);
-        };
+        let McpSupport::Supported { endpoint, scopes, oauth, .. } = adapter.mcp_support() else { return };
         if let Err(e) = self.web_view(window, cx) {
-            if self.paste_owns_connect(source) {
-                return self.paste_sign_in_failed(format!("Couldn't open sign-in ({e})."), cx);
-            }
-            return self.open_context_form(
-                source,
-                target,
-                Some(format!("Couldn't open sign-in ({e}). Paste a link instead.")),
-                None,
-                None,
-                Some(window),
-                cx,
-            );
+            return self.paste_sign_in_failed(format!("Couldn't open sign-in ({e})."), cx);
         }
         self.source_connect_cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.source_connect_cancel = cancel.clone();
-        self.context_menu = None;
-        self.context_form = None;
-        self.context_picker = None;
-        self.source_connect = Some(SourceConnect { source, target: target.clone(), stage: SourceConnectStage::Discovering });
+        self.source_connect = Some(SourceConnect { source, stage: SourceConnectStage::Discovering });
         cx.notify();
 
         let key = adapter.key().to_string();
@@ -2188,11 +1657,7 @@ impl CollabCore {
                             return;
                         }
                         s.source_connect = None;
-                        if s.paste_owns_connect(source) {
-                            return s.paste_sign_in_failed(format!("Couldn't connect to {display} ({e})."), cx);
-                        }
-                        let reason = format!("Couldn't connect to {display} ({e}). Paste a link instead.");
-                        s.open_context_form(source, target, Some(reason), None, None, None, cx);
+                        s.paste_sign_in_failed(format!("Couldn't connect to {display} ({e})."), cx);
                     });
                     return;
                 }
@@ -2225,23 +1690,10 @@ impl CollabCore {
                         if s.paste_owns_connect(source) {
                             // The pasted link waits on this sign-in: read it now.
                             s.paste_retry(cx);
-                        } else if can_search {
-                            s.open_context_picker(source, target, None, cx);
-                        } else {
-                            s.open_context_form(source, target, None, None, None, None, cx);
                         }
                     }
-                    Err(McpError::Cancelled) => {
-                        if s.paste_owns_connect(source) {
-                            s.paste_sign_in_cancelled(cx);
-                        }
-                        cx.notify();
-                    }
-                    Err(e) if s.paste_owns_connect(source) => s.paste_sign_in_failed(format!("Couldn't connect to {display} ({e})."), cx),
-                    Err(e) => {
-                        let reason = format!("Couldn't connect to {display} ({e}). Paste a link instead.");
-                        s.open_context_form(source, target, Some(reason), None, None, None, cx);
-                    }
+                    Err(McpError::Cancelled) => s.paste_sign_in_cancelled(cx),
+                    Err(e) => s.paste_sign_in_failed(format!("Couldn't connect to {display} ({e})."), cx),
                 }
             });
         })
@@ -2257,221 +1709,6 @@ impl CollabCore {
             view.open("about:blank", "about:blank");
         }
         self.source_connect = None;
-        cx.notify();
-    }
-
-    pub fn fallback_source_connect_to_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(sc) = self.source_connect.clone() else { return };
-        self.cancel_source_connect(cx);
-        self.open_context_form(sc.source, sc.target, None, None, None, Some(window), cx);
-    }
-
-    pub fn disconnect_context_source(&mut self, source: ContextSource, cx: &mut Context<Self>) {
-        let adapter = adapter_for(source);
-        self.context_auth.remove(adapter.key());
-        let _ = store::write(&self.cfg.data_dir, "context-auth.json", &self.context_auth);
-        if self.context_picker.as_ref().is_some_and(|p| p.source == source) {
-            self.context_picker = None;
-        }
-        self.toast(format!("Disconnected {}", adapter.display_name()), cx);
-        cx.notify();
-    }
-
-    pub fn open_context_picker(&mut self, source: ContextSource, target: ContextMenuTarget, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        self.context_menu = None;
-        self.context_form = None;
-        let thread_id = match target {
-            ContextMenuTarget::Thread(id) => Some(id),
-            ContextMenuTarget::Board => None,
-        };
-        let placeholder = format!("Search {}…", adapter_for(source).display_name());
-        self.context_picker = Some(ContextPicker {
-            source,
-            thread_id,
-            loading: true,
-            picking: None,
-            hits: vec![],
-            error: None,
-        });
-        if let Some(window) = window {
-            self.inputs.context_search.update(cx, |s, cx| {
-                s.set_placeholder(placeholder, window, cx);
-                s.set_value("", window, cx);
-                s.focus(window, cx);
-            });
-        } else {
-            self.pending_picker_focus = Some(placeholder);
-        }
-        cx.notify();
-        self.search_context_picker_with(String::new(), cx);
-    }
-
-    pub fn search_context_picker(&mut self, cx: &mut Context<Self>) {
-        let query = self.inputs.context_search.read(cx).value().trim().to_string();
-        self.search_context_picker_with(query, cx);
-    }
-
-    fn search_context_picker_with(&mut self, query: String, cx: &mut Context<Self>) {
-        let Some(picker) = self.context_picker.as_mut() else { return };
-        let source = picker.source;
-        let adapter = adapter_for(source);
-        let McpSupport::Supported { endpoint, .. } = adapter.mcp_support() else {
-            return;
-        };
-        let Some(auth) = self.context_auth.get(adapter.key()).cloned() else {
-            picker.loading = false;
-            picker.error = Some(format!("Not connected to {}.", adapter.display_name()));
-            cx.notify();
-            return;
-        };
-        picker.loading = true;
-        picker.error = None;
-        cx.notify();
-
-        let key = adapter.key().to_string();
-        let display = adapter.display_name().to_string();
-        let task = cx.background_executor().spawn(async move {
-            let mut session = McpSession::new(endpoint, auth);
-            let res = adapter.search(&mut session, &query);
-            let updated = if session.auth_updated { Some(session.auth) } else { None };
-            (res, updated)
-        });
-        cx.spawn(async move |this, cx| {
-            let (res, updated) = task.await;
-            let _ = this.update(cx, |s, cx| {
-                if let Some(auth) = updated {
-                    s.context_auth.insert(key.clone(), auth);
-                    let _ = store::write(&s.cfg.data_dir, "context-auth.json", &s.context_auth);
-                }
-                let Some(picker) = s.context_picker.as_mut().filter(|p| p.source == source) else { return };
-                picker.loading = false;
-                match res {
-                    Ok(hits) => {
-                        picker.hits = hits;
-                        picker.error = None;
-                    }
-                    Err(AdapterError::NeedsAuth) => {
-                        s.context_auth.remove(&key);
-                        let _ = store::write(&s.cfg.data_dir, "context-auth.json", &s.context_auth);
-                        picker.error = Some(format!("{display} sign-in expired. Reconnect or paste a link instead."));
-                    }
-                    Err(e) => {
-                        picker.error = Some(format!("Couldn't search {display} ({e}). Paste a link instead."));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn picker_fallback_to_link(&mut self, reason: Option<String>, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let Some(picker) = self.context_picker.take() else { return };
-        let target = match picker.thread_id {
-            Some(id) => ContextMenuTarget::Thread(id),
-            None => ContextMenuTarget::Board,
-        };
-        self.open_context_form(picker.source, target, reason, None, None, window, cx);
-    }
-
-    pub fn pick_context_hit(&mut self, hit: ContextSearchHit, cx: &mut Context<Self>) {
-        let Some(picker) = self.context_picker.as_mut() else { return };
-        if picker.picking.is_some() {
-            return;
-        }
-        let source = picker.source;
-        let thread_id = picker.thread_id.clone();
-        let adapter = adapter_for(source);
-        let McpSupport::Supported { endpoint, .. } = adapter.mcp_support() else { return };
-        let Some(auth) = self.context_auth.get(adapter.key()).cloned() else { return };
-        picker.picking = Some(hit.id.clone());
-        picker.error = None;
-        cx.notify();
-
-        let scope = match thread_id.clone() {
-            Some(card_id) => ContextScope::Thread { card_id },
-            None => ContextScope::Board,
-        };
-        let key = adapter.key().to_string();
-        let display = adapter.display_name().to_string();
-        let hit_id = hit.id.clone();
-        let hit_url = hit.url.clone();
-        let hit_title = hit.title.clone();
-        let fetch_title = hit_title.clone();
-        let task = cx.background_executor().spawn(async move {
-            let mut session = McpSession::new(endpoint, auth);
-            let res = adapter.fetch(&mut session, &hit_id, Some(&fetch_title));
-            let updated = if session.auth_updated { Some(session.auth) } else { None };
-            (res, updated)
-        });
-        cx.spawn(async move |this, cx| {
-            let (res, updated) = task.await;
-            let _ = this.update(cx, |s, cx| {
-                if let Some(auth) = updated {
-                    s.context_auth.insert(key.clone(), auth);
-                    let _ = store::write(&s.cfg.data_dir, "context-auth.json", &s.context_auth);
-                }
-                match res {
-                    Ok(doc) => {
-                        if let Err(err) = s.attach_normalized_context(doc, scope, cx) {
-                            if let Some(p) = s.context_picker.as_mut() {
-                                p.picking = None;
-                            }
-                            s.toast(err, cx);
-                        } else {
-                            s.context_picker = None;
-                            s.toast(format!("Added from {display}"), cx);
-                        }
-                    }
-                    Err(e) => {
-                        s.context_picker = None;
-                        let target = match thread_id {
-                            Some(id) => ContextMenuTarget::Thread(id),
-                            None => ContextMenuTarget::Board,
-                        };
-                        let reason = format!("Couldn't read from {display} ({e}). Attach a link instead.");
-                        s.open_context_form(source, target, Some(reason), Some(hit_url), Some(hit_title), None, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn open_context_form(
-        &mut self,
-        source: ContextSource,
-        target: ContextMenuTarget,
-        fallback_reason: Option<String>,
-        prefill_url: Option<String>,
-        prefill_title: Option<String>,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        self.context_menu = None;
-        self.context_picker = None;
-        let thread_id = match target {
-            ContextMenuTarget::Thread(id) => Some(id),
-            ContextMenuTarget::Board => None,
-        };
-        let placeholder = adapter_for(source).url_placeholder().to_string();
-        let url_val = prefill_url.unwrap_or_default();
-        let title_val = prefill_title.unwrap_or_default();
-        self.context_form = Some(ContextForm { source, thread_id, fallback_reason, resolving: false });
-        if let Some(window) = window {
-            self.inputs.context_url.update(cx, |s, cx| {
-                s.set_placeholder(placeholder, window, cx);
-                s.set_value(url_val, window, cx);
-                s.focus(window, cx);
-            });
-            self.inputs.context_title.update(cx, |s, cx| {
-                s.set_placeholder("Title (defaults from link)".to_string(), window, cx);
-                s.set_value(title_val, window, cx);
-            });
-        } else {
-            self.pending_form_prefill = Some((placeholder, url_val, title_val));
-        }
         cx.notify();
     }
 
@@ -2571,118 +1808,6 @@ impl CollabCore {
         }
     }
 
-    pub fn submit_context_link(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = self.context_form.clone() else { return };
-        if form.resolving {
-            return;
-        }
-        let url = self.inputs.context_url.read(cx).value().trim().to_string();
-        if !is_https_url(&url) {
-            return self.toast("Paste an https:// link", cx);
-        }
-        let raw_title = self.inputs.context_title.read(cx).value().trim().to_string();
-        if raw_title.chars().count() > MAX_TITLE {
-            return self.toast(format!("Keep the title under {MAX_TITLE} characters"), cx);
-        }
-        let scope = match form.thread_id {
-            Some(card_id) => ContextScope::Thread { card_id },
-            None => ContextScope::Board,
-        };
-        if let Err(err) = self.validate_link_scope(&url, &scope) {
-            return self.toast(err, cx);
-        }
-
-        // If the pasted URL belongs to a connected MCP source, automatically resolve title & content through its adapter.
-        let detected = ContextSource::from_url(&url);
-        let adapter = adapter_for(detected);
-        if self.is_source_connected(detected) {
-            if let McpSupport::Supported { endpoint, .. } = adapter.mcp_support() {
-                if let Some(auth) = self.context_auth.get(adapter.key()).cloned() {
-                    if let Some(f) = self.context_form.as_mut() {
-                        f.resolving = true;
-                    }
-                    cx.notify();
-                    let key = adapter.key().to_string();
-                    let display = adapter.display_name().to_string();
-                    let custom_title = if raw_title.is_empty() { None } else { Some(raw_title.clone()) };
-                    let url_clone = url.clone();
-                    let fallback_title = custom_title.clone();
-                    let task = cx.background_executor().spawn(async move {
-                        let mut session = McpSession::new(endpoint, auth);
-                        let res = adapter.fetch(&mut session, &url_clone, fallback_title.as_deref());
-                        let updated = if session.auth_updated { Some(session.auth) } else { None };
-                        (res, updated)
-                    });
-                    cx.spawn(async move |this, cx| {
-                        let (res, updated) = task.await;
-                        let _ = this.update(cx, |s, cx| {
-                            if let Some(auth) = updated {
-                                s.context_auth.insert(key.clone(), auth);
-                                let _ = store::write(&s.cfg.data_dir, "context-auth.json", &s.context_auth);
-                            }
-                            let (doc, note) = match res {
-                                Ok(mut d) => {
-                                    if let Some(t) = custom_title.filter(|t| !t.trim().is_empty()) {
-                                        d.title = t;
-                                    }
-                                    (d, Some(format!("Added from {display}")))
-                                }
-                                Err(_) => {
-                                    let d = adapter_for(detected).normalize_link(&url, custom_title.as_deref());
-                                    (d, Some(format!("Couldn't read from {display}. Added as a link instead.")))
-                                }
-                            };
-                            match s.attach_normalized_context(doc, scope, cx) {
-                                Ok(_) => {
-                                    s.context_form = None;
-                                    if let Some(n) = note {
-                                        s.toast(n, cx);
-                                    }
-                                }
-                                Err(err) => {
-                                    if let Some(f) = s.context_form.as_mut() {
-                                        f.resolving = false;
-                                    }
-                                    s.toast(err, cx);
-                                }
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                    return;
-                }
-            }
-        }
-
-        let user_title = if raw_title.is_empty() { None } else { Some(raw_title.clone()) };
-        let doc = adapter.normalize_link(&url, user_title.as_deref());
-        match self.attach_normalized_context(doc, scope.clone(), cx) {
-            Ok(item_id) => {
-                self.context_form = None;
-                self.start_agent_context_fetch(item_id, url, scope, user_title, false, cx);
-            }
-            Err(err) => self.toast(err, cx),
-        }
-        cx.notify();
-    }
-
-    pub fn agent_hint_for_form(&self, form: &ContextForm) -> Option<String> {
-        if !self.can_send_to_agent() {
-            return None;
-        }
-        if let Some(cid) = form.thread_id.as_deref()
-            && self.card(cid).and_then(|c| c.t3).is_some()
-        {
-            return Some("Your card's agent will read this link using its connected apps.".into());
-        }
-        if let Some(m) = self.model.as_ref() {
-            let name = t3::agent_display_name(&m.instance_id);
-            return Some(format!("{name} will read this link using its connected apps."));
-        }
-        None
-    }
-
     pub(crate) fn resolve_agent_fetch_plan(&self, scope: &ContextScope, allow_fallback_model: bool) -> Option<AgentFetchPlan> {
         if !self.can_send_to_agent() {
             return None;
@@ -2698,7 +1823,7 @@ impl CollabCore {
         };
         match scope {
             ContextScope::Thread { card_id } => {
-                if let Some(t3_ref) = self.card(card_id).and_then(|c| c.t3) {
+                if let Some(t3_ref) = self.card(card_id).filter(|c| self.is_engine_thread(c)).and_then(|c| c.t3) {
                     return Some(AgentFetchPlan::CardThread { thread_id: t3_ref.thread_id });
                 }
                 if let Some(m) = self.model.as_ref() {
@@ -2715,6 +1840,7 @@ impl CollabCore {
                 if let Some(sel) = self.selected.as_deref()
                     && let Some(card) = self.card(sel)
                     && card.owner_id == self.my_id()
+                    && self.is_engine_thread(&card)
                     && let Some(t3_ref) = card.t3
                 {
                     return Some(AgentFetchPlan::CardThread { thread_id: t3_ref.thread_id });
@@ -2730,152 +1856,6 @@ impl CollabCore {
                 None
             }
         }
-    }
-
-    fn start_agent_context_fetch(
-        &mut self,
-        item_id: String,
-        url: String,
-        scope: ContextScope,
-        custom_title: Option<String>,
-        allow_fallback_model: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(prev) = self.agent_fetch_cancels.remove(&item_id) {
-            prev.store(true, Ordering::Relaxed);
-        }
-        let Some(plan) = self.resolve_agent_fetch_plan(&scope, allow_fallback_model) else {
-            self.refreshing_context.remove(&item_id);
-            if self.can_send_to_agent() && allow_fallback_model {
-                self.toast("Pick a model or start a thread to read this link with your agent", cx);
-            }
-            return;
-        };
-        let initial_label = match &plan {
-            AgentFetchPlan::CardThread { .. } => "agent".to_string(),
-            AgentFetchPlan::ChosenModel(t) => t.display_name.clone(),
-        };
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.agent_fetch_cancels.insert(item_id.clone(), cancel.clone());
-        self.agent_fetching_context.insert(item_id.clone(), initial_label);
-        self.context_agent_notes.remove(&item_id);
-        cx.notify();
-
-        let t3 = self.t3.clone();
-        let req_key = format!("collabcore:fetch:{item_id}:{}", Utc::now().timestamp_millis());
-        let fallback_title = custom_title.clone();
-        let url_clone = url.clone();
-        let models = self.models.clone();
-        let task = cx.background_executor().spawn(async move {
-            let target = match plan {
-                AgentFetchPlan::CardThread { thread_id } => t3::thread_agent_target(&t3, &thread_id)?,
-                AgentFetchPlan::ChosenModel(t) => t,
-            };
-            t3::fetch_context_via_agent(&t3, &t3::ladder(&models, &target), &url_clone, fallback_title.as_deref(), &req_key, &cancel)
-        });
-
-        cx.spawn(async move |this, cx| {
-            let res = task.await;
-            let _ = this.update(cx, |s, cx| {
-                s.agent_fetching_context.remove(&item_id);
-                s.agent_fetch_cancels.remove(&item_id);
-                s.refreshing_context.remove(&item_id);
-                let still_exists = s
-                    .board
-                    .as_ref()
-                    .and_then(|b| b.contexts.get(&item_id))
-                    .is_some();
-                if !still_exists {
-                    cx.notify();
-                    return;
-                }
-                match res {
-                    Ok(t3::AgentFetchOutcome::Cancelled) => {}
-                    Ok(t3::AgentFetchOutcome::Fetched { mut doc, agent_name, read_by, .. }) => {
-                        let agent_name = if read_by.is_empty() { agent_name } else { read_by };
-                        if let Some(t) = custom_title.filter(|t| !t.trim().is_empty()) {
-                            doc.title = t;
-                        }
-                        s.put_content(&item_id, doc, false, cx);
-                        s.toast(format!("Read with {agent_name}"), cx);
-                    }
-                    Ok(t3::AgentFetchOutcome::NoConnector { connector_name, agent_name }) => {
-                        let message = if connector_name.contains('.') {
-                            format!(
-                                "{agent_name} doesn't have a connector for {connector_name} turned on. Turn it on in {agent_name}'s connectors, then click Refresh."
-                            )
-                        } else {
-                            format!(
-                                "{agent_name} doesn't have a {connector_name} connector turned on. Turn on {connector_name} in {agent_name}'s connectors, then click Refresh."
-                            )
-                        };
-                        s.context_agent_notes.insert(
-                            item_id.clone(),
-                            AgentContextNote {
-                                kind: "no-connector",
-                                message,
-                                connector: Some(connector_name.clone()),
-                                agent: Some(agent_name.clone()),
-                            },
-                        );
-                        s.toast(format!("{agent_name} doesn't have a {connector_name} connector turned on"), cx);
-                    }
-                    Ok(t3::AgentFetchOutcome::AuthRequired { connector_name, agent_name }) => {
-                        let message = format!(
-                            "{connector_name} in {agent_name} needs sign-in. Reconnect {connector_name} in {agent_name}, then click Refresh."
-                        );
-                        s.context_agent_notes.insert(
-                            item_id.clone(),
-                            AgentContextNote {
-                                kind: "auth-required",
-                                message,
-                                connector: Some(connector_name.clone()),
-                                agent: Some(agent_name.clone()),
-                            },
-                        );
-                        s.toast(format!("Sign in to {connector_name} in {agent_name}, then refresh"), cx);
-                    }
-                    Ok(t3::AgentFetchOutcome::ApprovalNeeded { agent_name }) => {
-                        let message = format!(
-                            "{agent_name} paused for permission to read this link. Reconnect T3 Code with Full access, then click Refresh."
-                        );
-                        s.context_agent_notes.insert(
-                            item_id.clone(),
-                            AgentContextNote {
-                                kind: "approval-needed",
-                                message,
-                                connector: None,
-                                agent: Some(agent_name.clone()),
-                            },
-                        );
-                        s.toast(format!("{agent_name} needs Full access in T3 Code to read links"), cx);
-                    }
-                    Ok(t3::AgentFetchOutcome::Failed { agent_name, reason }) => {
-                        let message = format!("{agent_name} couldn't read this link ({reason}). The link was kept.");
-                        s.context_agent_notes.insert(
-                            item_id.clone(),
-                            AgentContextNote {
-                                kind: "failed",
-                                message,
-                                connector: None,
-                                agent: Some(agent_name.clone()),
-                            },
-                        );
-                        s.toast(format!("Couldn't read link with {agent_name}"), cx);
-                    }
-                    Err(e) => {
-                        let message = format!("Couldn't read this link with your agent ({e}). The link was kept.");
-                        s.context_agent_notes.insert(
-                            item_id.clone(),
-                            AgentContextNote { kind: "failed", message, connector: None, agent: None },
-                        );
-                        s.toast(format!("Couldn't read link: {e}"), cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     pub(crate) fn mark_newly_added_context(&mut self, item_id: &str, scope: &ContextScope) {
@@ -2894,29 +1874,6 @@ impl CollabCore {
                 }
             }
         }
-    }
-
-    pub fn pick_context_file(&mut self, card_id: String, cx: &mut Context<Self>) {
-        self.context_menu = None;
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Add file context".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |s, cx| {
-                    if let Err(err) = s.add_context_file_from_path(&card_id, &path, cx) {
-                        s.toast(err, cx);
-                    }
-                });
-            }
-        })
-        .detach();
-        cx.notify();
     }
 
     pub fn add_context_file_from_path(&mut self, card_id: &str, src: &Path, cx: &mut Context<Self>) -> Result<String, String> {
@@ -2982,51 +1939,9 @@ impl CollabCore {
             }
             self.local_text_ids.remove(&id);
             self.local_text_previews.remove(&id);
-            self.agent_fetching_context.remove(&id);
-            if let Some(cancel) = self.agent_fetch_cancels.remove(&id) {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            self.context_agent_notes.remove(&id);
             self.context_fetch_errors.remove(&id);
             store::remove_context_text(&self.cfg.data_dir, &id);
             self.pending_send_context.retain(|(_, item_id)| item_id != &id);
-        }
-        cx.notify();
-    }
-
-    /// One-time transition of an existing board from "Not shared" to Direct or Stored.
-    pub fn set_board_sharing_mode(&mut self, mode: SharingMode, cx: &mut Context<Self>) {
-        if !matches!(mode, SharingMode::Direct | SharingMode::Stored) {
-            return;
-        }
-        if self.board.as_ref().map(|b| b.sharing_mode) != Some(SharingMode::None) {
-            return;
-        }
-        let direct_lookup = if mode == SharingMode::Direct {
-            match self.resolve_direct_lookup(self.upgrade_direct_lookup, cx) {
-                Ok(DirectLookup::Default) => None, // Omit for backward compatibility with pre-redeploy room service.
-                Ok(other) => Some(other),
-                Err(e) => return self.toast(e, cx),
-            }
-        } else {
-            None
-        };
-        if mode == SharingMode::Stored {
-            if let Some(r) = self.room.as_mut() {
-                if r.sharing_key.is_none() {
-                    r.sharing_key = Some(sharing::generate_board_key());
-                    let mut rooms: Rooms = store::read_rooms(&self.cfg.data_dir);
-                    if let Some(saved) = rooms.rooms.iter_mut().find(|x| x.id == r.id) {
-                        saved.sharing_key = r.sharing_key.clone();
-                    }
-                    self.saved_rooms = rooms.rooms.clone();
-                    let _ = store::write(&self.cfg.data_dir, "rooms.json", &rooms);
-                }
-            }
-        }
-        if self.send(Op::BoardSharing { mode, direct_lookup }, cx) {
-            self.board_sharing_picker = None;
-            self.toast(format!("Content sharing set to {}", mode.label()), cx);
         }
         cx.notify();
     }
@@ -3039,10 +1954,6 @@ impl CollabCore {
             ContextItem::File { id, .. } => self.local_files.contains_key(id),
             ContextItem::Link { id, via, .. } => ContextVia::has_text(*via) && self.local_text_ids.contains(id),
         }
-    }
-
-    pub fn sharing_banner_note(&self) -> Option<String> {
-        self.transport.as_ref().and_then(|t| t.unavailable_reason("", true))
     }
 
     pub fn context_fetch_state(&self, item: &ContextItem) -> FetchAvailability {
@@ -3395,10 +2306,10 @@ impl CollabCore {
             return self.toast("Only the person building this thread can pull it in", cx);
         }
         let Some(t3_ref) = card.t3.clone() else {
-            return self.toast("This card has no T3 Code thread yet. Launch or attach one, then pull.", cx);
+            return self.toast("This thread is not started yet. Start it, then pull.", cx);
         };
         if !self.can_send_to_agent() {
-            return self.toast("Connect T3 Code first", cx);
+            return self.toast("The coding engine is still starting", cx);
         }
         if !self.pulling.insert(id.clone()) {
             return;
@@ -3455,13 +2366,13 @@ impl CollabCore {
             return self.toast("Only the person building this thread can resend the spec", cx);
         }
         if !self.can_send_to_agent() {
-            return self.toast("Connect T3 Code first", cx);
+            return self.toast("The coding engine is still starting", cx);
         }
         let key = format!("spec:{card_id}");
         if !self.pulling.insert(key.clone()) {
             return;
         }
-        let message = format!("Shared spec changed to v{} (every branch follows it):\n{}", spec.version, spec.text.trim());
+        let message = format!("Shared spec changed to v{} (every thread follows it):\n{}", spec.version, spec.text.trim());
         self.last_pull_message = Some(message.clone());
         cx.notify();
         let t3 = self.t3.clone();
@@ -3550,9 +2461,14 @@ impl CollabCore {
         }
     }
 
+    /// The board's project in the coding engine on this machine.
+    pub fn board_project_id(&self) -> Option<String> {
+        if self.run.cli.is_some() { self.chosen_project().map(|p| p.id) } else { self.board.as_ref()?.project.as_ref().map(|p| p.id.clone()) }
+    }
+
     /// My T3 Code threads that fit the board's project (all when the board has none).
     pub fn attachable_threads(&self) -> Vec<MyThread> {
-        let project = self.board.as_ref().and_then(|b| b.project.as_ref()).map(|p| p.id.clone());
+        let project = self.board_project_id();
         self.threads.iter().filter(|t| project.is_none() || t.project_id == project).cloned().collect()
     }
 
@@ -3583,10 +2499,10 @@ impl CollabCore {
     }
 
     /// Accepting an ask opens its thread.
-    pub fn resolve_ask(&mut self, id: String, how: AskOutcome, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn resolve_ask(&mut self, id: String, how: AskOutcome, cx: &mut Context<Self>) {
         let Some(card) = self.board.as_ref().and_then(|b| b.asks.get(&id)).map(|a| a.card_id.clone()) else { return };
         if self.send(Op::AskResolve { id, as_: how }, cx) && how == AskOutcome::Accepted && self.selected.as_ref() != Some(&card) {
-            self.select(Some(card), Some(window), cx);
+            self.show_card(card, cx);
         }
         cx.notify();
     }
@@ -3602,16 +2518,24 @@ impl CollabCore {
             return;
         }
         let t3 = T3Ref { environment_id: thread.environment_id, thread_id: thread.thread_id, spec_version: None };
+        self.nav.attaching = false;
         self.patch(&card.id, json!({ "t3": t3, "updatedAt": t3::now_iso() }), cx);
         let _ = self.poll_wake.unbounded_send(());
     }
 
-    pub fn launch(&mut self, cx: &mut Context<Self>) {
-        let Some(card) = self.selected.clone().and_then(|id| self.card(&id)) else { return };
-        let (Some(project), Some(model)) = (self.chosen_project(), self.chosen_model()) else { return };
+    /// Starts the card's thread. A board with no code folder on this machine asks for it once, then goes on.
+    pub fn launch_card(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(card) = self.card(&id) else { return };
         if !self.drives(&card) || card.t3.is_some() || self.busy {
             return;
         }
+        let Some((model, options)) = self.launch_model(&card) else {
+            return self.toast(if self.connection.connected() { "No coding agent is ready. Sign in to Claude Code or Codex on this Mac." } else { "The coding engine is still starting" }, cx);
+        };
+        let Some(project) = self.chosen_project() else {
+            self.run.launch_next = Some(id);
+            return self.choose_project_folder(cx);
+        };
         let message = self
             .board
             .as_ref()
@@ -3623,7 +2547,7 @@ impl CollabCore {
         cx.notify();
         let t3 = self.t3.clone();
         let task = cx.background_executor().spawn(async move {
-            t3::launch(&t3, &card.id, &project.id, &card.title, &message, &model).map(|r| (card.id, r))
+            t3::launch(&t3, &card.id, &project.id, &card.title, &message, &model, options.as_ref()).map(|r| (card.id, r))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -3645,6 +2569,10 @@ impl CollabCore {
     }
 
     pub fn chosen_project(&self) -> Option<Project> {
+        if self.run.cli.is_some() {
+            let id = self.run.projects.get(&self.room.as_ref()?.id)?;
+            return self.projects.iter().find(|p| &p.id == id).cloned();
+        }
         if let Some(p) = self.board.as_ref().and_then(|b| b.project.as_ref()) {
             return Some(self.projects.iter().find(|x| x.id == p.id).cloned().unwrap_or(Project { id: p.id.clone(), name: p.title.clone() }));
         }
@@ -3653,8 +2581,17 @@ impl CollabCore {
     }
 
     pub fn chosen_model(&self) -> Option<Model> {
-        let picked = self.model.as_ref().filter(|m| self.models.contains(m));
-        picked.or(self.models.first()).cloned()
+        let card = self.selected.as_ref().and_then(|id| self.card(id));
+        self.picked_model().or_else(|| card.and_then(|c| Some(self.launch_model(&c)?.0))).or_else(|| self.models.first().cloned())
+    }
+
+    pub fn picked_model(&self) -> Option<Model> {
+        self.model.clone().filter(|m| self.models.contains(m))
+    }
+
+    /// The model a card starts on: the person's pick, else Auto (engine.rs).
+    fn launch_model(&self, card: &ThreadCard) -> Option<(Model, Option<Value>)> {
+        self.picked_model().map(|m| (m, None)).or_else(|| crate::engine::auto_model(card, self.board.as_ref()?, &self.models))
     }
 
     pub(crate) fn open_external(&mut self, url: &str, cx: &mut Context<Self>) {
@@ -3678,72 +2615,17 @@ impl CollabCore {
         self.open_external(&link, cx);
     }
 
-    /// The T3 Code web page for the selected card, when it is my card with a thread: that card's panel embeds it.
-    /// Teammates' threads live on their machines, so their cards keep the summary panel.
-    pub fn thread_page(&self) -> Option<String> {
-        let card = self.selected.as_ref().and_then(|id| self.card(id)).filter(|c| c.owner_id == self.my_id())?;
+    /// The web page of a card's thread, when I build it: it fills the window. Teammates' threads live on their machines.
+    pub fn thread_page(&self, card_id: &str) -> Option<String> {
+        let card = self.card(card_id).filter(|c| self.drives(c) && self.is_engine_thread(c))?;
         let t3 = card.t3?;
-        Some(format!("{}/{}/{}", self.cfg.t3_origin, t3.environment_id, t3.thread_id))
-    }
-
-    /// The side panel takes the right of the window, so bring a newly selected card into the canvas left of it
-    /// (the web client's setCenter on selection). A card already fully in view stays where it is.
-    pub fn center_on_selected(&mut self, canvas: Size<Pixels>) {
-        let Some(card) = self.selected.clone().and_then(|id| self.card(&id)) else { return };
-        self.center_selected = false;
-        let height = self.geometry.borrow().cards.get(&card.id).map_or(CARD_H, |b| f32::from(b.size.height) / self.zoom);
-        let (left, top) = (card.x as f32 * self.zoom + self.pan.x, card.y as f32 * self.zoom + self.pan.y);
-        let (w, h) = (f32::from(canvas.width), f32::from(canvas.height));
-        if left >= 0. && top >= 0. && left + CARD_W * self.zoom <= w && top + height * self.zoom <= h {
-            return;
-        }
-        self.pan = point(
-            w / 2. - (card.x as f32 + CARD_W / 2.) * self.zoom,
-            h / 2. - (card.y as f32 + height / 2.) * self.zoom,
-        );
-    }
-
-    /// Frames the tree when a board first shows on the Map: top row near the top, centred, zoomed out to fit above the
-    /// New thread button. The first pass guesses card heights; the second uses the painted ones, so it returns true while
-    /// another frame is wanted. A hand pan or zoom stops it; resizing the window frames it again until then.
-    pub fn fit_if_needed(&mut self, window: Size<Pixels>, canvas: Bounds<Pixels>) -> bool {
-        if self.hand_moved || self.board.is_none() || canvas.size.width <= px(0.) {
-            return false;
-        }
-        if self.fit_window != window {
-            self.fit_window = window;
-            self.fit_passes = 0;
-        }
-        if self.fit_passes >= 2 {
-            return false;
-        }
-        let cards = self.threads_on_board();
-        let (w, h) = (f32::from(canvas.size.width), f32::from(canvas.size.height));
-        if cards.is_empty() {
-            self.fit_passes = 2;
-            (self.zoom, self.pan) = (1., point(0., 0.));
-            return false;
-        }
-        let geometry = self.geometry.clone();
-        let g = geometry.borrow();
-        let painted_at = if g.zoom > 0. { g.zoom } else { self.zoom };
-        let heights: Vec<Option<f32>> = cards.iter().map(|c| g.cards.get(&c.id).map(|b| f32::from(b.size.height) / painted_at)).collect();
-        self.fit_passes = if heights.iter().all(Option::is_some) { 2 } else { self.fit_passes + 1 };
-        let min_x = cards.iter().map(|c| c.x).fold(f64::MAX, f64::min) as f32;
-        let min_y = cards.iter().map(|c| c.y).fold(f64::MAX, f64::min) as f32;
-        let max_x = cards.iter().map(|c| c.x).fold(f64::MIN, f64::max) as f32 + CARD_W;
-        let max_y = cards.iter().zip(&heights).map(|(c, h)| c.y as f32 + h.unwrap_or(CARD_H)).fold(f32::MIN, f32::max);
-        let (bw, bh) = (max_x - min_x, max_y - min_y);
-        let zoom = ((w - 2. * FIT_SIDE) / bw).min((h - FIT_TOP - FIT_BOTTOM) / bh).clamp(0.2, 1.);
-        self.zoom = zoom;
-        self.pan = point(w / 2. - (min_x + bw / 2.) * zoom, FIT_TOP - min_y * zoom);
-        self.fit_passes < 2
+        Some(format!("{}/{}/{}", self.t3.origin(), t3.environment_id, t3.thread_id))
     }
 
     /// What the automation hook reports: the state the screens are rendered from.
     #[cfg(feature = "automation")]
     pub fn automation_state(&self, cx: &App) -> Value {
-        let canvas = self.geometry.borrow().canvas;
+        let canvas = self.tree.canvas.get();
         let screen = if self.me.is_none() {
             "name"
         } else if self.room.is_none() {
@@ -3765,10 +2647,9 @@ impl CollabCore {
                     "assignee": c.assignee_id.as_deref().and_then(name_of), "driver": name_of(c.driver()),
                     "spec": c.spec.as_ref().map(|s| json!({ "text": s.text, "version": s.version })),
                     "summary": c.closed.as_ref().and_then(|x| x.summary.clone()),
-                    "rollup": self.rollup_line(&c.id),
                     "collisions": self.collisions_for(&c.id).into_iter().map(|(t, f)| json!({ "with": t, "files": f })).collect::<Vec<_>>(),
                     "notices": self.inbox_of(&c.id).iter().map(|n| json!({ "id": n.id, "kind": n.kind, "text": n.text, "state": n.state, "source": self.board.as_ref().map(|b| crate::proposals::notice_source(b, n)) })).collect::<Vec<_>>(),
-                    "newNotices": self.new_notices(&c.id),
+                    "newNotices": self.inbox_of(&c.id).iter().filter(|n| n.state == NoticeState::New).count(),
                     "mustReview": self.must_review(&c.id),
                     "specSent": c.t3.as_ref().and_then(|t| t.spec_version),
                     "specBehind": self.spec_behind(c).map(|s| s.version),
@@ -3818,13 +2699,6 @@ impl CollabCore {
                         "fetchState": fetch_state, "fetchReason": fetch_reason, "fetchError": fetch_error,
                         "hasLocalText": store::read_context_text(&self.cfg.data_dir, id).is_some(),
                         "localTextPreview": self.local_text_previews.get(id),
-                        "agentFetching": self.agent_fetching_context.contains_key(id),
-                        "agentNote": self.context_agent_notes.get(id).map(|n| json!({
-                            "kind": n.kind,
-                            "message": n.message,
-                            "connector": n.connector,
-                            "agent": n.agent,
-                        })),
                         "addedBy": name_of(added_by), "at": at, "freshness": self.freshness(c).word(),
                         "scope": if matches!(scope, ContextScope::Board) { "board" } else { "thread" },
                         "cardId": c.thread_card_id(),
@@ -3850,32 +2724,14 @@ impl CollabCore {
                     "handle": m.handle,
                     "verified": m.verified.unwrap_or(false),
                     "presence": self.presence(&m.id).short(),
-                    "threads": self.threads_of(&m.id).iter().map(|c| json!({ "title": c.title, "status": crate::ui::status_word(status_of(c), c.owner_id == self.my_id()) })).collect::<Vec<_>>(),
                 })
             })
             .collect();
-        let connected_sources: Vec<&str> = crate::context_adapter::MENU_SOURCES
+        let connected_sources: Vec<&str> = crate::context_adapter::ALL_SOURCES
             .iter()
             .filter(|s| self.is_source_connected(**s))
             .map(|s| adapter_for(*s).key())
             .collect();
-        let context_form = self.context_form.as_ref().map(|f| {
-            json!({
-                "source": f.source,
-                "fallbackReason": f.fallback_reason,
-                "resolving": f.resolving,
-                "willAgentFetch": self.agent_hint_for_form(f).is_some(),
-            })
-        });
-        let context_picker = self.context_picker.as_ref().map(|p| {
-            json!({
-                "source": p.source,
-                "loading": p.loading,
-                "picking": p.picking,
-                "error": p.error,
-                "hits": p.hits.iter().map(|h| json!({"id": h.id, "title": h.title, "url": h.url, "docKind": h.doc_kind})).collect::<Vec<_>>(),
-            })
-        });
         let source_connect = self.source_connect.as_ref().map(|sc| {
             json!({
                 "source": sc.source,
@@ -3888,50 +2744,42 @@ impl CollabCore {
             "t3": match &self.connection {
                 Connection::Checking => "checking".to_string(),
                 Connection::Disconnected => "needs-auth".into(),
+                #[cfg(feature = "automation")]
                 Connection::NeedsLink { .. } => "needs-link".into(),
+                #[cfg(feature = "automation")]
                 Connection::Pairing => "pairing".into(),
+                #[cfg(feature = "automation")]
                 Connection::AwaitingApproval => "awaiting-approval".into(),
                 Connection::Connected { can_launch: true } => "connected".into(),
                 Connection::Connected { can_launch: false } => "connected-read-only".into(),
                 Connection::Failed { reason } => format!("failed: {reason}"),
             },
             "online": self.online.iter().filter_map(|id| name_of(id)).collect::<Vec<_>>(),
-            "cards": cards, "selected": self.selected, "dialog": self.dialog.is_some(), "copied": self.copied,
+            "cards": cards, "selected": self.selected, "openThread": self.open_thread, "drawer": self.nav.drawer.as_ref().map(|d| format!("{d:?}")), "copied": self.copied,
             "toast": self.toast.as_ref().map(|t| t.0.clone()), "shareLink": self.share_link(), "lastOpenUrl": self.last_open_url,
             "clipboard": if std::env::var_os("COLLABCORE_NO_CLIPBOARD").is_some() { self.last_copied.clone() } else { cx.read_from_clipboard().and_then(|c| c.text()) }, "threads": self.threads.len(), "models": self.models.len(),
-            "projects": self.projects.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), "zoom": self.zoom, "pan": [self.pan.x, self.pan.y],
+            "projects": self.projects.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), "zoom": self.tree.zoom, "pan": [self.tree.pan.x, self.tree.pan.y],
             "canvas": [f32::from(canvas.origin.x), f32::from(canvas.origin.y), f32::from(canvas.size.width), f32::from(canvas.size.height)],
-            "connectError": match &self.connection { Connection::NeedsLink { error } => error.clone(), _ => None },
+            "engine": self.engine_json(),
             "webview": self.thread_view.as_ref().map(|v| v.state()),
             "modelKeys": self.models.iter().map(|m| format!("{}/{}", m.instance_id, m.model)).collect::<Vec<_>>(),
             "chosenProject": self.chosen_project().map(|p| p.name), "chosenModel": self.chosen_model().map(|m| format!("{}/{}", m.instance_id, m.model)),
-            "view": match self.view { BoardView::ForYou => "for-you", BoardView::Map => "map", BoardView::Lanes => "lanes", BoardView::Context => "context", BoardView::Decisions => "decisions", BoardView::Screens => "screens", BoardView::Questions => "questions" },
+            "view": match self.view { BoardView::Map => "map", BoardView::Screens => "screens" },
+            "tree": self.tree_json(), "inbox": self.inbox_json(),
             "contexts": contexts,
-            "contextMenu": self.context_menu.is_some(),
             "lastLaunchMessage": self.last_launch_message,
             "hereNow": self.here_now(),
-            "headline": crate::ui::headline(self.needs_you_count()),
-            "forYou": self.for_you().iter().map(|(g, rows)| json!({
-                "group": g.name(),
-                "rows": rows.iter().map(|r| json!({
-                    "title": r.card.title, "reason": r.reason, "ask": r.ask.as_ref().map(|a| a.id.clone()),
-                    "action": r.ask.as_ref().map_or(r.act.label(), |a| self.ask_answers(a).0),
-                })).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
             "asks": self.board.iter().flat_map(|b| b.asks.values()).map(|a| json!({
                 "id": a.id, "card": self.card(&a.card_id).map(|c| c.title), "from": name_of(&a.from), "to": a.to.as_deref().and_then(name_of),
                 "note": a.note, "line": self.ask_line(a),
             })).collect::<Vec<_>>(),
             "history": self.board.iter().flat_map(|b| b.history.iter()).map(|e| json!({
-                "card": self.card(&e.card_id).map(|c| c.title), "by": name_of(&e.by), "line": self.history_line(e, false),
+                "card": self.card(&e.card_id).map(|c| c.title), "by": name_of(&e.by), "line": self.history_line(e),
             })).collect::<Vec<_>>(),
-            "today": self.today().iter().map(|e| self.history_line(e, true)).collect::<Vec<_>>(),
             "asking": self.asking,
             "people": people,
         });
         if let Some(obj) = state.as_object_mut() {
-            obj.insert("contextForm".into(), json!(context_form));
-            obj.insert("contextPicker".into(), json!(context_picker));
             obj.insert("sourceConnect".into(), json!(source_connect));
             obj.insert("connectedSources".into(), json!(connected_sources));
             obj.insert("t3McpServers".into(), json!(t3_mcp_servers));
@@ -3955,6 +2803,8 @@ impl CollabCore {
                     None => self.projects.iter().map(|p| p.name.clone()).collect(),
                 }),
             );
+            #[cfg(feature = "automation")]
+            obj.insert("connectError".into(), json!(match &self.connection { Connection::NeedsLink { error } => error.clone(), _ => None }));
             obj.insert("attachThreads".into(), json!(self.attachable_threads().len()));
             // Thread counts per T3 Code project name: all of my threads, and the ones Attach offers.
             let per_project = |threads: &[MyThread]| {
@@ -3974,7 +2824,6 @@ impl CollabCore {
             obj.insert("directLookup".into(), json!(self.board.as_ref().and_then(|b| b.direct_lookup.clone())));
             obj.insert("hasSharingKey".into(), json!(self.room.as_ref().is_some_and(|r| r.sharing_key.is_some())));
             obj.insert("createSharingMode".into(), json!(self.create_sharing_mode.as_str()));
-            obj.insert("boardSharingPicker".into(), json!(self.board_sharing_picker.map(|m| m.as_str())));
             obj.insert("roomError".into(), json!(self.room_error));
             obj.insert("memberRefused".into(), json!(self.member_refused));
             obj.insert("updateRequired".into(), json!(self.update_required));
@@ -4012,10 +2861,6 @@ impl CollabCore {
             obj.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
             obj.insert("paste".into(), self.paste_state());
             obj.insert("skill".into(), self.skill_state());
-            obj.insert(
-                "sourceGroups".into(),
-                self.source_groups().iter().map(|(g, rows)| json!({ "group": g, "ids": rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>() })).collect(),
-            );
             obj.insert("import".into(), self.import_state(cx));
             obj.insert(
                 "lastDirectTransfer".into(),
@@ -4077,7 +2922,7 @@ pub fn launch_message(
         parent = p.parent_id.clone();
     }
     if let Some(spec) = root_spec(board, card).filter(|s| !s.text.trim().is_empty()) {
-        lines.push(format!("Shared spec v{} (every branch follows it):\n{}", spec.version, spec.text.trim()));
+        lines.push(format!("Shared spec v{} (every thread follows it):\n{}", spec.version, spec.text.trim()));
     }
     lines.extend(copies.into_iter().flat_map(|c| c.launch_lines(&card.id, t3_mcp_servers)));
     lines.extend(crate::maps::launch_lines(board, &card.id));
@@ -4109,15 +2954,6 @@ pub fn notice_label(kind: NoticeKind) -> &'static str {
     }
 }
 
-/// The pairing code from a link T3 Code made (`…/pair#token=CODE`), or the code on its own.
-fn pairing_code(text: &str) -> Option<String> {
-    let code = match text.split_once("token=") {
-        Some((_, rest)) => rest.split(['&', '#']).next().unwrap_or_default(),
-        None => text,
-    };
-    (!code.is_empty() && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then(|| code.to_string())
-}
-
 impl Drop for CollabCore {
     fn drop(&mut self) {
         self.watch_stop.store(true, Ordering::Relaxed);
@@ -4125,7 +2961,7 @@ impl Drop for CollabCore {
 }
 
 /// Waits up to 5 s for a JavaScript result from the web view.
-async fn answer(pending: Pending, cx: &mut AsyncApp) -> Option<String> {
+pub async fn answer(pending: Pending, cx: &mut AsyncApp) -> Option<String> {
     for _ in 0..1000 {
         if let Some(text) = pending.lock().unwrap().take() {
             return Some(text);

@@ -15,7 +15,7 @@ use std::rc::Rc;
 const MAX_ENDPOINTS: usize = 100;
 const MAX_ENDPOINT: usize = 160;
 /// Space kept around the frame image when it is fitted to the canvas.
-const FIT_MARGIN: f32 = 48.;
+const FIT_MARGIN: f32 = 72.;
 
 pub enum ScreenGesture {
     Pan { last: Point<Pixels>, moved: bool },
@@ -76,7 +76,6 @@ pub struct ScreenFrame {
     pub title: String,
     pub url: String,
     pub summary: String,
-    pub contracts: Vec<String>,
     pub hash: Option<String>,
     pub removed: bool,
     pub map_title: String,
@@ -111,6 +110,11 @@ pub fn status_color(s: Option<Status>) -> u32 {
         Some(Status::Done) => 0x5fcc72,
         Some(Status::Dropped) => 0xe86a66,
     }
+}
+
+/// True for a region that covers the whole frame: a thread builds all of it.
+pub fn whole(r: &Region) -> bool {
+    r.x <= 0.01 && r.y <= 0.01 && r.w >= 0.98 && r.h >= 0.98
 }
 
 pub fn png_dims(path: &Path) -> Option<(u32, u32)> {
@@ -172,7 +176,6 @@ impl CollabCore {
                     title: i.title.clone(),
                     url: i.url.clone(),
                     summary: i.summary.clone(),
-                    contracts: i.contracts.clone(),
                     hash: i.hash.clone(),
                     removed: false,
                     map_title: m.title.clone(),
@@ -191,7 +194,6 @@ impl CollabCore {
                     title: titles.get(&key).cloned().unwrap_or_else(|| format!("Frame {}", r.frame_id)),
                     url: String::new(),
                     summary: String::new(),
-                    contracts: vec![],
                     hash: None,
                     removed: true,
                     map_title: b.maps.get(&r.map_id).map(|m| m.title.clone()).unwrap_or_default(),
@@ -295,7 +297,7 @@ impl CollabCore {
         let status = card.as_ref().map(status_of);
         let word = match (&card, status) {
             (Some(c), Some(s)) => crate::ui::status_word(s, c.driver() == self.my_id()),
-            _ => "No branch",
+            _ => "No thread",
         };
         RegionView {
             region: r.clone(),
@@ -488,11 +490,11 @@ impl CollabCore {
         self.inputs.region_endpoint.update(cx, |s, cx| s.set_value("", window, cx));
     }
 
-    /// Selects the region and its branch card (which opens the panel; my own branch shows its thread).
+    /// Selects the region and its thread, and opens the region's editor.
     pub fn click_region(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = self.board.as_ref().and_then(|b| b.regions.get(&id)).cloned() else { return };
         if let Some(card) = r.card_id.clone().filter(|c| self.card(c).is_some()) {
-            self.select(Some(card), Some(window), cx);
+            self.select(Some(card), cx);
         }
         self.open_region_editor(id, window, cx);
         cx.notify();
@@ -571,7 +573,7 @@ impl CollabCore {
         let Some(mut r) = self.board.as_ref().and_then(|b| b.regions.get(&d.id)).cloned() else { return };
         let old_card = r.card_id.clone();
         if !self.may_edit_region(old_card.as_deref()) || !self.may_edit_region(d.card_id.as_deref()) {
-            return self.toast("Only the board owner or the root card's creator can change regions", cx);
+            return self.toast("Only the board owner or the main thread's creator can change regions", cx);
         }
         let label = cut(&self.inputs.region_label.read(cx).value(), 200);
         if !label.is_empty() {
@@ -596,7 +598,7 @@ impl CollabCore {
     fn link_region_scope(&mut self, card_id: &str, r: &Region, cx: &mut Context<Self>) {
         let Some(card) = self.card(card_id) else { return };
         if !self.can_plan(&card) {
-            return self.toast("Ask the branch's creator to add this region to its scope", cx);
+            return self.toast("Ask the thread's creator to add this region", cx);
         }
         let mut scope = card.scope.clone();
         if !scope.regions.contains(&r.id) {
@@ -624,12 +626,59 @@ impl CollabCore {
         self.patch(card_id, json!({ "scope": scope, "updatedAt": t3::now_iso() }), cx);
     }
 
-    /// Adds the region's endpoints to its branch's scope.
+    /// A thread works on this screen: a region that covers the whole frame links them, and the frame and its endpoints
+    /// go into the thread's scope.
+    pub fn link_frame(&mut self, map: &str, frame: &str, card_id: &str, cx: &mut Context<Self>) {
+        let (Some(b), Some(card)) = (self.board.as_ref(), self.card(card_id)) else { return };
+        let here: Vec<&Region> = b.regions.values().filter(|r| r.map_id == map && r.frame_id == frame).collect();
+        if here.iter().any(|r| r.card_id.as_deref() == Some(card_id)) {
+            return self.toast("This thread already works on that screen", cx);
+        }
+        if !self.can_plan(&card) {
+            return self.toast(format!("Only {} can change what this thread covers", self.name_of(&card.owner_id)), cx);
+        }
+        let endpoints: Vec<String> = crate::tree::frame_endpoints(b, map, frame).into_iter().take(MAX_ENDPOINTS).collect();
+        let title = b.maps.get(map).and_then(|m| m.items.get(frame)).map_or("Screen".to_string(), |i| cut(&i.title, 200));
+        let region = here.into_iter().find(|r| r.card_id.is_none() && whole(r)).cloned().unwrap_or(Region {
+            id: uuid::Uuid::new_v4().to_string(),
+            map_id: map.into(),
+            frame_id: frame.into(),
+            x: 0.,
+            y: 0.,
+            w: 1.,
+            h: 1.,
+            label: title,
+            card_id: None,
+            endpoints: vec![],
+            by: String::new(),
+        });
+        let mut scope = card.scope.clone();
+        let source = format!("{map}/{frame}");
+        if !scope.sources.iter().any(|s| s == map || *s == source) {
+            scope.sources.push(source);
+        }
+        for e in &endpoints {
+            if !scope.endpoints.contains(e) && scope.endpoints.len() < MAX_ENDPOINTS {
+                scope.endpoints.push(e.clone());
+            }
+        }
+        // The room lets only the board owner and the main thread's creator change regions. The scope alone still puts
+        // this thread under its screen.
+        if self.may_edit_region(Some(card_id)) {
+            scope.regions.push(region.id.clone());
+            self.put_region(Region { card_id: Some(card_id.into()), endpoints, by: self.my_id().into(), ..region }, cx);
+        }
+        if scope != card.scope {
+            self.patch_now(card_id, json!({ "scope": scope, "updatedAt": t3::now_iso() }), cx);
+        }
+    }
+
+    /// Adds the region's endpoints to its thread's scope.
     pub fn region_endpoints_to_scope(&mut self, cx: &mut Context<Self>) {
         let Some(r) = self.screens.region.clone().and_then(|id| self.board.as_ref().and_then(|b| b.regions.get(&id)).cloned()) else { return };
         let Some(card) = r.card_id.as_deref().and_then(|id| self.card(id)) else { return };
         if !self.can_plan(&card) {
-            return self.toast("Only the branch's creator or the board owner can change its scope", cx);
+            return self.toast("Only the thread's creator or the board owner can change what it covers", cx);
         }
         let mut scope = card.scope.clone();
         for e in &r.endpoints {
@@ -638,7 +687,7 @@ impl CollabCore {
             }
         }
         self.patch(&card.id, json!({ "scope": scope, "updatedAt": t3::now_iso() }), cx);
-        self.toast("Endpoints added to the branch scope", cx);
+        self.toast("The thread has these APIs now", cx);
     }
 
     pub fn delete_region(&mut self, cx: &mut Context<Self>) {
@@ -849,7 +898,7 @@ impl CollabCore {
                 let png = self.frame_png(f);
                 json!({
                     "mapId": f.map_id, "id": f.id, "title": f.title, "removed": f.removed, "summary": f.summary,
-                    "contracts": f.contracts, "hash": f.hash, "hasImage": png.is_some(),
+                    "hash": f.hash, "hasImage": png.is_some(),
                     "imageSha": png.and_then(|p| std::fs::read(p).ok()).map(|b| store::sha256_hex(&b)),
                 })
             }).collect::<Vec<_>>(),

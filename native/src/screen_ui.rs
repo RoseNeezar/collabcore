@@ -1,12 +1,14 @@
-// The Screens view: a frame list, the frame image as a canvas with regions on it, and the region editor.
+// A screen at full size: the frame image as a canvas with regions on it, the panel beside it, and the region editor.
 use crate::app::CollabCore;
-use crate::screens::{RegionView, ScreenFrame, ScreenGesture};
-use crate::ui::{GROUND, Kind, LINE, MUTED, PANEL, RAISED, TEXT, WARN, button, c, chip, glyph, h_label, shape_of, text_input};
+use crate::board::{Region, status_of};
+use crate::screens::{RegionView, ScreenFrame, ScreenGesture, whole};
+use crate::tree;
+use crate::ui::{GROUND, Kind, LINE, MUTED, PANEL, RAISED, TEXT, WARN, avatar, button, c, chip, glyph, h_label, mono, shape_of, status_line, text_input};
 use gpui_kit::TestSupportExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-const LIST_W: f32 = 264.;
+const SIDE_W: f32 = 300.;
 const INK: u32 = 0x14161b;
 
 fn tint(color: u32, alpha: u8) -> Rgba {
@@ -14,130 +16,91 @@ fn tint(color: u32, alpha: u8) -> Rgba {
 }
 
 impl CollabCore {
-    pub fn render_screens(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// A screen at full size: its image with the parts on it, and beside it the threads, APIs and questions.
+    pub(crate) fn render_screen(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_frame_images(cx);
-        let frames = self.screen_frames();
-        let current = self.current_frame();
-        let left = div()
-            .id("screen-side")
-            .w(px(LIST_W))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .p(px(12.))
-            .border_r_1()
-            .border_color(c(LINE))
-            .overflow_y_scroll()
-            .children(self.render_region_editor(cx))
-            .child(self.render_frame_list(&frames, current.as_ref(), cx))
-            .test_support();
-        let main = div().flex_1().min_w_0().h_full().flex().flex_col().child(self.render_screen_head(current.as_ref(), cx)).child(self.render_screen_canvas(current.as_ref(), cx));
+        let frame = self.current_frame();
         div()
             .id("screens")
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
-            .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                for p in paths.paths() {
-                    if let Err(e) = s.add_screen_image(p.clone(), None, cx) {
-                        s.toast(e, cx);
-                    }
-                }
-            }))
-            .child(left)
-            .child(main)
+            .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| s.drop_files(paths.paths(), None, cx)))
+            .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(self.render_screen_canvas(frame.as_ref(), cx)))
+            .children(frame.map(|f| self.render_screen_side(&f, cx)))
             .test_support()
             .into_any_element()
     }
 
-    fn render_frame_list(&self, frames: &[ScreenFrame], current: Option<&ScreenFrame>, cx: &mut Context<Self>) -> AnyElement {
-        let board = self.board.as_ref();
-        let mut col = div().id("screen-frames").flex().flex_col().gap(px(2.)).child(h_label(format!("Screens · {}", frames.len())).px(px(6.)).pb(px(4.)));
-        if frames.is_empty() {
-            col = col.child(div().px(px(6.)).text_size(px(12.)).text_color(c(MUTED)).child("No screens yet. Add a Figma map in Context, or add a screen image."));
+    fn render_screen_side(&self, f: &ScreenFrame, cx: &mut Context<Self>) -> AnyElement {
+        let col = div()
+            .id("screen-side")
+            .w(px(SIDE_W))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .p(px(16.))
+            .bg(c(PANEL))
+            .border_l_1()
+            .border_color(c(LINE))
+            .overflow_y_scroll();
+        if let Some(editor) = self.render_region_editor(cx) {
+            return col.child(editor).test_support().into_any_element();
         }
-        for f in frames {
-            let on = current.is_some_and(|x| x.key() == f.key());
-            let n = board.map_or(0, |b| b.regions.values().filter(|r| r.map_id == f.map_id && r.frame_id == f.id).count());
-            let png = self.frame_png(f);
-            let thumb = match png {
-                Some(p) => div().w(px(34.)).h(px(48.)).flex_none().rounded(px(4.)).overflow_hidden().bg(c(RAISED)).child(img(p).size_full().object_fit(ObjectFit::Contain)),
-                None => div().w(px(34.)).h(px(48.)).flex_none().rounded(px(4.)).border_1().border_color(c(LINE)).bg(c(RAISED)),
-            };
-            let sub = if f.removed {
-                "Frame removed".to_string()
-            } else if n > 0 {
-                format!("{n} region{}", if n == 1 { "" } else { "s" })
-            } else {
-                f.map_title.clone()
-            };
-            let (m, i) = (f.map_id.clone(), f.id.clone());
-            col = col.child(
+        let Some(b) = self.board.as_ref() else { return col.into_any_element() };
+        let group = |label: &'static str| div().flex().flex_col().gap(px(8.)).child(h_label(label));
+        let threads = tree::frame_threads(b, &f.map_id, &f.id);
+        let (map, id) = (f.map_id.clone(), f.id.clone());
+        let threads = if threads.is_empty() {
+            let start = button("screen-start", "Start", Kind::Primary, false, cx.listener(move |s, _, _, cx| s.start_frame(&map, &id, cx)));
+            group("Thread").child(div().text_color(c(MUTED)).child("Nobody builds this screen yet.")).when(!f.removed, |d| d.child(div().flex().child(start)))
+        } else {
+            group(if threads.len() == 1 { "Thread" } else { "Threads" }).children(threads.into_iter().map(|card| {
+                let id = card.id.clone();
                 div()
-                    .id(SharedString::from(format!("screen-frame-{}-{}", f.map_id, f.id)))
+                    .id(SharedString::from(format!("screen-thread-{}", card.id)))
                     .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .p(px(6.))
-                    .rounded(px(7.))
+                    .items_start()
+                    .gap(px(9.))
+                    .p(px(10.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(c(LINE))
                     .cursor_pointer()
-                    .when(on, |d| d.bg(c(RAISED)))
                     .hover(|s| s.bg(c(RAISED)))
-                    .on_click(cx.listener(move |s, _, _, cx| s.pick_frame(m.clone(), i.clone(), cx)))
-                    .child(thumb)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).truncate().child(f.title.clone()))
-                            .child(div().text_size(px(11.5)).text_color(c(if f.removed { WARN } else { MUTED })).truncate().child(sub)),
-                    )
-                    .test_support(),
-            );
-        }
-        col.into_any_element()
-    }
-
-    fn render_screen_head(&self, f: Option<&ScreenFrame>, cx: &mut Context<Self>) -> AnyElement {
-        let mut head = div().flex().flex_col().gap(px(6.)).px(px(16.)).py(px(10.)).border_b_1().border_color(c(LINE));
-        let row = div().flex().items_center().gap(px(10.));
-        let mut title = div().flex().flex_col().gap(px(2.)).min_w_0();
-        if let Some(f) = f {
-            title = title.child(div().id("screen-title").text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).truncate().child(f.title.clone()).test_support());
-            let meta = if f.removed { format!("{} · removed from the file", f.map_title) } else { f.map_title.clone() };
-            title = title.child(div().text_size(px(11.5)).text_color(c(MUTED)).truncate().child(meta));
-        } else {
-            title = title.child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Screens"));
-        }
-        let mut actions = div().flex().flex_wrap().items_center().gap(px(6.));
-        if let Some(url) = f.map(|f| f.url.clone()).filter(|u| !u.is_empty()) {
-            actions = actions.child(button("screen-open", "Open in Figma", Kind::Ghost, false, cx.listener(move |s, _, _, cx| s.open_external(&url, cx))));
-        }
-        actions = actions
-            .child(button("screen-zoom-out", "−", Kind::Secondary, f.is_none(), cx.listener(|s, _, _, cx| s.screen_zoom(1. / 1.25, cx))))
-            .child(button("screen-fit", "Fit", Kind::Secondary, f.is_none(), cx.listener(|s, _, _, cx| s.screen_fit(cx))))
-            .child(button("screen-zoom-in", "+", Kind::Secondary, f.is_none(), cx.listener(|s, _, _, cx| s.screen_zoom(1.25, cx))))
-            .child(button("screen-add-image", "Add a screen image", Kind::Secondary, false, cx.listener(|s, _, _, cx| s.pick_screen_image(None, cx))));
-        head = head.child(row.child(title.flex_1())).child(actions);
-        if let Some(f) = f.filter(|f| !f.summary.is_empty()) {
-            head = head.child(div().id("screen-summary").text_size(px(12.)).text_color(c(MUTED)).line_clamp(2).child(f.summary.clone()).test_support());
-        }
-        if let Some(f) = f.filter(|f| !f.contracts.is_empty()) {
-            head = head.child(div().flex().flex_wrap().gap(px(4.)).children(f.contracts.iter().take(12).map(|n| chip(n.clone(), 0.92))));
-        }
-        let hint = if f.is_none() {
-            None
-        } else if self.may_edit_region(None) {
-            Some("Drag on the screen to draw a region. Scroll to move, hold ⌘ and scroll to zoom. Click a region to open its branch.")
-        } else {
-            Some("Click a region to open its branch. Scroll to move, hold ⌘ and scroll to zoom.")
+                    .child(avatar(self.member(card.driver()), 20.))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(3.)).child(div().line_clamp(2).text_ellipsis().child(card.title.clone())).child(status_line(status_of(&card), self.drives(&card), 12., 8.)))
+                    .on_click(cx.listener(move |s, _, _, cx| s.open_card(id.clone(), cx)))
+                    .test_support()
+            }))
         };
-        head.children(hint.map(|h| div().text_size(px(11.5)).text_color(c(MUTED)).opacity(0.85).child(h))).into_any_element()
+        let endpoints = tree::frame_endpoints(b, &f.map_id, &f.id);
+        let questions = tree::frame_questions(b, &f.map_id, &f.id);
+        col.child(threads)
+            .when(!endpoints.is_empty(), |d| {
+                d.child(group("APIs").child(div().id("screen-apis").flex().flex_col().gap(px(5.)).font_family(mono(cx)).text_size(px(12.)).children(endpoints.into_iter().map(|e| div().child(e))).test_support()))
+            })
+            .when(!questions.is_empty(), |d| {
+                d.child(group("Questions").children(questions.into_iter().map(|q| {
+                    let id = q.id.clone();
+                    div()
+                        .id(SharedString::from(format!("screen-question-{}", q.id)))
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .line_clamp(3)
+                        .text_ellipsis()
+                        .child(q.ask.quote.clone())
+                        .on_click(cx.listener(move |s, _, _, cx| s.show_questions(Some(id.clone()), cx)))
+                        .test_support()
+                })))
+            })
+            .when(!f.summary.is_empty(), |d| d.child(group("What it shows").child(div().id("screen-summary").text_color(c(MUTED)).child(f.summary.clone()).test_support())))
+            .when(!f.removed && self.may_edit_region(None), |d| d.child(div().text_size(px(12.)).text_color(c(MUTED)).child("Drag on the screen to give one part of it to a thread.")))
+            .test_support()
+            .into_any_element()
     }
 
     fn render_screen_canvas(&self, f: Option<&ScreenFrame>, cx: &mut Context<Self>) -> AnyElement {
@@ -173,7 +136,7 @@ impl CollabCore {
             .child(probe);
         let Some(f) = f else {
             return area
-                .child(div().size_full().flex().items_center().justify_center().text_size(px(13.)).text_color(c(MUTED)).child("Pick a screen, or drop a PNG here."))
+                .child(div().size_full().flex().items_center().justify_center().text_size(px(13.)).text_color(c(MUTED)).child("This screen is gone from the board."))
                 .test_support()
                 .into_any_element();
         };
@@ -200,11 +163,11 @@ impl CollabCore {
                 .child("The image is not on this computer yet."),
         };
         area = area.child(frame);
-        let regions: Vec<RegionView> = self
-            .board
-            .as_ref()
-            .map(|b| b.regions.values().filter(|r| r.map_id == f.map_id && r.frame_id == f.id).map(|r| self.region_view(r)).collect())
-            .unwrap_or_default();
+        // A thread that builds the whole screen shows in the panel, not as a frame around everything.
+        let on_frame = |r: &&Region| r.map_id == f.map_id && r.frame_id == f.id && !whole(r);
+        let mut regions: Vec<RegionView> = self.board.as_ref().map(|b| b.regions.values().filter(on_frame).map(|r| self.region_view(r)).collect()).unwrap_or_default();
+        // The small ones on top, so each one can be clicked.
+        regions.sort_by(|a, b| (b.region.w * b.region.h).total_cmp(&(a.region.w * a.region.h)));
         for v in &regions {
             area = area.child(self.render_region(v, (ox, oy, w, h), cx));
         }
@@ -232,7 +195,7 @@ impl CollabCore {
                     .border_color(c(WARN))
                     .text_size(px(12.))
                     .text_color(c(WARN))
-                    .child("Frame removed in Figma. This is its last stored image.")
+                    .child("This screen was removed in Figma. This is its last picture.")
                     .test_support(),
             );
         }
@@ -379,24 +342,24 @@ impl CollabCore {
         if !editable || frame_gone || draft.is_none() {
             col = col.child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(r.label.clone()));
             if let Some(t) = &v.card_title {
-                col = col.child(div().text_size(px(12.)).text_color(c(MUTED)).child(format!("Branch: {t}")));
+                col = col.child(div().text_size(px(12.)).text_color(c(MUTED)).child(format!("Thread: {t}")));
             }
-            col = col.child(h_label("Endpoints it needs"));
+            col = col.child(h_label("APIs it needs"));
             col = col.child(if r.endpoints.is_empty() {
                 div().text_size(px(12.)).text_color(c(MUTED)).child("None listed")
             } else {
                 div().flex().flex_wrap().gap(px(4.)).children(r.endpoints.iter().map(|e| chip(e.clone(), 1.)))
             });
             if frame_gone {
-                col = col.child(div().text_size(px(12.)).text_color(c(WARN)).child("The frame was removed from the file."));
+                col = col.child(div().text_size(px(12.)).text_color(c(WARN)).child("The screen was removed from the file."));
                 if editable {
-                    col = col.child(button("region-delete", "Delete region", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.delete_region(cx))));
+                    col = col.child(button("region-delete", "Delete", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.delete_region(cx))));
                 }
             }
         } else if let Some(d) = draft {
             col = col.child(h_label("Label")).child(text_input("in-region-label", &self.inputs.region_label));
-            let card_title = d.card_id.as_deref().and_then(|c| self.card(c)).map(|c| format!("{} · {}", c.title, self.member_name(c.driver()))).unwrap_or_else(|| "No branch".into());
-            col = col.child(h_label("Branch")).child(button("region-card-pick", card_title, Kind::Secondary, false, cx.listener(|s, _, _, cx| s.toggle_region_cards(cx))));
+            let card_title = d.card_id.as_deref().and_then(|c| self.card(c)).map(|c| format!("{} · {}", c.title, self.member_name(c.driver()))).unwrap_or_else(|| "No thread".into());
+            col = col.child(h_label("Thread")).child(button("region-card-pick", card_title, Kind::Secondary, false, cx.listener(|s, _, _, cx| s.toggle_region_cards(cx))));
             if d.picking {
                 let mut list = div().id("region-card-list").flex().flex_col().gap(px(2.)).child(
                     div()
@@ -408,7 +371,7 @@ impl CollabCore {
                         .hover(|s| s.bg(c(RAISED)))
                         .text_size(px(12.))
                         .text_color(c(MUTED))
-                        .child("No branch")
+                        .child("No thread")
                         .on_click(cx.listener(|s, _, _, cx| s.pick_region_card(None, cx)))
                         .test_support(),
                 );
@@ -438,7 +401,7 @@ impl CollabCore {
                 }
                 col = col.child(list);
             }
-            col = col.child(h_label("Endpoints it needs"));
+            col = col.child(h_label("APIs it needs"));
             if !d.endpoints.is_empty() {
                 let mut chips = div().flex().flex_wrap().gap(px(4.));
                 for (i, e) in d.endpoints.iter().enumerate() {
@@ -495,12 +458,12 @@ impl CollabCore {
                             .test_support(),
                     );
                 }
-                col = col.child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(11.)).text_color(c(MUTED)).child("From the board's maps")).child(list));
+                col = col.child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(11.)).text_color(c(MUTED)).child("Found on this board")).child(list));
             }
             let saved_card = r.card_id.as_deref().and_then(|c| self.card(c));
             if let Some(card) = saved_card.filter(|card| r.endpoints.iter().any(|e| !card.scope.endpoints.contains(e))) {
                 let _ = card;
-                col = col.child(button("region-scope-endpoints", "Add endpoints to the branch scope", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.region_endpoints_to_scope(cx))));
+                col = col.child(button("region-scope-endpoints", "Give these APIs to the thread", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.region_endpoints_to_scope(cx))));
             }
             col = col.child(
                 div()

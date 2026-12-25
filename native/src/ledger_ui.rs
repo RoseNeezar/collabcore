@@ -1,6 +1,6 @@
-// The Questions view: every question or request found in the sources, with its proof, what answered it and why.
-// Also the pins on screen regions, the open questions in a branch's panel, and the proof under an ask.
-use crate::app::{BoardView, CollabCore};
+// Every question or request found in the sources, with its proof, what answered it and why. Also the pins on screen
+// regions, the open questions in a thread's panel, and the proof under an ask.
+use crate::app::CollabCore;
 use crate::board::*;
 use crate::ledger::{self, QForm, Shown, crop_path, day, flag_word, flags_of, is_open, shown, source_word};
 use crate::ui::{GROUND, Kind, LINE, MUTED, PANEL, RAISED, TEXT, WARN, button, c, chip, h_label, text_input};
@@ -104,7 +104,7 @@ impl CollabCore {
             .child(self.proof_meta(format!("q-other-link-{}-{n}", item.id), &o.ask, cx))
     }
 
-    fn render_item(&self, item: &LedgerItem, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_item(&self, item: &LedgerItem, cx: &mut Context<Self>) -> AnyElement {
         let Some(board) = self.board.as_ref() else { return div().into_any_element() };
         let id = item.id.clone();
         let st = shown(item);
@@ -170,7 +170,7 @@ impl CollabCore {
         let others = ledger::companions(board, &id);
         if let Some(a) = &item.answer {
             if flags.contains(&LedgerFlag::Conflict) && !others.is_empty() {
-                let mut row = div().id(SharedString::from(format!("q-conflict-{id}"))).flex().gap(px(8.)).child(self.answer_el(item, a, cx));
+                let mut row = div().id(SharedString::from(format!("q-conflict-{id}"))).flex().flex_col().gap(px(8.)).child(self.answer_el(item, a, cx));
                 for (n, o) in others.iter().enumerate() {
                     row = row.child(self.other_el(n, item, o, cx));
                 }
@@ -264,7 +264,7 @@ impl CollabCore {
             }
             if let Some(b) = item.scope.first().and_then(|c| board.cards.get(c)).and_then(ThreadCard::from_json) {
                 let cid = b.id.clone();
-                row = row.child(act(format!("q-branch-{id}"), format!("Open the branch \"{}\"", b.title), cx.listener(move |s, _, window, cx| s.select(Some(cid.clone()), Some(window), cx))));
+                row = row.child(act(format!("q-branch-{id}"), format!("Open \"{}\"", b.title), cx.listener(move |s, _, _, cx| s.show_card(cid.clone(), cx))));
             }
             card = card.child(row.test_support());
         } else if flags.contains(&LedgerFlag::Mismatch) {
@@ -273,7 +273,7 @@ impl CollabCore {
             if let Some(b) = branch {
                 row = row.child(format!("\"{}\" is marked done, but this is still open in the design.", b.title));
                 let cid = b.id.clone();
-                row = row.child(act(format!("q-branch-{id}"), "Open the branch", cx.listener(move |s, _, window, cx| s.select(Some(cid.clone()), Some(window), cx))));
+                row = row.child(act(format!("q-branch-{id}"), "Open the thread", cx.listener(move |s, _, _, cx| s.show_card(cid.clone(), cx))));
             }
             card = card.child(row.test_support());
         }
@@ -392,26 +392,26 @@ impl CollabCore {
         card.test_support().into_any_element()
     }
 
-    pub fn render_questions(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// All questions, in the Inbox drawer.
+    pub fn render_questions(&mut self, cx: &mut Context<Self>) -> Div {
         self.questions_local();
-        let Some(board) = self.board.as_ref() else { return div().into_any_element() };
+        let Some(board) = self.board.as_ref() else { return div() };
         let all = ledger::listed(board);
         let count = |s: Shown| all.iter().filter(|i| shown(i) == s).count();
         let summary = Shown::ALL.iter().map(|s| format!("{} {}", count(*s), s.word().to_lowercase())).collect::<Vec<_>>().join(" \u{b7} ");
         let busy = self.questions.busy;
-        let head = div()
+        let mut col = div()
             .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child("Questions"))
-            .child(div().id("q-summary").flex_1().min_w_0().text_size(px(12.5)).text_color(c(MUTED)).child(summary).test_support())
-            .child(button("q-add-email", "Add email", Kind::Secondary, false, cx.listener(|s, _, _, cx| s.pick_email_files(cx))))
-            .child(button("q-check", if busy { "Checking…" } else { "Check sources" }, Kind::Primary, busy, cx.listener(|s, _, _, cx| s.check_questions(cx))));
-        let mut col = div().flex().flex_col().gap(px(12.)).child(head).child(div().text_size(px(12.)).text_color(c(MUTED)).child(format!(
-            "Figma and Notion comments and email threads, read newest first. Your own agent reads what is new; {} email file{} added from this computer. Nothing is ever written back to a source.",
-            self.questions.local.emails.len(),
-            if self.questions.local.emails.len() == 1 { "" } else { "s" }
-        )));
+            .flex_col()
+            .gap(px(12.))
+            .child(div().id("q-summary").text_size(px(12.5)).text_color(c(MUTED)).child(summary).test_support())
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(button("q-check", if busy { "Checking…" } else { "Check sources" }, Kind::Secondary, busy, cx.listener(|s, _, _, cx| s.check_questions(cx))))
+                    .child(button("q-add-email", "Add email", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.pick_email_files(cx)))),
+            );
         if let Some(e) = &self.questions.error {
             col = col.child(div().id("q-error").p(px(10.)).rounded(px(8.)).border_1().border_color(c(WARN)).text_color(c(WARN)).text_size(px(12.5)).child(e.clone()).test_support());
         }
@@ -461,7 +461,7 @@ impl CollabCore {
             col = col.child(h_label("From the screen")).child(self.render_item(&f, cx));
         }
         if shown_items.is_empty() && board.ledger.is_empty() {
-            col = col.child(div().p(px(16.)).text_color(c(MUTED)).child("No questions yet. Add a Figma or Notion map in Context, or add an email thread, then Check sources."));
+            col = col.child(div().text_color(c(MUTED)).child("No questions yet. Paste a Figma or Notion link, or drop an email, then check the sources."));
         }
         let mut last: Option<Shown> = None;
         for i in &shown_items {
@@ -472,31 +472,7 @@ impl CollabCore {
             }
             col = col.child(self.render_item(i, cx));
         }
-        div()
-            .id("questions")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .p(px(20.))
-            .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                for p in paths.paths() {
-                    if let Err(e) = s.add_email_file(p.clone(), cx) {
-                        s.toast(e, cx);
-                    }
-                }
-            }))
-            .child(col.max_w(px(980.)))
-            .test_support()
-            .into_any_element()
-    }
-
-    pub fn focus_question(&mut self, id: String, cx: &mut Context<Self>) {
-        self.questions.focus = Some(id);
-        self.questions.state_filter = None;
-        self.questions.source_filter = None;
-        self.set_view(BoardView::Questions, cx);
-        cx.notify();
+        col
     }
 
     /// Open questions of one region as pins along its top edge; a pin opens the question.
@@ -530,7 +506,7 @@ impl CollabCore {
                     .cursor_pointer()
                     .child("?")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |s, _, _, cx| s.focus_question(id.clone(), cx)))
+                    .on_click(cx.listener(move |s, _, _, cx| s.show_questions(Some(id.clone()), cx)))
                     .test_support()
                     .into_any_element()
             })
@@ -555,7 +531,7 @@ impl CollabCore {
                     .cursor_pointer()
                     .child("The ticket and the design disagree")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |s, _, _, cx| s.focus_question(id.clone(), cx)))
+                    .on_click(cx.listener(move |s, _, _, cx| s.show_questions(Some(id.clone()), cx)))
                     .test_support()
                     .into_any_element(),
             );
@@ -585,7 +561,7 @@ impl CollabCore {
         out
     }
 
-    /// The open questions inside a branch's own scope, in its panel; the root card also shows the board's count.
+    /// The open questions inside a thread's own scope, in its panel; a root thread also shows the board's count.
     pub fn render_card_questions(&self, card: &ThreadCard, cx: &mut Context<Self>) -> Option<AnyElement> {
         let board = self.board.as_ref()?;
         let items = ledger::open_in_scope(board, &card.id);
@@ -633,29 +609,14 @@ impl CollabCore {
                     .hover(|s| s.bg(c(RAISED)))
                     .child(div().flex().items_center().gap(px(6.)).child(pill(st.word(), state_color(st))).child(div().text_size(px(11.5)).text_color(c(MUTED)).child(format!("{} \u{b7} {}", i.ask.author, day(&i.ask.at)))))
                     .child(div().text_size(px(12.5)).child(format!("\u{201c}{}\u{201d}", i.ask.quote)))
-                    .on_click(cx.listener(move |s, _, _, cx| s.focus_question(id.clone(), cx)))
+                    .on_click(cx.listener(move |s, _, _, cx| s.show_questions(Some(id.clone()), cx)))
                     .test_support(),
             );
         }
         if root && total > 0 {
-            col = col.child(act("panel-all-questions".into(), format!("All open questions on the board: {total}"), cx.listener(|s, _, _, cx| s.set_view(BoardView::Questions, cx))));
+            col = col.child(act("panel-all-questions".into(), format!("All open questions on the board: {total}"), cx.listener(|s, _, _, cx| s.show_questions(None, cx))));
         }
         Some(col.p(px(10.)).rounded(px(10.)).bg(c(PANEL)).border_1().border_color(c(LINE)).test_support().into_any_element())
-    }
-
-    /// The line on a root card: how many questions on the board are still open.
-    pub fn card_question_line(&self, card: &ThreadCard, z: f32) -> Option<AnyElement> {
-        let board = self.board.as_ref()?;
-        let n = if card.parent_id.is_none() { ledger::open_count(board) } else { ledger::open_in_scope(board, &card.id).len() };
-        (n > 0).then(|| {
-            div()
-                .id(SharedString::from(format!("card-questions-{}", card.id)))
-                .text_size(px(12. * z))
-                .text_color(c(WARN))
-                .child(format!("{n} open question{}", if n == 1 { "" } else { "s" }))
-                .test_support()
-                .into_any_element()
-        })
     }
 
     /// Under an ask that carries a question: the picture and a way to open the question.
@@ -667,7 +628,7 @@ impl CollabCore {
             row = row.child(p);
         }
         let open = id.clone();
-        row = row.child(act(format!("{place}-ask-question-{}", ask.id), "Open the question", cx.listener(move |s, _, _, cx| s.focus_question(open.clone(), cx))));
+        row = row.child(act(format!("{place}-ask-question-{}", ask.id), "Open the question", cx.listener(move |s, _, _, cx| s.show_questions(Some(open.clone()), cx))));
         Some(row.into_any_element())
     }
 }

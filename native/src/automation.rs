@@ -28,6 +28,7 @@ pub fn start(window: AnyWindowHandle, app: Entity<CollabCore>, cx: &mut App) {
         while let Some(line) = rx.next().await {
             let trimmed = line.trim();
             let reply = match trimmed.strip_prefix("web-find ") {
+                _ if trimmed == "web-text" => web_text(&app, cx).await,
                 Some(text) => web_find(text, &app, cx).await,
                 None => {
                     let (reply, flush) = cx.update(|cx| run(trimmed, window, &app, cx));
@@ -70,6 +71,13 @@ async fn web_find(text: &str, app: &Entity<CollabCore>, cx: &mut AsyncApp) -> Va
         cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
     }
     json!({"ok": false, "error": "the page didn't answer"})
+}
+
+/// The text the page in the web view shows.
+async fn web_text(app: &Entity<CollabCore>, cx: &mut AsyncApp) -> Value {
+    let Some(pending) = cx.update(|cx| app.read(cx).thread_view.as_ref().map(|v| v.eval("return document.body.innerText + (document.hidden ? '\\n[hidden]' : '')"))) else { return json!({"ok": false, "error": "no web view"}) };
+    let text = crate::app::answer(pending, cx).await;
+    json!({"ok": text.is_some(), "text": text})
 }
 
 fn id(name: &str) -> ElementId {
@@ -122,6 +130,40 @@ fn run(line: &str, window: AnyWindowHandle, app: &Entity<CollabCore>, cx: &mut A
                 window.dispatch_event(event.to_platform_input(), cx);
                 json!({"ok": true})
             }
+            // right-click x y: a press of the right button, e.g. on a node of the tree.
+            "right-click" => {
+                let n: Vec<f32> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                if n.len() != 2 {
+                    return json!({"ok": false, "error": "right-click x y"});
+                }
+                window.dispatch_event(MouseDownEvent { button: MouseButton::Right, position: point(px(n[0]), px(n[1])), click_count: 1, ..Default::default() }.to_platform_input(), cx);
+                json!({"ok": true})
+            }
+            "resize" => {
+                let n: Vec<f32> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                if n.len() != 2 {
+                    return json!({"ok": false, "error": "resize width height"});
+                }
+                window.resize(size(px(n[0]), px(n[1])));
+                json!({"ok": true})
+            }
+            // picture <path>: the window as a PNG, without the web view. It also works on a locked Mac.
+            "picture" => {
+                window.render_frame(cx);
+                match window.render_to_image().map(|img| img.save(arg.trim())) {
+                    Ok(Ok(())) => json!({"ok": true}),
+                    other => json!({"ok": false, "error": format!("{other:?}")}),
+                }
+            }
+            // reveal <node id>: brings a node of the tree into view, as opening its panel does.
+            "reveal" => {
+                let id = arg.trim().to_string();
+                app.update(cx, |s, cx| {
+                    s.tree.reveal = Some(id);
+                    cx.notify();
+                });
+                json!({"ok": true})
+            }
             "web-click" => {
                 let n: Vec<f64> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
                 let Some(view) = app.read(cx).thread_view.as_ref().filter(|_| n.len() == 2) else { return json!({"ok": false, "error": "web-click x y (needs the web view)"}) };
@@ -139,7 +181,13 @@ fn run(line: &str, window: AnyWindowHandle, app: &Entity<CollabCore>, cx: &mut A
                     Err(error) => json!({"ok": false, "error": error}),
                 }
             }
-            // add-screen <path>: the same as dropping a screen image on the Screens view.
+            // folder <path>: the same as choosing that code folder in the native picker, which can't be driven.
+            "folder" => {
+                let path = std::path::PathBuf::from(arg.trim());
+                app.update(cx, |s, cx| s.use_project_folder(path, cx));
+                json!({"ok": true})
+            }
+            // add-screen <path>: the same as dropping a screen image on the tree.
             "add-screen" => {
                 let path = std::path::PathBuf::from(arg.trim());
                 match app.update(cx, |s, cx| s.add_screen_image(path, None, cx)) {
@@ -147,7 +195,7 @@ fn run(line: &str, window: AnyWindowHandle, app: &Entity<CollabCore>, cx: &mut A
                     Err(error) => json!({"ok": false, "error": error}),
                 }
             }
-            // add-email <path>: the same as dropping an email thread file on the Questions view.
+            // add-email <path>: the same as dropping an email thread file on the tree.
             "add-email" => {
                 let path = std::path::PathBuf::from(arg.trim());
                 match app.update(cx, |s, cx| s.add_email_file(path, cx)) {

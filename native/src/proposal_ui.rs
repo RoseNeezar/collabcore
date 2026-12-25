@@ -2,8 +2,9 @@
 // Decisions view, the contract names next to the scope picker, and the result picks of the finish step.
 use crate::app::CollabCore;
 use crate::board::*;
+use crate::nav_ui::{inbox_card, inbox_head};
 use crate::proposals::{Pick, decisions, outcome_word, target_label};
-use crate::ui::{Kind, LINE, MUTED, PANEL, TEXT, WARN, ago, button, c, chip, h_label, text_input};
+use crate::ui::{Kind, Shape, avatar, glyph, LINE, MUTED, PANEL, TEXT, WARN, ago, button, c, chip, h_label, link, text_input};
 use gpui_kit::TestSupportExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -31,7 +32,7 @@ impl CollabCore {
         self.card(card_id).map(|c| c.title).unwrap_or_else(|| "a deleted card".into())
     }
 
-    /// Contract names this branch builds against (`scope.endpoints`), next to the scope picker.
+    /// Contract names this thread builds against (`scope.endpoints`), next to the scope picker.
     pub fn render_endpoints(&self, card: &ThreadCard, cx: &mut Context<Self>) -> Option<AnyElement> {
         let plan = self.can_plan(card);
         if !plan && card.scope.endpoints.is_empty() {
@@ -60,7 +61,7 @@ impl CollabCore {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(h_label("Contracts this branch builds against"))
+                .child(h_label("APIs this thread builds against"))
                 .when(!chips.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.)).children(chips)))
                 .when(card.scope.endpoints.is_empty(), |d| d.child(div().text_color(c(MUTED)).child("None yet. Add an endpoint, field or input name, like POST /quotes.")))
                 .when(plan, |d| {
@@ -112,33 +113,28 @@ impl CollabCore {
 
     /// One proposal: change, why, what it is about, who and when, replies, and the actions that fit.
     /// `incoming`: shown on the card it was sent to (approve and reject live there).
-    fn render_proposal(&self, p: &Proposal, incoming: bool, can_propose: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_proposal(&self, p: &Proposal, incoming: bool, can_propose: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(board) = self.board.as_ref() else { return div().into_any_element() };
         let bounced = p.state == ProposalState::Bounced;
         let open = p.state == ProposalState::Open;
-        let who = if p.by == "room" {
-            "From a change in the source".to_string()
+        let from_room = p.by == "room";
+        let (who, whose) = if from_room {
+            ("The source changed".to_string(), format!("For {}", self.title_of(&p.to)))
         } else {
             let from = p.from.as_deref().map(|f| self.title_of(f)).unwrap_or_default();
-            if incoming { format!("{} from {from}", self.name_of(&p.by)) } else { format!("{} to {}", self.name_of(&p.by), self.title_of(&p.to)) }
+            (format!("{} proposes a change", self.name_of(&p.by)), if incoming { format!("From {from}") } else { format!("To {}", self.title_of(&p.to)) })
         };
+        let mark = if from_room { glyph(Shape::Triangle, 11., c(WARN)).into_any_element() } else { avatar(self.member(&p.by), 20.).into_any_element() };
         let decision = board.decisions.values().find(|d| d.proposal_id.as_deref() == Some(p.id.as_str()));
-        let mut body = div()
-            .id(SharedString::from(format!("proposal-{}", p.id)))
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .p(px(10.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(c(if bounced || (incoming && open) { WARN } else { LINE }))
+        let mut body = inbox_card(format!("proposal-{}", p.id))
+            .child(inbox_head(mark, who, &p.at))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(chip(state_word(p.state), 1.).when(bounced, |d| d.text_color(c(WARN))))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(c(MUTED)).child(format!("{who}, {}", ago(&p.at)))),
+                    .when(!open, |d| d.child(chip(state_word(p.state), 1.).when(bounced, |d| d.text_color(c(WARN)))))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(c(MUTED)).child(whose)),
             )
             .child(div().font_weight(FontWeight::SEMIBOLD).child(p.change.clone()))
             .child(div().text_color(c(MUTED)).child(format!("Why: {}", p.reason)))
@@ -279,6 +275,7 @@ impl CollabCore {
     }
 
     /// The board's decision log, newest first, with a form to log a decision made elsewhere.
+    /// The decisions of the board, newest first: the end of the Inbox.
     pub fn render_decisions(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(board) = self.board.as_ref() else { return div().into_any_element() };
         let rows: Vec<AnyElement> = decisions(board)
@@ -307,7 +304,7 @@ impl CollabCore {
                     .child(div().text_size(px(11.5)).text_color(c(MUTED)).child(format!("{}, {}", self.name_of(&d.by), ago(&d.at))))
                     .when_some(d.target.as_ref().filter(|t| t.kind == "ledger").and_then(|t| board.ledger.get(&t.id)), |el, item| {
                         let qid = item.id.clone();
-                        el.child(act(format!("decision-question-{}", d.id), format!("About the question \u{201c}{}\u{201d}", item.ask.quote), cx.listener(move |s, _, _, cx| s.focus_question(qid.clone(), cx))))
+                        el.child(act(format!("decision-question-{}", d.id), format!("About the question \u{201c}{}\u{201d}", item.ask.quote), cx.listener(move |s, _, _, cx| s.show_questions(Some(qid.clone()), cx))))
                     })
                     .when_some(d.target.as_ref().filter(|t| t.kind != "ledger"), |el, t| {
                         let t = ProposalTarget { kind: match t.kind.as_str() { "region" => TargetKind::Region, "page" => TargetKind::Page, _ => TargetKind::Contract }, id: t.id.clone() };
@@ -317,7 +314,7 @@ impl CollabCore {
                         el.child(div().id(SharedString::from(format!("decision-reversed-{}", d.id))).text_color(c(WARN)).child("A later answer may reverse this.").test_support())
                     })
                     .when_some(pid, |el, pid| {
-                        el.child(act(format!("decision-proposal-{}", d.id), "Open the proposal", cx.listener(move |s, _, window, cx| s.open_proposal_card(&pid, window, cx))))
+                        el.child(act(format!("decision-proposal-{}", d.id), "Open the proposal", cx.listener(move |s, _, _, cx| s.open_proposal_card(&pid, cx))))
                     })
                     .test_support()
                     .into_any_element()
@@ -351,32 +348,14 @@ impl CollabCore {
         });
         div()
             .id("decisions")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .px(px(40.))
-                    .py(px(28.))
-                    .max_w(px(860.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(div().text_size(px(28.)).font_weight(FontWeight::SEMIBOLD).child("Decisions"))
-                            .child(div().flex_1())
-                            .when(!self.props.logging, |d| d.child(button("decision-new", "Log a decision", Kind::Secondary, false, cx.listener(|s, _, window, cx| s.open_log(window, cx))))),
-                    )
-                    .child(div().text_color(c(MUTED)).child("What the board decided and why, newest first. Log one made elsewhere, like in a meeting."))
-                    .children(form)
-                    .when(empty, |d| d.child(div().text_color(c(MUTED)).child("No decisions yet.")))
-                    .children(rows),
-            )
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .pt(px(10.))
+            .child(div().flex().items_center().child(h_label("Decisions")).child(div().flex_1()).when(!self.props.logging, |d| d.child(link("decision-new", "Log a decision", cx.listener(|s, _, window, cx| s.open_log(window, cx))))))
+            .children(form)
+            .when(empty && !self.props.logging, |d| d.child(div().text_color(c(MUTED)).child("No decisions yet.")))
+            .children(rows)
             .test_support()
             .into_any_element()
     }

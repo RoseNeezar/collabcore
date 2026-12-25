@@ -6,7 +6,7 @@ use crate::mcp::{McpError, McpSession};
 use crate::sharing::{ContentTransport, FetchRequest};
 use crate::store::{self, SourceAuthState};
 use crate::t3::{self, AgentJob, AgentJobOutcome, AgentTarget, Model, T3};
-use gpui_kit::{Context, Window};
+use gpui_kit::Context;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -37,10 +37,6 @@ const LAUNCH_PAGES: usize = 30;
 /// Map state of this app that is not on the board.
 #[derive(Default)]
 pub struct MapsUi {
-    pub form_open: bool,
-    pub model_open: bool,
-    /// Model for the next new map; None means the cheapest.
-    pub model: Option<Model>,
     /// Map id -> what is running. A new map shows here before it is on the board.
     pub busy: BTreeMap<String, String>,
     pub errors: BTreeMap<String, String>,
@@ -52,7 +48,6 @@ pub struct MapsUi {
     pub open_item: Option<(String, String)>,
     /// Map id whose page list is open in the scope picker.
     pub scope_pages: Option<String>,
-    pub sending_page: bool,
     pub jobs_started: Arc<AtomicUsize>,
     pub job_threads: Arc<Mutex<Vec<String>>>,
     pub item_ops: usize,
@@ -129,7 +124,7 @@ pub enum MapError {
 impl MapError {
     pub fn plain(&self) -> String {
         match self {
-            MapError::NoConnector(c) => format!("Your agent has no {c} connector. Switch it on in T3 Code, then try again."),
+            MapError::NoConnector(c) => format!("Your agent has no {c} connector."),
             MapError::NeedsSignIn(c) => format!("{c} needs sign-in. Sign in, then try again."),
             MapError::Failed(r) => r.clone(),
         }
@@ -416,7 +411,7 @@ pub(crate) fn job_error(o: AgentJobOutcome, connector: &str) -> Result<Value, Ma
     match o {
         AgentJobOutcome::Output(v) => Ok(v),
         AgentJobOutcome::NoConnectorProof => Err(MapError::NoConnector(connector.into())),
-        AgentJobOutcome::ApprovalNeeded => Err(MapError::Failed("The helper thread is waiting for an approval in T3 Code.".into())),
+        AgentJobOutcome::ApprovalNeeded => Err(MapError::Failed("The helper thread is waiting for an approval.".into())),
         AgentJobOutcome::Failed(r) => Err(MapError::Failed(r)),
         AgentJobOutcome::Cancelled => Err(MapError::Failed("Stopped.".into())),
     }
@@ -977,40 +972,20 @@ pub fn page_text(data_dir: &Path, transport: Option<&Arc<dyn ContentTransport>>,
 
 impl CollabCore {
     pub fn map_model(&self) -> Option<Model> {
-        self.maps.model.clone().or_else(|| cheapest(&self.models))
+        cheapest(&self.models)
     }
 
-    pub fn open_map_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.maps.form_open = !self.maps.form_open;
-        self.maps.model_open = false;
-        if self.maps.form_open {
-            // A new form starts empty, not with the last map's link.
-            self.inputs.map_url.update(cx, |s, cx| {
-                s.set_value(String::new(), window, cx);
-                s.focus(window, cx);
-            });
-        }
-        cx.notify();
-    }
-
-    pub fn pick_map_model(&mut self, m: Model, cx: &mut Context<Self>) {
-        self.maps.model = Some(m);
-        self.maps.model_open = false;
-        cx.notify();
-    }
-
-    pub fn build_map(&mut self, cx: &mut Context<Self>) {
-        let url = self.inputs.map_url.read(cx).value().trim().to_string();
+    pub fn build_map(&mut self, url: &str, cx: &mut Context<Self>) {
+        let url = url.trim().to_string();
         let Some(source) = source_of(&url).filter(|_| url.starts_with("https://")) else {
             return self.toast("Paste a Notion page, Google Drive folder or doc, or Figma file link", cx);
         };
         let Some(model) = self.map_model() else {
-            return self.toast("Connect T3 Code first: summaries run on your own agent", cx);
+            return self.toast("The coding engine is still starting", cx);
         };
         let map_id = uuid::Uuid::new_v4().to_string();
         self.maps.models.insert(map_id.clone(), model.clone());
         let _ = store::write(&self.cfg.data_dir, "map-models.json", &self.maps.models);
-        self.maps.form_open = false;
         self.start_ingest(map_id, url, source, None, model, cx);
     }
 
@@ -1020,7 +995,7 @@ impl CollabCore {
             return;
         }
         let Some(model) = self.maps.models.get(&map_id).cloned().or_else(|| self.map_model()) else {
-            return self.toast("Connect T3 Code first: summaries run on your own agent", cx);
+            return self.toast("The coding engine is still starting", cx);
         };
         let (url, source) = (map.url.clone(), map.source);
         self.start_ingest(map_id, url, source, Some(map), model, cx);
@@ -1042,7 +1017,7 @@ impl CollabCore {
         let target = AgentTarget {
             provider_instance_id: model.instance_id.clone(),
             model: model.model.clone(),
-            project_id: self.board.as_ref().and_then(|b| b.project.as_ref()).map(|p| p.id.clone()),
+            project_id: self.board_project_id(),
             display_name: t3::agent_display_name(&model.instance_id),
             ..Default::default()
         };
@@ -1123,7 +1098,7 @@ impl CollabCore {
                 canonical_of: None,
                 items: BTreeMap::new(),
             };
-            if !self.send(Op::MapPut { map }, cx) {
+            if !self.send_now(Op::MapPut { map }, cx) {
                 return;
             }
         }
@@ -1199,47 +1174,13 @@ impl CollabCore {
         cx.notify();
     }
 
-    /// Sends a page's text into the selected card's own thread. Driver only.
-    pub fn send_page_to_thread(&mut self, map_id: String, item_id: String, cx: &mut Context<Self>) {
-        let Some(card) = self.selected.clone().and_then(|id| self.card(&id)) else { return };
-        let Some(thread) = card.t3.as_ref().map(|t| t.thread_id.clone()) else { return };
-        if !self.drives(&card) || self.maps.sending_page {
-            return;
-        }
-        let Some((map, item)) = self.board.as_ref().and_then(|b| b.maps.get(&map_id)).and_then(|m| m.items.get(&item_id).map(|i| (m.clone(), i.clone()))) else {
-            return;
-        };
-        self.maps.sending_page = true;
-        cx.notify();
-        let (t3, dir, tr) = (self.t3.clone(), self.cfg.data_dir.clone(), self.transport.clone());
-        let task = cx.background_executor().spawn(async move {
-            let text = page_text(&dir, tr.as_ref(), &map, &item);
-            let body = match text {
-                Some(t) => format!("Context page \"{}\" ({}):\n\n{}", item.title, item.url, t.chars().take(30_000).collect::<String>()),
-                None => format!("Read the context page \"{}\" with your own connector: {}", item.title, item.url),
-            };
-            t3::send_message(&t3, &thread, &body, &format!("collabcore:page:{}", uuid::Uuid::new_v4()))
-        });
-        cx.spawn(async move |this, cx| {
-            let res = task.await;
-            let _ = this.update(cx, |s, cx| {
-                s.maps.sending_page = false;
-                match res {
-                    Ok(()) => s.toast("Sent the page to the thread", cx),
-                    Err(e) => s.toast(format!("Couldn't send the page: {e:?}"), cx),
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Registers this app's read-only MCP server for the board's project in T3 Code (or removes it).
-    pub fn register_pull_server(&mut self, on: bool, cx: &mut Context<Self>) {
+    /// Registers this app's read-only MCP server for the board's project.
+    pub fn register_pull_server(&mut self, cx: &mut Context<Self>) {
         let Some(pull) = self.maps.pull.as_ref() else { return };
         let Some(project) = self.board.as_ref().and_then(|b| b.project.clone()) else {
-            return self.toast("Pick the board's T3 Code project first", cx);
+            return self.toast("Pick the board's project first", cx);
         };
-        let server = if on { json!({ "url": pull.url(), "headers": { "Authorization": format!("Bearer {}", pull.token) } }) } else { Value::Null };
+        let server = json!({ "url": pull.url(), "headers": { "Authorization": format!("Bearer {}", pull.token) } });
         let t3 = self.t3.clone();
         let task = cx.background_executor().spawn(async move {
             t3.call("t3_mcp_server_update", json!({ "projectId": project.id, "name": "collabcore", "server": server }))
@@ -1248,10 +1189,10 @@ impl CollabCore {
             let res = task.await;
             let _ = this.update(cx, |s, cx| match res {
                 Ok(_) => {
-                    s.maps.registered = on;
-                    s.toast(if on { "This project's threads can now read this board" } else { "Threads no longer read this board" }, cx);
+                    s.maps.registered = true;
+                    s.toast("This project's threads can now read this board", cx);
                 }
-                Err(e) => s.toast(format!("T3 Code said no: {e}"), cx),
+                Err(e) => s.toast(format!("The coding engine said no: {e}"), cx),
             });
         })
         .detach();
@@ -1295,7 +1236,6 @@ impl CollabCore {
             .unwrap_or_default();
         json!({
             "maps": board_maps,
-            "formOpen": self.maps.form_open,
             "model": self.map_model().map(|m| format!("{}/{}", m.instance_id, m.model)),
             "busy": self.maps.busy,
             "errors": self.maps.errors,

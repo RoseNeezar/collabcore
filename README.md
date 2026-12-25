@@ -4,11 +4,11 @@ Open-source (MIT) shared board for developers who each run their own agents in [
 
 Your threads stay on your machine. CollabCore puts one card per thread on a board your team shares: its goal, status, pull requests, and the agent's latest line. Teammates see cards update live. They never see the chat.
 
-- **New thread.** Add a card with a title, a goal, and (optionally) a parent card. Launch it in T3 Code or attach a thread you already have.
-- **Status comes from T3 Code.** Working, Needs someone, In review, Idle, or Landing when every PR is merged. You mark a card Done or Dropped; it stays on the board.
-- **Context and adapters.** Attach links, local files (on a thread), or connected sources (Notion, Google Drive, Figma, Slack, GitHub) to a board or thread.
-- **Asks and notes.** Ask a teammate (or anyone on the board) to look at a thread, and see what needs you in For you.
-- **Open in T3 Code** jumps to the thread in the desktop app. Boards still work when T3 Code is not connected; you just cannot launch or attach until it is.
+- **One tree.** One canvas shows the sources, the main thread, the screens of the design, their APIs, and the threads that build them.
+- **New thread.** Type it in the box at the bottom, or click **Start** on a screen. Your own thread opens at once. A thread for a teammate waits in their Inbox.
+- **Any link works.** Paste a Notion, Google Drive, Figma, Slack or GitHub link, or drop a file. A Figma link adds its screens to the tree.
+- **Status comes from the agent.** Working, Needs someone, In review, Idle, or Merged when every PR is merged. You mark a thread Done or Dropped; it stays on the tree.
+- **Inbox.** One list of what waits for you: asks, questions, proposals, notices, and the decisions the team made.
 
 ## Open-source model: hosted default + self-hosting
 
@@ -62,13 +62,13 @@ cargo +1.100.1 build --release --manifest-path native/Cargo.toml
 ## First run
 
 1. **Sign in (hosted room) or pick your room.** Sign in with GitHub to create boards on the hosted room, click **Join with a link instead** if you have an invite link, or click **Use our own room** to point at your own Cloudflare Worker.
-2. **Create or join a board.** Pick a board name and a content sharing mode, or paste an invite link from a teammate. Saved boards stay listed whenever you come back, even if a board is unreachable.
-3. **Copy invite link.** Share the link in the top right with your team. Invite links carry the room secret (and the encryption key for Stored boards) in the URL fragment, never in query parameters.
-4. **Connect T3 Code.** Click Connect in the left rail. If the `t3` command is installed, CollabCore creates a pairing link automatically and opens T3 Code's approval screen inside the app. Otherwise, paste a pairing link from T3 Code.
+2. **Create or join a board.** Type a name for the board, or paste an invite link from a teammate. Your saved boards are in the menu under the board's name.
+3. **Say what the project is.** Type it in the box, or paste a link. That is the main thread.
+4. **Invite your team.** **Invite** in the top right copies the link. Invite links carry the room secret (and the encryption key for Stored boards) in the URL fragment, never in query parameters.
 
 ## Content sharing modes
 
-Each board chooses how attached files and fetched page text are shared with teammates. You can start with **Not shared** and turn sharing on later, but once a sharing mode is set for a board it cannot be switched.
+A new board is **Direct between teammates**. The other modes are for older boards, and for rooms that turn Stored on.
 
 - **Not shared.** Links and titles only. Files and fetched page text stay on each person's machine.
 - **Direct between teammates.** Content is sent straight from the owner's machine to a teammate while both are online, with nothing stored on a server. Choose the default lookup server, your own `host:port`, or same network only.

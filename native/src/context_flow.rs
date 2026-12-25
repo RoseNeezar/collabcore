@@ -392,7 +392,6 @@ impl CollabCore {
                 None => self.local_text_previews.remove(item_id),
             };
         }
-        self.context_agent_notes.remove(item_id);
         self.mark_newly_added_context(item_id, scope);
         let patch = Op::ContextPatch { id: item_id.into(), patch: ContextLinkPatch { title: Some(doc.title), doc_kind: Some(doc.doc_kind), via: Some(doc.via), fetched_at: doc.fetched_at } };
         let direct = self.board.as_ref().is_some_and(|b| b.sharing_mode == SharingMode::Direct);
@@ -422,7 +421,7 @@ impl CollabCore {
     /// Refresh on one of my links: its own connection when there is one, else the same steps as a new paste.
     pub fn refresh_context(&mut self, item_id: String, cx: &mut Context<Self>) {
         let Some(ContextItem::Link { url, title, source, added_by, scope, .. }) = self.board.as_ref().and_then(|b| b.contexts.get(&item_id)).cloned() else { return };
-        if added_by != self.my_id() || self.refreshing_context.contains(&item_id) || self.agent_fetching_context.contains_key(&item_id) {
+        if added_by != self.my_id() || self.refreshing_context.contains(&item_id) {
             return;
         }
         let read = (source != ContextSource::Link).then(|| self.direct_read(&url, source, Some(title))).flatten();

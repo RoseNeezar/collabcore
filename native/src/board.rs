@@ -31,57 +31,6 @@ pub enum DirectLookup {
     None,
 }
 
-impl DirectLookup {
-    pub fn short_label(&self) -> String {
-        match self {
-            Self::Default => "Default lookup server".into(),
-            Self::Custom { server } => server.clone(),
-            Self::None => "Same network only".into(),
-        }
-    }
-}
-
-/// Validates `host:port` (or `[ipv6]:port`) for custom Direct lookup servers, matching the room service validator.
-pub fn is_valid_host_port(v: &str) -> bool {
-    if v.len() < 3 || v.len() > 255 {
-        return false;
-    }
-    if v.contains("://")
-        || v.chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\\' | '@'))
-    {
-        return false;
-    }
-    let (host, port_str) = if v.starts_with('[') {
-        let Some((h, p)) = v.strip_prefix('[').and_then(|rest| rest.split_once("]:")) else {
-            return false;
-        };
-        if h.is_empty() || !h.contains(':') || !h.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') {
-            return false;
-        }
-        (h, p)
-    } else {
-        let Some((h, p)) = v.rsplit_once(':') else {
-            return false;
-        };
-        if h.contains(':') || h.is_empty() || h.len() > 253 || h.starts_with('.') || h.ends_with('.') || h.contains("..") {
-            return false;
-        }
-        if !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
-            return false;
-        }
-        if h.split('.').any(|label| label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')) {
-            return false;
-        }
-        (h, p)
-    };
-    let _ = host;
-    if port_str.is_empty() || port_str.len() > 5 || port_str.starts_with('0') || !port_str.chars().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    port_str.parse::<u16>().is_ok_and(|p| p >= 1)
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SharingMode {
@@ -1531,17 +1480,6 @@ pub fn apply_op(board: &mut Board, op: &Op) {
     }
 }
 
-/// Done and total over the direct children of a card that are not dropped.
-pub fn rollup_of(board: &Board, card_id: &str) -> (usize, usize) {
-    let kids: Vec<ThreadCard> = board
-        .cards
-        .values()
-        .filter_map(ThreadCard::from_json)
-        .filter(|c| c.parent_id.as_deref() == Some(card_id) && c.closed.as_ref().is_none_or(|x| x.as_ != CloseAs::Dropped))
-        .collect();
-    (kids.iter().filter(|c| c.closed.is_some()).count(), kids.len())
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Collision {
     pub a: String,
@@ -1612,7 +1550,7 @@ impl Status {
             Status::Working => "Working",
             Status::NeedsSomeone => "Needs someone",
             Status::InReview => "In review",
-            Status::ReadyToFinish => "Landing",
+            Status::ReadyToFinish => "Merged",
             Status::Idle => "Idle",
             Status::Done => "Done",
             Status::Dropped => "Dropped",

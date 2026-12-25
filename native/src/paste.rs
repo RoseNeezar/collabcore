@@ -1,19 +1,18 @@
 // Paste a link: CollabCore tells what it is, reads it the first way that works, and files it. A connected MCP source is
 // first, then the agent's own connector, then the person's Chrome, with no question in between. A Figma design goes to the
 // screen map, everything else to the sources. When nothing can read it, the link itself is kept and one action can fix it.
-use crate::app::{AgentFetchPlan, BoardView, CollabCore, ContextMenuTarget};
-use crate::board::{ContextItem, ContextMap, ContextScope, ContextSource, ContextVia, Ingested, MapItem, MapItemKind, MapSource, Op, SharingMode, ThreadCard, apply_op, default_title_for_url, is_https_url};
+use crate::app::{AgentFetchPlan, BoardView, CollabCore};
+use crate::board::{ContextItem, ContextMap, ContextScope, ContextSource, ContextVia, Ingested, MapItem, MapItemKind, MapSource, Op, SharingMode, apply_op, default_title_for_url, is_https_url};
 use crate::chrome::{self, ChromeError, ChromePage, Reader};
 use crate::context_adapter::{MAX_STORED_TEXT_CHARS, McpSupport, NormalizedContext, adapter_for, cap_text, cap_title};
 use crate::figma;
 use crate::maps::{MapError, content_id, safe_url, upload_raws};
 use crate::t3;
-use crate::ui::{Kind, LINE, MUTED, PANEL, TEXT, WARN, button, c, link, text_input};
+use crate::ui::{Kind, LINE, MUTED, PANEL, TEXT, WARN, button, c, link};
 use futures::StreamExt;
 use gpui_kit::TestSupportExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -82,7 +81,7 @@ pub struct PasteUi {
     /// Sources the agent has no working connector for, since the app started: the next link goes straight to Chrome.
     no_connector: Vec<ContextSource>,
     /// Screen maps that a pasted Figma link builds or refreshes now.
-    maps: Vec<(String, PasteFlow)>,
+    pub maps: Vec<(String, PasteFlow)>,
     /// In automation (COLLABCORE_NO_CLIPBOARD), the clipboard Cmd+V reads instead of the real one.
     pub test_clipboard: Option<String>,
 }
@@ -102,15 +101,9 @@ fn design_key(url: &str) -> Option<String> {
 }
 
 impl CollabCore {
-    /// The paste bar's Enter and "Add".
-    pub fn submit_paste(&mut self, cx: &mut Context<Self>) {
-        let url = self.inputs.paste_url.read(cx).value().to_string();
-        self.paste_link(url, self.selected.clone(), cx);
-    }
-
     /// Cmd+V on the map with a link on the clipboard.
     pub fn paste_shortcut(&mut self, cx: &mut Context<Self>) {
-        if self.board.is_none() || !matches!(self.view, BoardView::Map) {
+        if self.board.is_none() || self.view != BoardView::Map || self.open_thread.is_some() {
             return;
         }
         let text = if std::env::var_os("COLLABCORE_NO_CLIPBOARD").is_some() {
@@ -221,7 +214,7 @@ impl CollabCore {
                             s.paste_file(&flow, doc, &format!("Read with {who}."), cx);
                             return true;
                         }
-                        Ok(t3::AgentFetchOutcome::NoConnector { .. } | t3::AgentFetchOutcome::AuthRequired { .. }) => s.paste.no_connector.push(flow.source),
+                        Ok(t3::AgentFetchOutcome::NoConnector) => s.paste.no_connector.push(flow.source),
                         _ => {}
                     }
                     false
@@ -302,14 +295,16 @@ impl CollabCore {
         if flow.cancel.load(Ordering::Relaxed) {
             return;
         }
-        let mut flow = flow.clone();
+        let (mut flow, title) = (flow.clone(), doc.title.clone());
         let step = match &flow.item {
             Some(id) => {
                 let changed = self.put_content(id, doc, false, cx);
+                self.main_from(&title, cx);
                 PasteStep::Done(format!("{} {how}", if changed { "Updated." } else { "Nothing new." }))
             }
             None => match self.attach_normalized_context(doc, flow.scope.clone(), cx) {
                 Ok(id) => {
+                    self.main_from(&title, cx);
                     flow.item = Some(id);
                     PasteStep::Done(format!("Added to {}. {how}", self.paste_place(&flow.scope)))
                 }
@@ -348,9 +343,11 @@ impl CollabCore {
     pub(crate) fn paste_map_done(&mut self, map_id: &str, error: Option<&MapError>, cx: &mut Context<Self>) {
         let Some(at) = self.paste.maps.iter().position(|(id, _)| id == map_id) else { return };
         let (_, flow) = self.paste.maps.remove(at);
+        // This link's own line says what went wrong.
+        self.maps.errors.remove(map_id);
         let Some(error) = error else {
             self.design_filed(&flow, map_id, cx);
-            return self.paste_step(&flow, PasteStep::Done("Added to the screen map. Read with Figma.".into()), cx);
+            return self.paste_step(&flow, PasteStep::Done("Its screens are on the tree now. Read with Figma.".into()), cx);
         };
         if matches!(error, MapError::NoConnector(_) | MapError::NeedsSignIn(_)) {
             self.paste.no_connector.push(ContextSource::Figma);
@@ -360,7 +357,9 @@ impl CollabCore {
 
     /// The design is on the map now: its thread uses it, and the bare link that stood in for it goes away.
     fn design_filed(&mut self, flow: &PasteFlow, map_id: &str, cx: &mut Context<Self>) {
-        self.maps.errors.remove(map_id);
+        if let Some(title) = self.board.as_ref().and_then(|b| b.maps.get(map_id)).map(|m| m.title.clone()) {
+            self.main_from(&title, cx);
+        }
         if let ContextScope::Thread { card_id } = &flow.scope
             && self.card(card_id).is_some_and(|c| !c.scope.sources.iter().any(|s| s == map_id))
         {
@@ -416,7 +415,7 @@ impl CollabCore {
             cx.background_executor().spawn(async move { upload_raws(tr, vec![(id, png)], done, errors) }).detach();
         }
         self.design_filed(flow, &map_id, cx);
-        self.paste_step(flow, PasteStep::Done("Added a picture of the design to the screen map.".into()), cx);
+        self.paste_step(flow, PasteStep::Done("Added a picture of the design to the tree.".into()), cx);
     }
 
     // ---------- the person's actions ----------
@@ -458,7 +457,7 @@ impl CollabCore {
         let Some(f) = self.paste.flow.as_mut() else { return };
         let Some(source) = f.offer else { return };
         f.step = PasteStep::Connecting(Box::new(f.step.clone()));
-        self.connect_context_source(source, ContextMenuTarget::Board, window, cx);
+        self.connect_context_source(source, window, cx);
     }
 
     /// True while a pasted link waits on this source's sign-in.
@@ -480,18 +479,6 @@ impl CollabCore {
         }
     }
 
-    /// A file dropped on the project goes to its thread: the selected one, else my main one. The room keeps files on threads only.
-    pub fn drop_context_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let mine = |c: &ThreadCard| c.owner_id == self.my_id();
-        let main = || self.threads_on_board().into_iter().find(|c| mine(c) && c.parent_id.is_none()).map(|c| c.id);
-        let Some(card_id) = self.selected.clone().or_else(main) else {
-            return self.toast("Add a thread first, then drop the file.", cx);
-        };
-        if let Err(e) = self.add_context_file_from_path(&card_id, &path, cx) {
-            self.toast(e, cx);
-        }
-    }
-
     pub fn paste_state(&self) -> serde_json::Value {
         match &self.paste.flow {
             None => serde_json::Value::Null,
@@ -506,12 +493,9 @@ impl CollabCore {
         }
     }
 
-    /// The paste bar at the bottom of the map, with the status line of the link in flight above it.
-    pub fn render_paste_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if std::mem::take(&mut self.paste.clear_input) {
-            self.inputs.paste_url.update(cx, |s, cx| s.set_value("", window, cx));
-        }
-        let status = self.paste.flow.clone().map(|f| {
+    /// Where the pasted link stands, above the box.
+    pub fn render_paste_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.paste.flow.clone().map(|f| {
             let warn = matches!(f.step, PasteStep::Failed(_));
             let retry = |cx: &mut Context<Self>| button("paste-retry", "Try again", Kind::Secondary, false, cx.listener(|s, _, _, cx| s.paste_retry(cx)));
             let open = |label: &str, cx: &mut Context<Self>| button("paste-open-chrome", label.to_string(), Kind::Primary, false, cx.listener(|s, _, _, cx| s.paste_open_chrome(cx)));
@@ -539,6 +523,7 @@ impl CollabCore {
                 .border_1()
                 .border_color(c(LINE))
                 .shadow_lg()
+                .occlude()
                 .child(div().text_size(px(11.5)).text_color(c(MUTED)).truncate().child(f.url.clone()))
                 .child(
                     div()
@@ -550,36 +535,8 @@ impl CollabCore {
                 )
                 .when_some(offer, |d, s| d.child(div().flex().child(button("paste-connect", format!("Connect {} for faster reads", s.label()), Kind::Ghost, false, cx.listener(|s, _, window, cx| s.paste_connect(window, cx))))))
                 .test_support()
-        });
-        div()
-            .occlude()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(8.))
-            .children(status)
-            .child(
-                div()
-                    .id("tools")
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .p(px(6.))
-                    .rounded(px(10.))
-                    .bg(c(PANEL))
-                    .border_1()
-                    .border_color(c(LINE))
-                    .shadow_lg()
-                    .child(div().w(px(340.)).child(text_input("paste-url", &self.inputs.paste_url)))
-                    .child(button("paste-add", "Add", Kind::Secondary, false, cx.listener(|s, _, _, cx| s.submit_paste(cx))))
-                    .child(button("new-thread", "New thread", Kind::Primary, false, cx.listener(|s, _, window, cx| {
-                        let parent = s.selected.clone();
-                        s.open_dialog(parent, window, cx)
-                    }))),
-            )
-            .child(link("board-ctx-add", "Other ways to add", cx.listener(|s, _, _, cx| s.toggle_context_menu(crate::app::ContextMenuTarget::Board, false, cx))))
-            .into_any_element()
+                .into_any_element()
+        })
     }
 }
 

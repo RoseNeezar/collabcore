@@ -3,6 +3,8 @@ mod app;
 mod automation;
 mod board;
 mod chrome;
+#[cfg(feature = "automation")]
+mod connect;
 mod context_adapter;
 mod context_flow;
 mod email;
@@ -27,6 +29,8 @@ mod screens;
 mod sharing;
 mod store;
 mod t3;
+mod tree;
+mod tree_ui;
 mod ui;
 mod update;
 mod webview;
@@ -40,9 +44,9 @@ fn main() {
     let cfg = app::Config {
         data_dir: store::data_dir(),
         room_url: env("COLLABCORE_ROOM_URL", "https://collabcore-room.rforlyffe.workers.dev"),
-        t3_origin: env("T3_ORIGIN", "http://127.0.0.1:3773"),
+        test_t3: cfg!(feature = "automation").then(|| std::env::var("T3_ORIGIN").ok()).flatten().map(|o| o.trim_end_matches('/').to_string()),
     };
-    gpui_kit::application().run(move |cx| {
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         Theme::update(cx, |t| {
@@ -58,7 +62,7 @@ fn main() {
         });
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         // Cmd+V on the map pastes a link; a focused text field keeps its own Cmd+V (its binding is more specific).
-        cx.bind_keys([KeyBinding::new("cmd-v", paste::PasteLink, None)]);
+        cx.bind_keys([KeyBinding::new("cmd-v", paste::PasteLink, None), KeyBinding::new("escape", nav_ui::GoBack, None), KeyBinding::new("cmd-[", nav_ui::GoBack, None)]);
         // e2e runs share the machine with a person at work: no Dock icon, no activation, no key window.
         #[cfg(feature = "automation")]
         let quiet = std::env::var_os("COLLABCORE_AUTOMATION").is_some();
@@ -81,8 +85,10 @@ fn main() {
             ..Default::default()
         };
         let (_window, _view) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| app::CollabCore::new(cfg, window, cx))).expect("open window");
-        let paste_view = _view.clone();
-        cx.on_action(move |_: &paste::PasteLink, cx| paste_view.update(cx, |s, cx| s.paste_shortcut(cx)));
+        let view = _view.clone();
+        cx.on_action(move |_: &paste::PasteLink, cx| view.update(cx, |s, cx| s.paste_shortcut(cx)));
+        let view = _view.clone();
+        cx.on_action(move |_: &nav_ui::GoBack, cx| view.update(cx, |s, cx| s.go_back(cx)));
         #[cfg(feature = "automation")]
         if std::env::var_os("COLLABCORE_AUTOMATION").is_some() {
             automation::start(_window, _view, cx);

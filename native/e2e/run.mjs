@@ -17,7 +17,7 @@ import { makePng, makeTextPng, makeEmlFixtures, makeLedgerEmails, makePdf, LEDGE
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const NATIVE = path.join(ROOT, "native");
 const BIN = path.join(NATIVE, "target/debug/collabcore");
-const T3_ORIGIN = "http://127.0.0.1:3773";
+const T3_ORIGIN = process.env.T3_ORIGIN || "http://127.0.0.1:3773";
 const MODEL = "claudeAgent/claude-haiku-5-5";
 const TAG = Date.now().toString(36);
 const PARENT = `Attach check ${TAG}`;
@@ -27,17 +27,14 @@ const CHILD_GOAL = "Reply with the single word OK.";
 const SHOTS = process.env.SHOTS_DIR;
 const WINID = process.env.WINID_BIN;
 const CONNECT_SHOTS = process.env.CONNECT_SHOTS_DIR;
-const CONTEXT_SHOTS = process.env.CONTEXT_SHOTS_DIR;
-const ADAPTER_SHOTS = process.env.ADAPTER_SHOTS_DIR;
 const SHARING_SHOTS = process.env.SHARING_SHOTS_DIR;
 const PROD_SHOTS = process.env.PROD_SHOTS_DIR;
 const OSS_SHOTS = process.env.OSS_SHOTS_DIR;
-const AGENT_MCP_SHOTS = process.env.AGENT_MCP_SHOTS_DIR;
 const SLEEP_PAUSE_MS = Number(process.env.SLEEP_PAUSE_MS || 28000);
 const OWNER_FIXED_SHOT = process.env.OWNER_FIXED_SHOT;
 const LIVE_ROOM_URL = (process.env.LIVE_ROOM_URL || "").trim().replace(/\/+$/, "");
 const LIVE_ROOM_TOKEN = (process.env.LIVE_ROOM_TOKEN || "").trim();
-const T3_CLI = path.join(os.homedir(), ".t3/bin/t3");
+const T3_CLI = process.env.COLLABCORE_T3_CLI || path.join(os.homedir(), ".t3/bin/t3");
 const LINK_EXPIRED = "That link has expired or was already used. Create a new one in T3 Code.";
 const NO_AUTO_LINK = "Could not create a link automatically. Paste one from T3 Code.";
 const pairingLinks = [];
@@ -62,8 +59,11 @@ function freePort() {
   });
 }
 
+// A busy Mac answers late: E2E_SLOW=4 waits four times as long for everything.
+const SLOW = Number(process.env.E2E_SLOW || 1);
+
 async function waitFor(fn, ms, what) {
-  const end = Date.now() + ms;
+  const end = Date.now() + ms * SLOW;
   let last;
   while (Date.now() < end) {
     last = await fn();
@@ -81,7 +81,7 @@ class App {
     this.log = createWriteStream(path.join(this.data, "..", `${this.name}.log`), { flags: "a" });
     this.proc = spawn(this.bin ?? BIN, [], {
       // No test reads the person's real Chrome: without a stand-in there is no agent app to do it.
-      env: { ...process.env, COLLABCORE_AGENT_HOME: path.join(this.data, "agent-home"), COLLABCORE_CLAUDE: "/nonexistent", COLLABCORE_CODEX: "/nonexistent", COLLABCORE_OPEN: "/usr/bin/true", ...this.env, COLLABCORE_DATA: this.data, COLLABCORE_AUTOMATION: "1", COLLABCORE_NO_OPEN_URL: "1", COLLABCORE_NO_CLIPBOARD: "1" },
+      env: { ...process.env, T3_ORIGIN, COLLABCORE_AGENT_HOME: path.join(this.data, "agent-home"), COLLABCORE_CLAUDE: "/nonexistent", COLLABCORE_CODEX: "/nonexistent", COLLABCORE_OPEN: "/usr/bin/true", ...this.env, COLLABCORE_DATA: this.data, COLLABCORE_AUTOMATION: "1", COLLABCORE_NO_OPEN_URL: "1", COLLABCORE_NO_CLIPBOARD: "1" },
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.proc.stderr.pipe(this.log);
@@ -93,7 +93,7 @@ class App {
   }
   cmd(line) {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`${this.name}: no answer to "${line}"`)), 20000);
+      const timer = setTimeout(() => reject(new Error(`${this.name}: no answer to "${line}"`)), 20000 * SLOW);
       this.pending.push((v) => (clearTimeout(timer), resolve(v)));
       this.proc.stdin.write(line + "\n");
     });
@@ -101,52 +101,11 @@ class App {
   state() {
     return this.cmd("state");
   }
+  // Scrolls a control into view: a node of the tree, or a row of the drawer, the model list or the boards screen.
   async reveal(id) {
-    const inPaneBody =
-      id.startsWith("model-opt-") ||
-      id.startsWith("project-opt-") ||
-      id.startsWith("thread-") ||
-      id === "pick-project" ||
-      id === "pick-model" ||
-      id === "launch" ||
-      id === "tab-attach" ||
-      id === "tab-launch";
-    if (id.startsWith("lane-card-")) {
-      const box = await this.cmd("bounds lanes");
-      for (let i = 0; box.ok && i < 20; i++) {
-        const r = await this.cmd(`bounds ${id}`);
-        const [sx, sy, sw, sh] = (await this.cmd("bounds lanes")).bounds;
-        if (!r.ok) return;
-        const [x, y, w, h] = r.bounds;
-        if (y >= sy && y + h <= sy + sh && x >= sx && x + w <= sx + sw) return;
-        await this.cmd(`scroll ${sx + sw / 2} ${sy + sh / 2} ${x < sx ? sx - x + 8 : x + w > sx + sw ? sx + sw - (x + w) - 8 : 0} ${y < sy ? sy - y + 8 : y + h > sy + sh ? sy + sh - (y + h) - 8 : 0}`);
-      }
-      return;
-    }
-    const containers = inPaneBody
-      ? [
-          ...(id.startsWith("model-opt-") ? ["model-options"] : []),
-          ...(id.startsWith("project-opt-") ? ["project-options"] : []),
-          "pane-body",
-        ]
-      : id === "ctx-strip-add" ||
-          id.startsWith("ctx-chip-") ||
-          id.startsWith("ctx-menu-") ||
-          id.startsWith("ctx-picker-") ||
-          id.startsWith("ctx-pick-") ||
-          id.startsWith("ctx-form-") ||
-          id.startsWith("source-connect-")
-        ? []
-        : id.startsWith("map-") || id.startsWith("pull-")
-            ? ["context-view"]
-            : id.startsWith("screen-frame-") || id.startsWith("region-") || id.startsWith("in-region-")
-              ? ["screen-side"]
-              : id.startsWith("q-") || id.startsWith("in-q-")
-                ? ["questions"]
-                : ["pick-screen", "pane-summary", "panel-body"];
-    for (const cid of containers) {
-      const box = await this.cmd(`bounds ${cid}`);
-      if (!box.ok) continue;
+    if (/^(card|node|screen-frame|port)-/.test(id)) return this.cmd(`reveal ${id}`);
+    for (const cid of [...(id.startsWith("model-opt-") ? ["model-options"] : []), "panel-body", "screen-side", "pick-screen"]) {
+      if (!(await this.cmd(`bounds ${cid}`)).ok) continue;
       let prevY = null;
       for (let i = 0; i < 20; i++) {
         const r = await this.cmd(`bounds ${id}`);
@@ -161,88 +120,133 @@ class App {
       }
     }
   }
-  // The nav merge moved some controls behind a menu, a tab or the Sources drawer.
-  // When an id is not on screen, open its home first (plan §6: every old id stays reachable).
-  openers(id) {
-    if (id === "view-context" || id === "view-screens") return ["view-map", "sources-pill"];
-    if (id === "view-for-you" || id === "view-questions" || id === "view-decisions") return ["view-inbox"];
-    if (id === "view-lanes") return ["view-map"];
-    if (id === "new-thread-empty" || id.startsWith("fy-")) return ["view-inbox", "view-for-you"];
-    if (id === "board-ctx-add") return ["view-map"];
-    if (id.startsWith("ctx-refresh-") || id.startsWith("board-ctx-row-")) return ["view-context"];
-    if ((id.startsWith("map-") && id !== "map-tree" && id !== "map-bar") || id.startsWith("pull-")) return ["view-context"];
-    if (["switch-boards", "room-settings-btn", "imp-sync", "imp-sync-line", "board-project-change", "board-project-none"].includes(id) || id.startsWith("board-project-opt-"))
-      return ["header-more"];
-    if (["new-child", "ask-review", "drop", "tab-attach"].includes(id)) return ["card-more"];
-    if (id.startsWith("scope-map-") || id.startsWith("scope-pages-") || id.startsWith("scope-item-")) return ["scope-edit"];
-    return [];
+  // The click that shows a control which is not on screen.
+  home(id) {
+    if (/^(switch-boards|saved-board-|board-owner-|reset-identity-|board-project|project-folder|import-open|imp-sync|skill-add|room-settings-btn|leave-board|app-version|pick-model)/.test(id)) return "board-name";
+    if (id.startsWith("model-opt-")) return "pick-model";
+    if (id.startsWith("q-") && id !== "q-check") return "view-questions";
+    if (/^(new-child|edit-card|assign-change|ask-review|tab-attach|mark-done|reopen|drop|delete-card)$/.test(id)) return "card-menu-open";
+    if (/^(pane-history|history-all|assignee-row|spec$|spec-edit|scope|endpoints|in-endpoint|proposal-new)/.test(id)) return "card-details";
+    if (/^(view-questions|question-|q-check|log-decision|decision-|notice-|proposal-|inbox-)/.test(id)) return "view-inbox";
+    if (/^(board-name|view-inbox|share-link|person-|paste-url|box-|card-[0-9a-f]{8}|node-|screen-frame-|start-|port-)/.test(id)) return "view-map";
+    return null;
   }
   async open(id) {
-    if (id.startsWith("rail-")) {
-      return this.cardTarget(id.slice(5));
+    // An open board menu takes the first click outside it.
+    const menu = await this.cmd("bounds board-menu");
+    if (menu.ok && id !== "board-name" && !/^(board-name|pick-model)$/.test(this.home(id) ?? "")) {
+      const at = await this.cmd(`bounds ${id}`);
+      const [x, y, w, h] = menu.bounds;
+      if (!at.ok || at.bounds[0] < x || at.bounds[0] > x + w || at.bounds[1] < y || at.bounds[1] > y + h) {
+        await this.cmd("key escape");
+        await sleep(150);
+      }
     }
     const here = async () => (await this.cmd(`bounds ${id}`)).ok;
-    if (await here()) return id;
-    for (const o of this.openers(id)) {
-      if (await here()) break;
-      const t = await this.open(o);
-      await this.reveal(t);
-      await this.cmd(`click ${t}`);
-      // Let the next frame draw before looking for what the click opened.
-      await sleep(150);
-      await this.cmd("bounds root");
-    }
-    return id;
-  }
-  // The old rail row opened a card from any view. Its stand-in is the card on the map; when that card is
-  // outside the visible canvas, the same card in "By person" (a scrolling list) opens it instead.
-  async cardTarget(cardId) {
-    const card = `card-${cardId}`;
-    if (!(await this.cmd(`bounds ${card}`)).ok) await this.cmd("click view-map");
-    const b = (await this.cmd(`bounds ${card}`)).bounds;
-    const cv = (await this.cmd("bounds canvas")).bounds;
-    if (b && cv) {
-      const [x, y, w, h] = b;
-      const [cx, cy, cw, ch] = cv;
-      if (x >= cx && y >= cy + 50 && x + w <= cx + cw && y + h <= cy + ch - 110) return card;
-    }
-    await this.cmd("click view-lanes");
-    return `lane-card-${cardId}`;
+    const home = !(await here()) && this.home(id);
+    if (!home) return;
+    // A thread's panel has its own notices.
+    const drawer = home === "view-inbox" && (await this.state()).drawer;
+    if (drawer === "Inbox" || (drawer === "Card" && id.startsWith("notice-"))) return;
+    if (home === "card-details" && (await this.cmd("bounds assignee-row")).ok) return;
+    await this.open(home);
+    if (await here()) return;
+    await this.reveal(home);
+    await this.cmd(`click ${home}`);
+    // Let the next frame draw before looking for what the click opened.
+    await sleep(150);
+    await this.cmd("bounds root");
   }
   async click(id) {
-    // The old rail row opened a card without leaving the page; go back to that page after the card opens.
-    const before = id.startsWith("rail-") ? (await this.state()).view : null;
-    const r = await this.clickOnce(id);
-    if (before && before !== "map" && before !== "lanes") {
-      const now = (await this.state()).view;
-      if (now !== before) await this.clickOnce(`view-${before}`);
-    }
-    return r;
-  }
-  async clickOnce(id) {
-    const r = await waitFor(async () => {
-      const target = await this.open(id);
-      await this.reveal(target);
-      const r = await this.cmd(`click ${target}`);
-      // A map card stands in for the old rail row: done only once the card is open.
-      if (r.ok && id.startsWith("rail-") && (await this.state()).selected !== id.slice(5)) return false;
+    return waitFor(async () => {
+      await this.open(id);
+      await this.reveal(id);
+      const r = await this.cmd(`click ${id}`);
       return r.ok && r;
-    }, 15000, `${this.name} can click ${id}`).catch(async (e) => {
-      const s = await this.state().catch(() => ({}));
-      console.log(`  ${this.name} could not click ${id}: view ${s.view}, selected ${s.selected}, dialog ${s.dialog}, bounds ${JSON.stringify(await this.cmd(`bounds ${id}`))}`);
-      if (process.env.FAIL_SHOTS_DIR) await this.snapTo(process.env.FAIL_SHOTS_DIR, `fail-${this.name}-${id}.png`, true).catch(() => {});
-      throw e;
-    });
-    return r;
+    }, 15000, `${this.name} can click ${id}`).catch((e) => this.missed(id, e));
+  }
+  // Says where the app is when a control does not show, with a picture.
+  async missed(id, e) {
+    const s = await this.state().catch(() => ({}));
+    console.log(`  ${this.name} could not click ${id}: view ${s.view}, open thread ${s.openThread}, drawer ${s.drawer}, selected ${s.selected}, toast ${s.toast}`);
+    if (process.env.FAIL_SHOTS_DIR) await this.cmd(`picture ${path.join(process.env.FAIL_SHOTS_DIR, `fail-${this.name}-${id}.png`)}`);
+    throw e;
+  }
+  async rightClick(id) {
+    await this.open(id);
+    await this.reveal(id);
+    const [x, y, w] = (await waitFor(async () => { const r = await this.cmd(`bounds ${id}`); return r.ok && r; }, 10000, `${this.name} can right-click ${id}`).catch((e) => this.missed(id, e))).bounds;
+    await this.cmd(`right-click ${x + Math.min(w, 100) / 2} ${y + 10}`);
+    await sleep(100);
   }
   async type(id, text) {
     await this.click(id);
     await this.cmd(`input ${text}`);
   }
   async exists(id) {
-    if (id.startsWith("rail-")) id = `card-${id.slice(5)}`;
-    if (this.openers(id)[0] === "header-more") await this.open(id);
+    await this.open(id);
     return (await this.cmd(`bounds ${id}`)).ok;
+  }
+  async inbox() {
+    if ((await this.state()).drawer !== "Inbox") await this.click("view-inbox");
+  }
+  async questions() {
+    await this.inbox();
+    if (!(await this.cmd("bounds questions-back")).ok) await this.click("view-questions");
+  }
+  // A click on a thread's node: mine fills the window, a teammate's opens in the side panel.
+  async openCard(id) {
+    await this.click(`card-${id}`);
+    return this.until((s) => s.selected === id && (s.openThread === id || s.drawer === "Card"), 5000, "thread opened");
+  }
+  // Opens one item of the context list that shows, so that its buttons are there.
+  async item(id) {
+    if (!(await this.cmd(`bounds ctx-facts-${id}`)).ok) await this.click(`ctx-row-${id}`);
+  }
+  // The side panel of any thread, mine included.
+  async details(id) {
+    const s = await this.state();
+    if (s.drawer === "Card" && s.selected === id) return s;
+    await this.rightClick(`card-${id}`);
+    await this.click("menu-details");
+    return this.until((s) => s.drawer === "Card" && s.selected === id, 5000, "thread panel");
+  }
+  // What a thread knows: my open thread has its own list, a teammate's is in the side panel.
+  async context(id) {
+    const s = await this.openCard(id);
+    if (s.openThread) await this.click("thread-context");
+    return this.until((s) => s.selected === id && (s.drawer === "Context" || s.drawer === "Card"), 5000, "context list");
+  }
+  // A new thread through the box: words, then Enter. It goes under `parent`, or under the main thread.
+  async newThread(title, { goal, parent, assignee } = {}) {
+    // The tree in the state is the one of the last frame: draw first.
+    await this.cmd("bounds root");
+    const main = (await this.state()).tree.main;
+    if (parent ?? main) {
+      await this.rightClick(`card-${parent ?? main}`);
+      await this.click("menu-new-child");
+    }
+    if (assignee) {
+      await this.click("box-builder");
+      await this.click(`builder-${assignee}`);
+    }
+    await this.type("paste-url", title);
+    if (goal) {
+      await this.cmd("key shift-enter");
+      await this.cmd(`input ${goal}`);
+    }
+    await this.cmd("key enter");
+    const s = await this.until((s) => this.card(s, title), 10000, `thread ${title} added`);
+    return this.card(s, title).id;
+  }
+  // The box takes any link: for the thread `card`, or for the main thread.
+  async addLink(url, card) {
+    if (card) {
+      await this.rightClick(`card-${card}`);
+      await this.click("menu-new-child");
+    }
+    await this.type("paste-url", url);
+    await this.cmd("key enter");
   }
   card(s, title) {
     return s.cards.find((c) => c.title === title);
@@ -292,17 +296,8 @@ class App {
   async ossSnap(file) {
     await this.snapTo(OSS_SHOTS, file, true);
   }
-  async agentMcpSnap(file) {
-    await this.snapTo(AGENT_MCP_SHOTS, file, true);
-  }
   async snap(file) {
     await this.snapTo(CONNECT_SHOTS, file);
-  }
-  async ctxSnap(file) {
-    await this.snapTo(CONTEXT_SHOTS, file);
-  }
-  async adapterSnap(file) {
-    await this.snapTo(ADAPTER_SHOTS, file);
   }
   async sharingSnap(file) {
     await this.snapTo(SHARING_SHOTS, file);
@@ -508,6 +503,7 @@ let treeMcp19;
 let driveMcp19;
 let fakeT319;
 let figmaMcp20;
+let figmaMcp24;
 let linearMcp20;
 let demoNotion;
 let demoFigma;
@@ -596,13 +592,8 @@ try {
     let sb = await SB.until((s) => s.screen === "board" && s.live && s.online.includes("Ava"), 25000, "LiveSB joined stored board");
     check(sb.sharingMode === "stored" && sb.hasSharingKey, "LiveSB: joined Stored board by invite link");
 
-    await SA.click("view-map");
-    await SA.until((s) => s.view === "map", 5000, "LiveSA on map");
-    await SA.click("new-thread");
-    await SA.type("in-title", "Live smoke card");
-    await SA.type("in-goal", "Verify card sync and encrypted file sharing");
-    await SA.click("dlg-add");
-    sa = await SA.until((s) => s.cards.some((c) => c.title === "Live smoke card"), 15000, "LiveSA card created");
+    await SA.newThread("Live smoke card", { goal: "Verify card sync and encrypted file sharing" });
+    sa = await SA.state();
     const storedCard = sa.cards.find((c) => c.title === "Live smoke card");
     sb = await SB.until((s) => s.cards.some((c) => c.id === storedCard.id), 15000, "LiveSB received card");
     check(sb.cards.some((c) => c.id === storedCard.id && c.title === "Live smoke card"), "LiveSB: card synced A -> B over WSS");
@@ -610,9 +601,11 @@ try {
     const storedPath = path.join(tmp, "live-stored-smoke.pdf");
     const storedBytes = Buffer.from(`%PDF-1.4\n% LIVE_STORED_${rand}\n` + "S".repeat(24 * 1024) + "\n%%EOF\n");
     writeFileSync(storedPath, storedBytes);
+    await SA.details(storedCard.id);
     const storedFileRes = await SA.cmd(`add-file ${storedPath}`);
     check(storedFileRes.ok, "LiveSA: attached file");
     sa = await SA.until((s) => s.contexts.some((c) => c.id === storedFileRes.id), 15000, "LiveSA file synced");
+    await SA.item(storedFileRes.id);
     await SA.click(`ctx-share-${storedFileRes.id}`);
     sa = await SA.until((s) => s.contexts.find((c) => c.id === storedFileRes.id)?.shared, 20000, "LiveSA shared file");
     check(true, "LiveSA: encrypted and uploaded file to live room");
@@ -625,8 +618,7 @@ try {
       20000,
       "LiveSB sees Ava offline and item shared",
     );
-    await SB.click(`rail-${storedCard.id}`);
-    await SB.until((s) => s.selected === storedCard.id, 5000, "LiveSB opened card");
+    await SB.details(storedCard.id);
     sb = await SB.until(
       (s) => s.contexts.find((c) => c.id === storedFileRes.id)?.fetchState === "ready",
       25000,
@@ -646,7 +638,8 @@ try {
     apps.push(SA);
     SA.start();
     await SA.until((s) => s.screen === "board" && s.live, 25000, "LiveSA2 reopened saved live board");
-    await SA.click(`rail-${storedCard.id}`);
+    await SA.details(storedCard.id);
+    await SA.item(storedFileRes.id);
     await SA.click(`ctx-unshare-${storedFileRes.id}`);
     await SB.until((s) => !s.contexts.find((c) => c.id === storedFileRes.id)?.shared, 15000, "LiveSB sees unshare");
     const delCheck = await fetch(`${LIVE_ROOM_URL}/rooms/${storedRoomId}/content/${storedFileRes.id}`, {
@@ -676,8 +669,6 @@ try {
     await DA.click("continue");
     await DA.until((s) => s.screen === "pick", 5000, "LiveDA pick board");
     await DA.type("in-board", directBoardName);
-    await DA.click("sharing-opt-direct");
-    await DA.until((s) => s.createSharingMode === "direct", 5000, "LiveDA selected direct sharing");
     await DA.click("create-board");
     let da = await DA.until((s) => s.screen === "board" && s.live, 25000, "LiveDA direct board open");
     check(da.sharingMode === "direct" && !da.hasSharingKey, `LiveDA: created Direct board "${directBoardName}"`);
@@ -691,25 +682,20 @@ try {
     let db = await DB.until((s) => s.screen === "board" && s.live && s.online.includes("Ava"), 25000, "LiveDB joined direct board");
     await DA.until((s) => s.online.includes("Ben"), 20000, "LiveDA sees Ben online");
 
-    await DA.click("view-map");
-    await DA.until((s) => s.view === "map", 5000, "LiveDA on map");
-    await DA.click("new-thread");
-    await DA.type("in-title", "Live direct card");
-    await DA.type("in-goal", "Verify direct transfer via live signalling room");
-    await DA.click("dlg-add");
-    da = await DA.until((s) => s.cards.some((c) => c.title === "Live direct card"), 15000, "LiveDA card created");
+    await DA.newThread("Live direct card", { goal: "Verify direct transfer via live signalling room" });
+    da = await DA.state();
     const directCard = da.cards.find((c) => c.title === "Live direct card");
 
     const directPath = path.join(tmp, "live-direct-smoke.pdf");
     const directBytes = Buffer.from(`%PDF-1.4\n% LIVE_DIRECT_${rand}\n` + "D".repeat(24 * 1024) + "\n%%EOF\n");
     writeFileSync(directPath, directBytes);
+    await DA.details(directCard.id);
     const directFileRes = await DA.cmd(`add-file ${directPath}`);
     check(directFileRes.ok, "LiveDA: attached file for direct sharing");
     await DA.until((s) => s.contexts.some((c) => c.id === directFileRes.id), 15000, "LiveDA file synced");
     await DB.until((s) => s.contexts.find((c) => c.id === directFileRes.id)?.shared, 15000, "LiveDB sees direct shared file");
 
-    await DB.click(`rail-${directCard.id}`);
-    await DB.until((s) => s.selected === directCard.id, 5000, "LiveDB opened card");
+    await DB.details(directCard.id);
     db = await DB.until(
       (s) => {
         const c = s.contexts.find((x) => x.id === directFileRes.id);
@@ -753,6 +739,57 @@ try {
   await waitFor(() => fetch(`${roomUrl}/health`).then((r) => r.ok, () => false), 60000, "room /health");
   console.log(`room: wrangler dev on ${roomPort}, data in ${tmp}`);
 
+  // Shared by the scenarios.
+  const connectT3 = async (app) => {
+    await app.until((s) => s.t3 === "needs-auth", 20000, "T3 Code not connected yet");
+    // The app gives T3 Code 12 seconds to sign the web view in. A busy Mac can miss that: try again.
+    const approval = (s) => s.t3 === "awaiting-approval" && s.webview?.shown && s.webview.current?.startsWith(`${T3_ORIGIN}/connect-agent`);
+    for (let left = 5; ; left -= 1) {
+      await app.click("t3-connect");
+      const s = await app.until((s) => approval(s) || s.t3 === "needs-link", 30000, "approval page");
+      if (approval(s)) break;
+      if (!left) throw new Error(`${app.name}: T3 Code did not sign in: ${s.connectError}`);
+      await app.click("connect-cancel");
+    }
+    await app.webClick("Supervised");
+    await waitFor(async () => (await app.cmd("web-find Supervised")).checked, 10000, `${app.name}: Supervised chosen`);
+    await app.webClick("Approve", true);
+    const s = await app.until((s) => s.t3 === "connected" && s.projects.includes("No project") && s.modelKeys.includes(MODEL), 30000, "connected with projects and models");
+    // Every thread of the run starts on the cheap model.
+    await app.click(`model-opt-${s.modelKeys.indexOf(MODEL)}`);
+    await app.cmd("key escape");
+    return app.until((s) => s.chosenModel === MODEL, 5000, "model picked");
+  };
+  // Connects a source the way a person meets it: paste its link, take the offer, sign in. The same link is read again after that.
+  const connectByPaste = async (app, url, source, server) => {
+    await app.addLink(url);
+    await app.until((s) => s.paste?.offer === source && s.paste.step !== "reading", 4 * 60000, `${source} offered`);
+    await app.click("paste-connect");
+    await app.until((s) => s.sourceConnect?.stage === "signing-in" && s.webview?.current?.startsWith(`${server.origin}/authorize`), 20000, `${source} sign-in page`);
+    await app.webClick("Approve access", false, "source-connect-view");
+    // A web view click now and then lands before the page settles; one more click if the sign-in is still open.
+    if (!(await app.until((s) => !s.sourceConnect, 8000, "sign-in closed").catch(() => false))) await app.webClick("Approve access", false, "source-connect-view");
+    return app.until((s) => s.connectedSources?.includes(source.toLowerCase().replace(" ", "-")), 20000, `${source} connected`);
+  };
+  // A Notion or Drive link becomes a source; "Add the pages under it" makes a map of its tree.
+  const mapPages = async (app, url) => {
+    if (!(await app.state()).contexts.some((c) => c.url === url)) await app.addLink(url);
+    const s = await app.until((s) => s.contexts.some((c) => c.url === url) && s.paste?.step !== "reading", 60000, `${url} is a source`);
+    const id = s.contexts.find((c) => c.url === url).id;
+    await app.click(`node-source-${id}`);
+    await app.click(`ctx-map-${id}`);
+  };
+  // A thread that nobody started yet. The box starts my own thread at once, so the plan comes in the way a teammate's app sends it.
+  const planThread = async (app, title, goal, { parent, assignee } = {}) => {
+    const { me, shareLink } = await app.state();
+    const { roomId, secret } = parseRoomLink(shareLink);
+    const id = randomUUID();
+    const card = { id, kind: "thread", x: 0, y: 0, updatedAt: new Date().toISOString(), ownerId: me.id, parentId: parent ?? null, title, goal, t3: null, facts: null, closed: null, ...(assignee ? { assigneeId: assignee } : {}) };
+    await sendRawWsOp(roomPort, roomId, secret, me, { op: "card.add", card }, memberSecretOf(app));
+    await app.until((s) => app.card(s, title), 10000, `planned thread ${title} added`);
+    return id;
+  };
+
   // Scenarios 1 to 8 (not re-indented): they share apps A and B.
   if ([1, 2, 3, 4, 5, 6, 7, 8].some(runs)) {
   const A = new App("A", dataA, { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_MCP_NOTION_URL: fakeMcp.url });
@@ -763,40 +800,28 @@ try {
 
   console.log("scenario 1: attach");
   await A.until((s) => s.screen === "name", 20000, "first run");
-  await A.shot("e2e-first-run.png");
   await A.type("in-name", "Ava");
   await A.click("continue");
   await A.until((s) => s.screen === "pick", 5000, "pick a board");
   await A.type("in-board", `Team board ${TAG}`);
-  await A.click("sharing-opt-none");
   await A.click("create-board");
   let a = await A.until((s) => s.screen === "board" && s.live, 20000, "board open");
-  check(a.board === `Team board ${TAG}`, "A shows the board name");
+  check(a.board === `Team board ${TAG}` && a.sharingMode === "direct", "A shows the board name, and a new board shares directly");
+  check(a.view === "map" && (await A.exists("empty-board")) && (await A.exists("paste-url")), "A: an empty board shows one line and the box");
   a = await A.until((s) => s.t3 === "needs-auth", 20000, "T3 Code not connected yet");
-  check(await A.exists("t3-connect"), "A: a fresh data dir is not connected, and the rail offers Connect");
+  check(await A.exists("t3-connect"), "A: a fresh data dir is not connected, and the tree offers Connect");
   // Nothing is pasted: the app makes the pairing link itself with T3 Code's `t3` command (label "CollabCore").
-  await A.click("t3-connect");
-  // `bounds` draws a frame first: a test window that other apps cover does not draw on its own.
-  a = await A.until((s) => s.t3 === "awaiting-approval" && s.webview?.shown && s.webview.current?.startsWith(`${T3_ORIGIN}/connect-agent`), 30000, "approval page in the app");
-  check((await A.exists("connect-title")) && (await A.exists("connect-view")), "A: T3 Code's approval page (/connect-agent) opens inside CollabCore, no browser");
-  await A.webClick("Supervised");
-  await waitFor(async () => (await A.cmd("web-find Supervised")).checked, 10000, "Supervised chosen on T3 Code's page");
-  check(true, "A: a real click on T3 Code's page chooses Supervised");
-  await A.snap("2-approval-page.png");
-  await A.webClick("Approve", true);
-  a = await A.until((s) => s.t3 === "connected" || s.t3.startsWith("failed"), 30000, "connected after approving");
-  check(a.t3 === "connected" && !(await A.exists("connect")), `A: approving Supervised connects T3 Code (${a.t3}) and closes the connect screen`);
-  check(a.view === "map" && (await A.exists("paste-url")) && (await A.exists("new-thread")), "A: opens on the Map with the paste bar and New thread");
-  await A.click("view-for-you");
-  a = await A.until((s) => s.view === "for-you", 5000, "A on For you");
-  check(
-    a.headline === "Nothing needs you right now" && (await A.exists("headline")) && (await A.exists("new-thread-empty")),
-    `A: Inbox opens on Needs you ("${a.headline}") with a New thread button on the empty board`,
-  );
-  check(
-    (await A.exists("view-map")) && (await A.exists("view-inbox")) && (await A.exists("view-for-you")) && a.people.length === 1 && a.people[0].name === "Ava" && a.people[0].presence === "you",
-    "A: the sidebar has Map and Inbox (on Needs you) and lists Ava as you",
-  );
+  a = await connectT3(A);
+  check(a.t3 === "connected" && !(await A.exists("connect")), "A: T3 Code's approval page opens inside CollabCore; approving Supervised connects T3 Code and closes the connect screen");
+  await A.click("board-project-change");
+  await A.click(`board-project-opt-${a.projects.indexOf("No project")}`);
+  a = await A.until((s) => s.boardProject === "No project", 10000, "board project set");
+  await A.cmd("key escape");
+  await A.inbox();
+  a = await A.state();
+  check(a.inbox.length === 0 && (await A.exists("inbox-empty")), "A: the Inbox of a new board says that nothing waits");
+  await A.click("panel-close");
+  check((await A.exists(`person-${a.me.id}`)) && a.people.length === 1 && a.people[0].name === "Ava" && a.people[0].presence === "you", "A: the top bar shows Ava");
 
   await A.click("share-link");
   a = await A.state();
@@ -816,205 +841,138 @@ try {
   a = await A.until((s) => s.online.includes("Ben"), 10000, "Ben online");
   b = await B.until((s) => s.online.includes("Ava"), 10000, "Ava online");
   check(a.online.includes("Ben") && b.online.includes("Ava"), "presence: each sees the other online");
-  check(
-    a.hereNow === "2 of 2 here now" && (await A.exists("here-now")) && a.people.find((p) => p.name === "Ben")?.presence === "here now",
-    `A: header reads "${a.hereNow}" and the rail shows Ben here now`,
-  );
+  check((await A.exists(`person-${b.me.id}`)) && a.people.find((p) => p.name === "Ben")?.presence === "here now", "A: the top bar shows Ben, here now");
 
-  await A.click("view-map");
-  a = await A.until((s) => s.view === "map", 5000, "map view");
-  check(await A.exists("new-thread"), "A: Map view has New thread");
-  await A.click("new-thread");
-  await A.type("in-title", PARENT);
-  await A.type("in-goal", PARENT_GOAL);
-  await A.click("dlg-add");
-  a = await A.until((s) => A.card(s, PARENT) && s.selected === A.card(s, PARENT).id, 10000, "parent card added and selected");
-  const parentId = A.card(a, PARENT).id;
-  check(A.card(a, PARENT).goal === PARENT_GOAL, "A: card has the goal");
-  check((await A.exists(`rail-${parentId}`)) && a.people[0].threads.some((t) => t.title === PARENT && t.status === "Not started"), "A: rail lists the new thread under Ava as Not started");
+  const parentId = await A.newThread(PARENT, { goal: PARENT_GOAL });
+  a = await A.state();
+  check(a.tree.main === parentId && a.openThread === null && A.card(a, PARENT).goal === PARENT_GOAL && A.card(a, PARENT).status === "Not started", "A: the first words in the box are the main thread, with their goal, and nothing starts");
+  // A thread that Ava already has in T3 Code, made here so that no real one is touched.
+  const aToken = () => JSON.parse(readFileSync(path.join(dataA, "auth.json"), "utf8")).tokens.access_token;
+  const projects = (await mcp(aToken(), "t3_project_list", { limit: 100 }))?.result?.structuredContent?.projects ?? [];
+  const seeded = (await mcp(aToken(), "t3_thread_launch", {
+    projectId: projects.find((p) => p.title === "No project")?.id,
+    title: `Existing thread ${TAG}`,
+    message: CHILD_GOAL,
+    modelSelection: { instanceId: MODEL.split("/")[0], model: MODEL.split("/")[1] },
+    clientRequestId: `collabcore-e2e:${TAG}`,
+  }))?.result?.structuredContent?.threadId;
+  check(!!seeded, "setup: Ava has a thread in T3 Code");
+  extraThreadsToArchive.push({ dataDir: dataA, threadId: seeded });
+  await A.details(parentId);
   await A.click("tab-attach");
+  await A.type("in-search", `Existing thread ${TAG}`);
   await A.until((s) => s.threads > 0, 15000, "thread list loaded");
-  await A.shot("e2e-attach-A.png");
   await A.click("thread-0");
-  a = await A.until((s) => /^t3code:\/\/threads\//.test(A.card(s, PARENT)?.link ?? "") && A.card(s, PARENT).status !== "Not started", 20000, "attached and has facts");
-  check(true, `A: attached, link ${A.card(a, PARENT).link}, status ${A.card(a, PARENT).status}`);
-  await A.snap("3-connected-board.png");
+  a = await A.until((s) => A.card(s, PARENT)?.threadId === seeded && A.card(s, PARENT).status !== "Not started", 20000, "attached and has facts");
+  check(/^t3code:\/\/threads\//.test(A.card(a, PARENT).link), `A: attached an existing thread, link ${A.card(a, PARENT).link}, status ${A.card(a, PARENT).status}`);
 
   b = await B.until((s) => {
     const c = B.card(s, PARENT);
-    return c && c.owner === "Ava" && c.goal === PARENT_GOAL && /^(Working|Idle|Needs someone|In review|Landing)$/.test(c.status);
+    return c && c.owner === "Ava" && c.goal === PARENT_GOAL && /^(Working|Idle|Needs someone|In review|Merged)$/.test(c.status);
   }, 20000, "teammate card with status");
   check(true, `B sees Ava's card, goal and status "${B.card(b, PARENT).status}"`);
-  const parentStatus = B.card(b, PARENT).status;
-  await B.click("view-for-you");
-  b = await B.until((s) => s.view === "for-you", 5000, "B on For you");
-  const parentRow = b.forYou.find((g) => g.group === parentStatus)?.rows.find((r) => r.title === PARENT);
-  check(b.view === "for-you" && parentRow?.reason.includes("Ava") && parentRow?.action === "View" && (await B.exists(`fy-${parentId}`)), `B: For you lists Ava's thread under "${parentStatus}" with a View button`);
-  await B.click("view-lanes");
-  await B.until((s) => s.view === "lanes", 5000, "lanes view");
-  check(
-    (await B.exists(`lane-${a.me.id}`)) && (await B.exists(`lane-${b.me.id}`)) && (await B.exists(`lane-card-${parentId}`)),
-    "B: Lanes has a lane for Ava and for Ben, with Ava's card in Ava's lane",
-  );
-  await B.click("view-map");
-  await B.until((s) => s.view === "map", 5000, "map view on B");
 
-  const bounds = (await B.cmd(`bounds card-${parentId}`)).bounds;
-  const [x0, y0] = [A.card(a, PARENT).x, A.card(a, PARENT).y];
-  const [cx, cy] = [bounds[0] + bounds[2] / 2, bounds[1] + 24];
-  await B.cmd(`drag ${cx} ${cy} ${cx + 160} ${cy + 110}`);
-  a = await A.until((s) => {
-    const c = A.card(s, PARENT);
-    return c.x - x0 > 80 && c.y - y0 > 60;
-  }, 10000, "drag synced");
-  check(true, `B's drag moved the card on A by (${A.card(a, PARENT).x - x0}, ${A.card(a, PARENT).y - y0})`);
-  await A.shot("e2e-board-A.png");
-
-  if (await A.exists("panel-close")) await A.click("panel-close");
+  await A.click("panel-close");
   await A.until((s) => s.selected === null, 5000, "panel closed");
-  let under = (await A.cmd(`bounds card-${parentId}`)).bounds;
+  const [bx, by, bw] = (await B.cmd(`bounds card-${parentId}`)).bounds;
+  const aNode = (await A.state()).tree.nodes.find((n) => n.id === `card-${parentId}`).rect;
+  await B.cmd(`drag ${bx + bw / 2} ${by + 24} ${bx + bw / 2 + 160} ${by + 134}`);
+  const moved = (await B.cmd(`bounds card-${parentId}`)).bounds;
+  check(moved[0] - bx > 80 && moved[1] - by > 60, `B: a drag moves the thread on Ben's machine by (${Math.round(moved[0] - bx)}, ${Math.round(moved[1] - by)})`);
+  await sleep(1000);
+  check(JSON.stringify((await A.state()).tree.nodes.find((n) => n.id === `card-${parentId}`).rect) === JSON.stringify(aNode), "A: Ben's drag does not move the thread on Ava's machine");
+  await B.click("tidy-up");
+  await B.until((s) => JSON.stringify(s.tree.nodes.find((n) => n.id === `card-${parentId}`).rect) === JSON.stringify(aNode), 5000, "B: Tidy up puts the thread back");
+
+  // The panel must not cover the thread it is about.
   const full = (await A.state()).canvas;
-  await A.cmd(`scroll ${full[0] + 30} ${full[1] + full[3] - 30} ${full[0] + full[2] - 200 - under[0]} 0`);
+  let under = (await A.cmd(`bounds card-${parentId}`)).bounds;
+  await A.cmd(`scroll ${full[0] + 30} ${full[1] + 120} ${full[0] + full[2] - under[2] - 20 - under[0]} 0`);
   under = (await A.cmd(`bounds card-${parentId}`)).bounds;
-  await A.click(`card-${parentId}`);
-  await A.until((s) => s.selected === parentId, 5000, "parent selected");
+  await A.cmd(`right-click ${under[0] + 40} ${under[1] + 10}`);
+  await A.click("menu-details");
+  await A.until((s) => s.drawer === "Card" && s.selected === parentId, 5000, "parent's panel open");
   const [kx, ky, kw, kh] = (await A.cmd(`bounds card-${parentId}`)).bounds;
-  const [vx, vy, vw, vh] = (await A.state()).canvas;
-  check(
-    under[0] + under[2] > vx + vw && kx >= vx && kx + kw <= vx + vw && ky >= vy && ky + kh <= vy + vh && Math.abs(kx + kw / 2 - (vx + vw / 2)) < 2,
-    `A: selecting a card under the panel (x ${under[0]}..${under[0] + under[2]}) brought it into the ${vw}px canvas (x ${kx}..${kx + kw})`,
-  );
+  const panelAt = (await A.cmd("bounds panel")).bounds;
+  check(under[0] + under[2] > panelAt[0] && kx >= full[0] && kx + kw <= panelAt[0] && ky >= full[1] && ky + kh <= full[1] + full[3], `A: a thread under the panel (x ${Math.round(under[0])}..${Math.round(under[0] + under[2])}) comes into view beside it (x ${Math.round(kx)}..${Math.round(kx + kw)}, panel from ${Math.round(panelAt[0])})`);
+  await A.click("panel-close");
 
   console.log("scenario 2: launch");
-  await A.click(`card-${parentId}`);
-  await A.until((s) => s.selected === parentId, 5000, "parent selected");
-  await A.click("new-thread");
-  await A.type("in-title", CHILD);
-  await A.type("in-goal", CHILD_GOAL);
-  await A.click("dlg-add");
-  a = await A.until((s) => A.card(s, CHILD) && s.selected === A.card(s, CHILD).id, 10000, "child card added and selected");
-  const childId = A.card(a, CHILD).id;
+  const childId = await planThread(A, CHILD, CHILD_GOAL, { parent: parentId });
+  a = await A.state();
   check(A.card(a, CHILD).parentId === parentId, "A: child is part of the parent");
   b = await B.until((s) => B.card(s, CHILD), 10000, "child on B");
   check(B.card(b, CHILD).status === "Not started" && B.card(b, CHILD).parentId === parentId, 'B: child is "Not started" under the parent');
-
   a = await A.until((s) => s.projects.includes("No project") && s.modelKeys.includes(MODEL), 15000, "projects and models loaded");
 
-  console.log("scenario 2a: connect Notion MCP, pick item, add link & file, launch with fetched text");
+  console.log("scenario 2a: connect Notion from a pasted link, add a link and a file, start with the text that was read");
   const NOTION_URL = "https://www.notion.so/Checkout-spec-0123456789abcdef0123456789abcdef";
   const NOTION_PASTE_URL = "https://www.notion.so/Auth-rollout-fedcba9876543210fedcba9876543210";
-  const FIGMA_URL = "https://www.figma.com/file/abc123/Mobile-flow";
+  const NOTION_FAIL_URL = "https://www.notion.so/Failing-page-11112222333344445555666677778888";
+  const WEB_URL = "https://docs.acme.example/mobile-flow";
   const sampleFile = path.join(tmp, "payments-api.pdf");
   writeFileSync(sampleFile, "%PDF-1.4\n% CollabCore context e2e test file\n" + "x".repeat(4096));
 
-  // Connect Notion through the app's own WKWebView OAuth flow against fake-mcp
-  await A.click("board-ctx-add");
-  await A.until((s) => s.contextMenu, 5000, "A: context menu opened");
-  await A.click("ctx-menu-notion");
-  await A.until(
-    (s) => s.sourceConnect?.source === "notion" && s.sourceConnect?.stage === "signing-in" && s.webview?.shown && s.webview.current?.startsWith(`${fakeMcp.origin}/authorize`),
-    20000,
-    "A: Notion OAuth sign-in page loaded in WKWebView",
-  );
-  await A.webClick("Approve access", false, "source-connect-view");
-  a = await A.until(
-    (s) => s.connectedSources?.includes("notion") && s.contextPicker?.source === "notion" && !s.contextPicker.loading && s.contextPicker.hits.length >= 2,
-    20000,
-    "A: Notion connected and picker populated",
-  );
-  const authPath = path.join(dataA, "context-auth.json");
-  const authMode = statSync(authPath).mode & 0o777;
+  // The agent has no Notion connector and this run has no Chrome, so the app offers its own sign-in, here against fake-mcp.
+  await connectByPaste(A, NOTION_URL, "Notion", fakeMcp);
+  const authMode = statSync(path.join(dataA, "context-auth.json")).mode & 0o777;
   check(
     authMode === 0o600 && fakeMcp.control.stats.registrations >= 1 && fakeMcp.control.stats.tokenExchanges >= 1,
     `A: connected Notion via OAuth+PKCE+DCR and stored private token (mode 0o${authMode.toString(8)})`,
   );
-  await A.adapterSnap("2-picker.png");
-
-  // Pick Checkout spec for whole board from the picker (no URL pasting!)
-  await A.click("ctx-pick-0");
-  a = await A.until((s) => s.contexts.some((c) => c.kind === "link" && c.title === "Checkout spec" && c.scope === "board"), 15000, "picked Notion page added");
+  a = await A.until((s) => s.contexts.some((c) => c.title === "Checkout spec" && c.via === "mcp" && c.scope === "board"), 15000, "the pasted page is read once Notion is connected");
   const notionCtx = a.contexts.find((c) => c.title === "Checkout spec");
   const localCacheFile = path.join(dataA, "context-cache", `${notionCtx.id}.md`);
   check(
-    notionCtx.source === "Notion" &&
+    a.contexts.length === 1 &&
+      notionCtx.source === "Notion" &&
       notionCtx.url === NOTION_URL &&
-      notionCtx.via === "mcp" &&
       notionCtx.docKind === "page" &&
       typeof notionCtx.fetchedAt === "string" &&
       notionCtx.hasLocalText === true &&
       existsSync(localCacheFile) &&
       (statSync(localCacheFile).mode & 0o777) === 0o600 &&
       readFileSync(localCacheFile, "utf8").includes("UNIQUE_MCP_BODY_V1") &&
-      (await A.exists(`pane-ctx-row-${notionCtx.id}`)),
-    "A: picked Notion item via adapter with fetched title, metadata, and private 0o600 cached text",
+      (await A.exists(`node-source-${notionCtx.id}`)),
+    "A: the pasted Notion page is one source on the tree, with its title, kind, and private 0o600 cached text",
   );
 
-  // Thread-scoped link (Figma — opens clean link form with no dead-end signup/client-ID prompt)
-  await A.click("ctx-add-btn");
-  await A.click("ctx-menu-figma");
-  a = await A.until((s) => s.contextForm?.source === "figma", 5000, "A: Figma link form opened");
-  check(
-    !a.contextForm?.fallbackReason && !(await A.exists("ctx-fallback-reason")),
-    "A: Figma opens clean link form with no dead-end sign-in or client-ID prompt",
-  );
-  await A.type("in-context-url", FIGMA_URL);
-  await A.type("in-context-title", "Figma mobile flow");
-  await A.click("ctx-form-submit");
-  a = await A.until((s) => s.contexts.some((c) => c.kind === "link" && c.title === "Figma mobile flow" && c.scope === "thread" && c.cardId === childId), 10000, "thread Figma link added");
-  const figmaCtx = a.contexts.find((c) => c.title === "Figma mobile flow");
-  check(figmaCtx.source === "Figma" && figmaCtx.via === "link" && (await A.exists(`pane-ctx-row-${figmaCtx.id}`)), "A: added thread-scoped Figma link and sees it in own pane");
+  // A link for one thread: nobody can read this address, so only the link is kept.
+  await A.addLink(WEB_URL, childId);
+  a = await A.until((s) => s.contexts.some((c) => c.url === WEB_URL) && s.paste?.url === WEB_URL && s.paste.step !== "reading", 60000, "thread link added");
+  const webCtx = a.contexts.find((c) => c.url === WEB_URL);
+  check(webCtx.scope === "thread" && webCtx.cardId === childId && !webCtx.hasLocalText && webCtx.title === "mobile flow", `A: a link nobody can read stays on its thread as a link, with no made-up text ("${a.paste.line}")`);
 
-  // Thread-scoped local file via automation hook
+  await A.details(childId);
   const fileRes = await A.cmd(`add-file ${sampleFile}`);
   check(fileRes.ok && typeof fileRes.id === "string", "A: added file context via automation hook");
   a = await A.until((s) => s.contexts.some((c) => c.id === fileRes.id && c.kind === "file"), 10000, "file context synced");
   const fileCtx = a.contexts.find((c) => c.id === fileRes.id);
   check(
-    fileCtx.name === "payments-api.pdf" &&
-      fileCtx.scope === "thread" &&
-      fileCtx.cardId === childId &&
-      typeof fileCtx.localPath === "string" &&
-      fileCtx.localPath.includes("context-files") &&
-      (await A.exists(`pane-ctx-row-${fileCtx.id}`)),
-    `A: file context stored locally at ${fileCtx.localPath} and shown in own pane`,
+    fileCtx.name === "payments-api.pdf" && fileCtx.scope === "thread" && fileCtx.cardId === childId && typeof fileCtx.localPath === "string" && fileCtx.localPath.includes("context-files"),
+    `A: file context stored locally at ${fileCtx.localPath}`,
   );
+  check((await A.exists(`ctx-row-${webCtx.id}`)) && (await A.exists(`ctx-row-${fileCtx.id}`)) && (await A.exists(`ctx-row-${notionCtx.id}`)), "A: the thread's Context lists its own link and file, and the project's page");
 
-  // Verify layout bug fix 1: + Add context button is NOT clipped with 3 items in own pane
-  {
-    const sumB = (await A.cmd("bounds pane-summary")).bounds;
-    const addB = (await A.cmd("bounds ctx-add-btn")).bounds;
-    check(
-      sumB && addB && addB[1] >= sumB[1] && addB[1] + addB[3] <= sumB[1] + sumB[3],
-      "A: + Add context button is visible and unclipped inside own-pane summary with 3 items",
-    );
-  }
-
-  await A.click("pick-project");
-  await A.click(`project-opt-${a.projects.indexOf("No project")}`);
-  await A.click("pick-model");
-  await A.click(`model-opt-${a.modelKeys.indexOf(MODEL)}`);
-  await A.shot("e2e-launch-form-A.png");
   a = await A.state();
-  check(a.chosenProject === "No project" && a.chosenModel === MODEL, `A: launching in "No project" on ${MODEL}`);
-  await A.click("launch");
+  check(a.chosenProject === "No project" && a.chosenModel === MODEL, `A: starting in "No project" on ${MODEL}`);
+  await A.openCard(childId);
   a = await A.until((s) => A.card(s, CHILD).threadId, 30000, "launched");
   launchedThreadId = A.card(a, CHILD).threadId;
-  check(/^t3code:\/\/threads\/[^/]+\/[^/]+$/.test(A.card(a, CHILD).link), `A: launched thread ${launchedThreadId}`);
+  check(/^t3code:\/\/threads\/[^/]+\/[^/]+$/.test(A.card(a, CHILD).link), `A: a click on the thread started it (${launchedThreadId})`);
   check(
     a.lastLaunchMessage?.includes(NOTION_URL) &&
       a.lastLaunchMessage?.includes("Checkout spec") &&
       a.lastLaunchMessage?.includes("UNIQUE_MCP_BODY_V1") &&
-      a.lastLaunchMessage?.includes(FIGMA_URL) &&
-      a.lastLaunchMessage?.includes("Figma mobile flow") &&
+      a.lastLaunchMessage?.includes(WEB_URL) &&
       a.lastLaunchMessage?.includes(fileCtx.localPath),
     "A: launch message included fetched Notion text, both links, and the local file path",
   );
   {
-    const token = JSON.parse(readFileSync(path.join(dataA, "auth.json"), "utf8")).tokens.access_token;
-    const readRes = await mcp(token, "t3_thread_read", { threadId: launchedThreadId, maxCharsPerItem: 20000 });
+    const readRes = await mcp(aToken(), "t3_thread_read", { threadId: launchedThreadId, maxCharsPerItem: 20000 });
     const rawRead = JSON.stringify(readRes);
     check(
-      rawRead.includes(NOTION_URL) && rawRead.includes("UNIQUE_MCP_BODY_V1") && rawRead.includes(FIGMA_URL) && rawRead.includes(fileCtx.localPath),
+      rawRead.includes(NOTION_URL) && rawRead.includes("UNIQUE_MCP_BODY_V1") && rawRead.includes(WEB_URL) && rawRead.includes(fileCtx.localPath),
       "T3 Code: launched thread's stored message received fetched Notion text, links, and local file path",
     );
   }
@@ -1023,427 +981,122 @@ try {
   b = await B.until((s) => B.card(s, CHILD).status === "Idle", 180000, "child Idle");
   b = await B.until((s) => /\S/.test(B.card(s, CHILD).latest ?? ""), 20000, "latest line");
   check(true, `B: child Idle with latest line "${B.card(b, CHILD).latest}"`);
-  await B.shot("e2e-board-B.png");
 
-  await B.click("view-for-you");
-  b = await B.until((s) => s.view === "for-you" && s.forYou.find((g) => g.group === "Idle")?.rows.some((r) => r.title === CHILD), 5000, "child in For you");
-  check((await B.exists(`fy-${childId}`)) && b.forYou.find((g) => g.group === "Idle").rows.find((r) => r.title === CHILD).reason === "Ava", 'B: For you lists the child under "Idle" as Ava\'s');
-  await B.click(`fy-act-${childId}`);
-  await B.until((s) => s.selected === childId, 5000, "B opened the child");
+  b = await B.openCard(childId);
   check(
-    (await B.exists("pane-notice")) && !(await B.exists("in-edit-title")) && !(await B.exists("mark-done")) && !(await B.exists("open-in-t3")) && !(await B.exists("thread-view")),
-    "B: View opens the teammate pane: summary notice, no edit fields, actions, Open in T3 Code or chat",
+    b.drawer === "Card" && b.openThread === null && !(await B.exists("mark-done")) && !(await B.exists("edit-card")) && !(await B.exists("open-in-t3")) && !(await B.exists("thread-view")) && (await B.exists("panel-latest")),
+    "B: a teammate's thread opens in the side panel: its latest line, no edit or done actions and no chat",
   );
-  b = await B.state();
-  const bFileCtx = b.contexts.find((c) => c.id === fileCtx.id);
-  const bNotionCtx = b.contexts.find((c) => c.id === notionCtx.id);
   check(
-    (await B.exists("team-context")) &&
-      (await B.exists(`pane-ctx-row-${notionCtx.id}`)) &&
-      (await B.exists(`pane-ctx-row-${figmaCtx.id}`)) &&
-      (await B.exists(`pane-ctx-row-${fileCtx.id}`)) &&
-      !(await B.exists("ctx-add-btn")) &&
-      !(await B.exists(`ctx-del-${notionCtx.id}`)) &&
-      !(await B.exists(`ctx-refresh-${notionCtx.id}`)) &&
-      bNotionCtx &&
-      bNotionCtx.title === "Checkout spec" &&
-      bNotionCtx.docKind === "page" &&
-      bNotionCtx.via === "mcp" &&
-      typeof bNotionCtx.fetchedAt === "string" &&
-      bNotionCtx.hasLocalText === false &&
-      !existsSync(path.join(dataB, "context-cache", `${notionCtx.id}.md`)) &&
-      bFileCtx &&
-      !bFileCtx.localPath,
-    "B: teammate pane shows MCP metadata read-only with NO private fetched text or local file path leaked",
+    (await B.exists(`ctx-row-${notionCtx.id}`)) && (await B.exists(`ctx-row-${webCtx.id}`)) && (await B.exists(`ctx-row-${fileCtx.id}`)),
+    "B: the panel lists what Ava's thread knows",
   );
-  await B.shot("e2e-panel-teammate-B.png");
-  await B.ctxSnap("5-teammate-pane.png");
-  await B.adapterSnap("4-teammate-pane.png");
+  await B.item(notionCtx.id);
+  check(!(await B.exists(`ctx-del-${notionCtx.id}`)) && !(await B.exists(`ctx-refresh-${notionCtx.id}`)) && !(await B.exists(`ctx-send-${notionCtx.id}`)), "B: only Ava can refresh, send or remove her page");
+  b = await B.until((s) => s.contexts.find((c) => c.id === notionCtx.id)?.hasLocalText, 20000, "Ben's own copy of the page");
+  check(readFileSync(path.join(dataB, "context-cache", `${notionCtx.id}.md`), "utf8").includes("UNIQUE_MCP_BODY_V1"), "B: Ben has the text of Ava's page without a click");
 
-  await A.click(`card-${childId}`);
-  await A.until((s) => s.selected === childId, 5000, "A opened the child");
-  check((await A.exists("team-sees")) && (await A.exists("mark-done")) && (await A.exists("thread-view")) && !(await A.exists("pane-notice")), "A: own pane shows what the team sees, Mark done and the T3 Code view");
+  await A.openCard(childId);
   const childPage = A.card(a, CHILD).link.replace(/^t3code:\/\/threads\//, `${T3_ORIGIN}/`);
-  a = await A.until((s) => s.webview?.shown && s.webview.current?.startsWith(childPage), 20000, "child's chat in the pane");
-  check(!(await A.exists("pane-connect")), `A: the pane shows the thread's chat at ${a.webview.current} with no second sign-in`);
+  a = await A.until((s) => s.webview?.shown && s.webview.current?.startsWith(childPage), 20000, "child's chat in the window");
+  check((await A.exists("view-map")) && (await A.exists("trail")) && !(await A.exists("pane-connect")), `A: my thread fills the window with its chat at ${a.webview.current}, under one slim bar, with no second sign-in`);
+  const childLines = (s) => s.history.filter((h) => h.card === CHILD).map((h) => h.line);
+  check(["Ava added mobile flow", "Ava added payments-api.pdf"].every((l) => childLines(a).includes(l)), "A: the thread's history has the link and the file");
 
-  // Verify context strip directly above the embedded chat, all 3 chips, AND layout bug fix 2 (single row, no wrap)
-  const stripB = (await A.cmd("bounds context-strip")).bounds;
-  const viewB = (await A.cmd("bounds thread-view")).bounds;
-  const chip0B = (await A.cmd(`bounds ctx-chip-${notionCtx.id}`)).bounds;
-  const stripAddB = (await A.cmd("bounds ctx-strip-add")).bounds;
-  check(
-    stripB &&
-      viewB &&
-      chip0B &&
-      stripAddB &&
-      stripB[1] + stripB[3] <= viewB[1] + 2 &&
-      Math.abs(stripAddB[1] - chip0B[1]) <= 4 &&
-      stripB[3] <= 42 &&
-      (await A.exists(`ctx-chip-${notionCtx.id}`)) &&
-      (await A.exists(`ctx-chip-${figmaCtx.id}`)) &&
-      (await A.exists(`ctx-chip-${fileCtx.id}`)) &&
-      (await A.exists("ctx-strip-add")),
-    "A: context strip sits directly above chat on a single row with all 3 chips and + Add context un-wrapped",
-  );
-  check(
-    a.today.includes("Ava added Checkout spec to the board") &&
-      a.today.includes(`Ava added Figma mobile flow to ${CHILD}`) &&
-      a.today.includes(`Ava added payments-api.pdf to ${CHILD}`),
-    "A: board history recorded adding shared item, thread link, and file",
-  );
-
-  // Capture own pane with fetched item, Refresh button, unclipped + Add context, and single-row strip
-  await A.reveal("own-context");
-  await A.ctxSnap("1-own-pane.png");
-  await A.adapterSnap("3-own-pane-fetched.png");
-  await A.reveal("team-sees");
-  await A.ctxSnap("4-strip-above-chat.png");
-
-  // Open menu from the strip's "+ Add context" chip -> screenshot menu showing connect state
-  await A.click("ctx-strip-add");
-  await A.until((s) => s.contextMenu && (s.selected === childId), 5000, "menu opened from strip");
-  check(await A.exists("ctx-menu"), "A: + Add context chip opens the Add context menu");
-  await A.ctxSnap("2-add-menu.png");
-  await A.adapterSnap("1-menu-connect-state.png");
-
-  // Refresh the MCP-backed Notion item -> updates title, fetchedAt, local cached text, and syncs metadata to B
-  await A.click("ctx-strip-add");
-  await A.until((s) => !s.contextMenu, 5000, "menu closed");
+  // Refresh the Notion page: title, time and text change on A, and Ben's copy follows.
   fakeMcp.control.bumpVersion();
+  await A.context(childId);
+  await A.item(notionCtx.id);
   await A.click(`ctx-refresh-${notionCtx.id}`);
   a = await A.until((s) => s.contexts.find((c) => c.id === notionCtx.id)?.title === "Checkout spec (v2)", 15000, "A: refreshed Notion item");
-  b = await B.until((s) => B.state && s.contexts.find((c) => c.id === notionCtx.id)?.title === "Checkout spec (v2)", 15000, "B: received refreshed metadata");
-  check(
-    readFileSync(localCacheFile, "utf8").includes("UNIQUE_MCP_BODY_V2") &&
-      !existsSync(path.join(dataB, "context-cache", `${notionCtx.id}.md`)),
-    "A & B: Refresh updated local cached text on A and synced refreshed title metadata to B",
-  );
+  b = await B.until((s) => s.contexts.find((c) => c.id === notionCtx.id)?.title === "Checkout spec (v2)", 15000, "B: received refreshed metadata");
+  await waitFor(() => readFileSync(path.join(dataB, "context-cache", `${notionCtx.id}.md`), "utf8").includes("UNIQUE_MCP_BODY_V2"), 20000, "B: the refreshed text");
+  check(readFileSync(localCacheFile, "utf8").includes("UNIQUE_MCP_BODY_V2"), "A & B: Refresh updates the text on A, and the new title and text reach B");
 
-  // Actually exercise "Send to agent" on the real launched thread we created
+  // Send the new text to the thread that already runs.
+  await A.item(notionCtx.id);
   await A.click(`ctx-send-${notionCtx.id}`);
   a = await A.until((s) => s.toast === "Sent context to agent", 20000, "A: Sent context to agent");
   check(
     a.lastSendContextMessage?.includes("UNIQUE_MCP_BODY_V2") && a.lastSendContextMessage?.includes(NOTION_URL),
-    "A: Send to agent included refreshed fetched text and URL",
+    "A: Send to the agent included refreshed fetched text and URL",
   );
-  {
-    const token = JSON.parse(readFileSync(path.join(dataA, "auth.json"), "utf8")).tokens.access_token;
-    const readRes = await waitFor(async () => {
-      const r = await mcp(token, "t3_thread_read", { threadId: launchedThreadId, maxCharsPerItem: 20000 });
-      return JSON.stringify(r).includes("UNIQUE_MCP_BODY_V2") && r;
-    }, 20000, "T3 Code thread received sent context message");
-    check(!!readRes, "T3 Code: launched thread received the refreshed context via Send to agent");
-  }
+  await waitFor(async () => JSON.stringify(await mcp(aToken(), "t3_thread_read", { threadId: launchedThreadId, maxCharsPerItem: 20000 })).includes("UNIQUE_MCP_BODY_V2"), 20000, "T3 Code thread received sent context message");
+  check(true, "T3 Code: launched thread received the refreshed context via Send to the agent");
 
-  // MCP fetch failure from picker falls back cleanly to the link form with a plain one-line reason
-  await A.click("ctx-add-btn");
-  await A.click("ctx-menu-notion");
-  await A.until((s) => s.contextPicker?.source === "notion" && !s.contextPicker.loading && s.contextPicker.hits.length >= 3, 15000, "picker reopened");
-  await A.click("ctx-pick-2"); // Failing fetch page
-  a = await A.until((s) => s.contextForm?.source === "notion" && typeof s.contextForm.fallbackReason === "string", 15000, "MCP fetch failure fell back to link form");
-  check(
-    !a.contextPicker && (await A.exists("ctx-fallback-reason")),
-    `A: MCP fetch failure fell back to link form with reason ("${a.contextForm.fallbackReason}")`,
-  );
-  await A.click("ctx-form-cancel");
-  await A.until((s) => !s.contextForm, 5000, "fallback form closed");
-
-  // Paste of a URL from connected Notion automatically resolves title & content via adapter
-  await A.click("ctx-strip-add");
-  await A.click("ctx-menu-link");
-  await A.until((s) => s.contextForm?.source === "link", 5000, "link form opened");
-  await A.type("in-context-url", NOTION_PASTE_URL);
-  await A.click("ctx-form-submit");
+  // The open thread's own field takes a link too.
+  await A.type("paste-url", NOTION_PASTE_URL);
+  await A.click("paste-add");
   a = await A.until((s) => s.contexts.some((c) => c.url === NOTION_PASTE_URL), 15000, "pasted Notion URL resolved");
   const pastedNotion = a.contexts.find((c) => c.url === NOTION_PASTE_URL);
   const pastedCacheFile = path.join(dataA, "context-cache", `${pastedNotion.id}.md`);
   check(
     pastedNotion.title === "Auth rollout plan" &&
+      pastedNotion.cardId === childId &&
       pastedNotion.via === "mcp" &&
       pastedNotion.docKind === "page" &&
       pastedNotion.hasLocalText === true &&
       readFileSync(pastedCacheFile, "utf8").includes("UNIQUE_PASTE_BODY_V1"),
-    "A: pasting a Notion URL while connected resolved title and fetched text through the adapter",
+    "A: a Notion link pasted in the open thread's Context goes to that thread, with its title and text",
   );
+  await A.item(pastedNotion.id);
   await A.click(`ctx-del-${pastedNotion.id}`);
   await A.until((s) => !s.contexts.some((c) => c.id === pastedNotion.id), 10000, "pasted Notion item cleaned up");
-  check(!existsSync(pastedCacheFile), "A: deleting MCP context item removed its private cached text file");
+  b = await B.until((s) => !s.contexts.some((c) => c.id === pastedNotion.id), 10000, "removed on B");
+  a = await A.state();
+  check(!existsSync(pastedCacheFile) && childLines(a).includes("Ava removed Auth rollout plan"), "A & B: Remove syncs, deletes the private cached text file and writes a history entry");
 
-  // Mismatch warning, link-only add on running thread, and remove sync
-  await A.click("ctx-strip-add");
-  await A.click("ctx-menu-drive");
-  await A.until((s) => s.contextForm, 5000, "add form opened from menu");
-  await A.type("in-context-url", "https://github.com/acme/payments-service");
-  check(await A.exists("ctx-host-warn"), "A: non-matching host shows non-blocking mismatch warning");
-  await A.ctxSnap("3-add-form.png");
+  // A page that Notion will not give keeps its link and says so.
+  await A.type("paste-url", NOTION_FAIL_URL);
+  await A.click("paste-add");
+  a = await A.until((s) => s.contexts.some((c) => c.url === NOTION_FAIL_URL) && s.paste?.url === NOTION_FAIL_URL && s.paste.step !== "reading", 60000, "failed read");
+  const failCtx = a.contexts.find((c) => c.url === NOTION_FAIL_URL);
+  check(a.paste.step === "failed" && failCtx && !failCtx.hasLocalText && (await A.exists("paste-retry")), `A: a page that can't be read keeps its link and offers Try again ("${a.paste.line}")`);
+  await A.item(failCtx.id);
+  await A.click(`ctx-del-${failCtx.id}`);
+  await A.until((s) => !s.contexts.some((c) => c.id === failCtx.id), 10000, "failed page removed");
 
-  await A.click("ctx-form-submit");
-  a = await A.until((s) => s.contexts.some((c) => c.url === "https://github.com/acme/payments-service"), 10000, "extra link added on running thread");
-  const extraCtx = a.contexts.find((c) => c.url === "https://github.com/acme/payments-service");
-  check(
-    extraCtx.source === "GitHub" && extraCtx.title === "payments service" && extraCtx.via === "link" && (await A.exists(`ctx-send-${extraCtx.id}`)),
-    "A: extra link saved with derived source GitHub, default title, and offers Send to agent",
-  );
-  await A.click(`ctx-del-${extraCtx.id}`);
-  a = await A.until((s) => !s.contexts.some((c) => c.id === extraCtx.id), 10000, "extra link removed on A");
-  b = await B.until((s) => !s.contexts.some((c) => c.id === extraCtx.id), 10000, "extra link removed on B");
-  check(
-    a.today.includes(`Ava removed payments service from ${CHILD}`),
-    "A & B: removing a context item syncs and writes a history entry",
-  );
-
-  // Scenario 2b: Agent-MCP context route (live connector fetch, no-connector Figma & Drive folder, zero chat pollution)
-  console.log("scenario 2b: agent-MCP context fetch (live connector + no-connector + clean thread)");
-  const LIVE_DOCS_URL = "https://context7.com/websites/code_claude";
-  const FIGMA_AGENT_URL = "https://www.figma.com/design/xyz789/Onboarding-Flow";
+  console.log("scenario 2b: links the agent has no connector for");
+  const FIGJAM_URL = "https://www.figma.com/board/xyz789/Onboarding-Flow";
   const DRIVE_FOLDER_URL = "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp";
-
-  // 1. Add menu shows Via agent for agent-routed sources and no dead-end registration prompt on Figma
-  await A.click("ctx-strip-add");
-  await A.until((s) => s.contextMenu && s.selected === childId, 5000, "A: add context menu opened for agent-MCP");
-  await A.agentMcpSnap("01-add-menu-via-agent.png");
-
-  await A.click("ctx-menu-figma");
-  a = await A.until((s) => s.contextForm?.source === "figma", 5000, "A: Figma form opened on running card");
-  check(
-    !a.contextForm?.fallbackReason &&
-      !(await A.exists("ctx-fallback-reason")) &&
-      a.contextForm?.willAgentFetch === true &&
-      (await A.exists("ctx-agent-hint")),
-    "A: Figma form on card with agent shows agent-read hint and no dead-end signup prompt",
-  );
-  await A.type("in-context-url", FIGMA_AGENT_URL);
-  await A.agentMcpSnap("02-figma-paste-form.png");
-
-  // 2. Submit Figma link -> card's Claude agent has no Figma connector -> keeps link, plain guidance, never invents text
-  await A.click("ctx-form-submit");
-  a = await A.until((s) => s.contexts.some((c) => c.url === FIGMA_AGENT_URL), 10000, "A: Figma link attached");
-  const figmaAgentId = a.contexts.find((c) => c.url === FIGMA_AGENT_URL).id;
-  a = await A.until(
-    (s) => {
-      const item = s.contexts.find((c) => c.id === figmaAgentId);
-      return item && !item.agentFetching && item.agentNote;
-    },
-    90000,
-    "A: agent finished checking Figma connector",
-  );
-  const figmaAgentCtx = a.contexts.find((c) => c.id === figmaAgentId);
-  const figmaCachePath = path.join(dataA, "context-cache", `${figmaAgentId}.md`);
-  check(
-    figmaAgentCtx.source === "Figma" &&
-      figmaAgentCtx.via === "link" &&
-      figmaAgentCtx.hasLocalText === false &&
-      !existsSync(figmaCachePath) &&
-      figmaAgentCtx.agentNote?.kind === "no-connector" &&
-      /figma/i.test(figmaAgentCtx.agentNote.message) &&
-      /claude/i.test(figmaAgentCtx.agentNote.message) &&
-      (await A.exists(`ctx-agent-note-${figmaAgentId}`)) &&
-      (await A.exists(`ctx-refresh-${figmaAgentId}`)),
-    `A: Figma no-connector kept link with zero fabricated text and plain guidance ("${figmaAgentCtx.agentNote?.message}")`,
-  );
-
-  // 3. Submit Google Drive folder link -> no signup prompt, docKind=folder, plain guidance, zero fabricated text
-  await A.click("ctx-strip-add");
-  await A.click("ctx-menu-drive");
-  a = await A.until((s) => s.contextForm?.source === "google-drive", 5000, "A: Drive form opened on running card");
-  check(
-    !a.contextForm?.fallbackReason && !(await A.exists("ctx-fallback-reason")) && a.contextForm?.willAgentFetch === true,
-    "A: Google Drive opens clean form with no signup/client-ID dead end",
-  );
-  await A.type("in-context-url", DRIVE_FOLDER_URL);
-  await A.click("ctx-form-submit");
-  a = await A.until((s) => s.contexts.some((c) => c.url === DRIVE_FOLDER_URL), 10000, "A: Drive folder link attached");
-  const driveAgentId = a.contexts.find((c) => c.url === DRIVE_FOLDER_URL).id;
-  a = await A.until(
-    (s) => {
-      const item = s.contexts.find((c) => c.id === driveAgentId);
-      return item && !item.agentFetching && item.agentNote;
-    },
-    90000,
-    "A: agent finished checking Google Drive connector",
-  );
-  const driveAgentCtx = a.contexts.find((c) => c.id === driveAgentId);
-  const driveCachePath = path.join(dataA, "context-cache", `${driveAgentId}.md`);
-  check(
-    driveAgentCtx.source === "Google Drive" &&
-      driveAgentCtx.docKind === "folder" &&
-      driveAgentCtx.via === "link" &&
-      driveAgentCtx.hasLocalText === false &&
-      !existsSync(driveCachePath) &&
-      ["no-connector", "auth-required"].includes(driveAgentCtx.agentNote?.kind) &&
-      /google drive|drive/i.test(driveAgentCtx.agentNote.message) &&
-      /claude/i.test(driveAgentCtx.agentNote.message) &&
-      (await A.exists(`ctx-agent-note-${driveAgentId}`)),
-    `A: Google Drive folder kept link with zero fabricated text and plain guidance ("${driveAgentCtx.agentNote?.message}")`,
-  );
-  await A.reveal(`pane-ctx-row-${driveAgentId}`);
-  await A.agentMcpSnap("04-no-connector-figma-drive.png");
-
-  // 4. Clean up A's scenario 2b items before running the Full-access live connector fetch on D
-  for (const cleanupId of [driveAgentId, figmaAgentId]) {
-    await A.click(`ctx-del-${cleanupId}`);
-    await A.until((s) => !s.contexts.some((c) => c.id === cleanupId), 10000, `cleaned up ${cleanupId}`);
+  for (const [url, source, kind] of [[FIGJAM_URL, "Figma", null], [DRIVE_FOLDER_URL, "Google Drive", "folder"]]) {
+    await A.type("paste-url", url);
+    await A.click("paste-add");
+    a = await A.until((s) => s.contexts.some((c) => c.url === url) && s.paste?.url === url && s.paste.step !== "reading", 120000, `${source}: the agent and Chrome were tried`);
+    const item = a.contexts.find((c) => c.url === url);
+    check(
+      item?.source === source && item.cardId === childId && (!kind || item.docKind === kind) && item.via === "link" && !item.hasLocalText && !existsSync(path.join(dataA, "context-cache", `${item.id}.md`)) && a.paste.step === "failed",
+      `A: a ${source} link that the agent can't read is kept with zero fabricated text ("${a.paste.line}")`,
+    );
+    await A.item(item.id);
+    await A.click(`ctx-del-${item.id}`);
+    await A.until((s) => !s.contexts.some((c) => c.id === item.id), 10000, `${source} link removed`);
   }
-
-  // 5. Real live MCP connector fetch through the card's agent (Full access in T3 Code, arbitrary URL with NO CollabCore adapter)
   {
-    const dataD = path.join(tmp, "d-agent-mcp");
-    extraDirs.push(dataD);
-    mkdirSync(dataD, { recursive: true });
-    const D = new App("D", dataD, { COLLABCORE_ROOM_URL: roomUrl });
-    apps.push(D);
-    D.start();
-    await D.until((s) => s.screen === "name", 20000, "D: first run");
-    await D.type("in-name", "Dana");
-    await D.click("continue");
-    await D.until((s) => s.screen === "pick", 5000, "D: pick board");
-    await D.type("in-board", `Agent MCP board ${TAG}`);
-    await D.click("sharing-opt-none");
-    await D.click("create-board");
-    await D.until((s) => s.screen === "board" && s.live && s.t3 === "needs-auth", 20000, "D: board open, needs T3 auth");
-    await D.click("t3-connect");
-    await D.until(
-      (s) => s.t3 === "awaiting-approval" && s.webview?.shown && s.webview.current?.startsWith(`${T3_ORIGIN}/connect-agent`),
-      30000,
-      "D: T3 approval page open",
-    );
-    await D.webClick("Full access");
-    await waitFor(async () => (await D.cmd("web-find Full access")).checked, 10000, "D: Full access chosen");
-    await D.webClick("Approve", true);
-    let d = await D.until((s) => s.t3 === "connected" && s.projects.includes("No project") && s.modelKeys.includes(MODEL), 30000, "D: connected with Full access");
-
-    // Create & launch a card on claudeAgent/claude-haiku-5-5
-    const D_CARD = `Agent MCP card ${TAG}`;
-    await D.click("new-thread-empty");
-    await D.type("in-title", D_CARD);
-    await D.type("in-goal", "Reply with the single word OK.");
-    await D.click("dlg-add");
-    d = await D.until((s) => D.card(s, D_CARD) && s.selected === D.card(s, D_CARD).id, 10000, "D: card created and selected");
-    await D.click("pick-project");
-    await D.click(`project-opt-${d.projects.indexOf("No project")}`);
-    await D.click("pick-model");
-    await D.click(`model-opt-${d.modelKeys.indexOf(MODEL)}`);
-    await D.click("launch");
-    d = await D.until((s) => D.card(s, D_CARD)?.threadId, 30000, "D: thread launched");
-    const dThreadId = D.card(d, D_CARD).threadId;
-    extraThreadsToArchive.push({ dataDir: dataD, threadId: dThreadId });
-    await D.until((s) => D.card(s, D_CARD)?.status === "Idle", 120000, "D: thread settled idle");
-
-    // Paste an arbitrary URL (no built-in CollabCore adapter) -> Claude fetches real docs via its live Context7 MCP connector
-    await D.click("ctx-strip-add");
-    await D.click("ctx-menu-link");
-    d = await D.until((s) => s.contextForm?.source === "link", 5000, "D: Paste a link form opened");
-    check(d.contextForm?.willAgentFetch === true && (await D.exists("ctx-agent-hint")), "D: arbitrary link takes the agent-MCP route");
-    await D.type("in-context-url", LIVE_DOCS_URL);
-    await D.click("ctx-form-submit");
-    d = await D.until((s) => s.contexts.some((c) => c.url === LIVE_DOCS_URL), 10000, "D: arbitrary docs link attached");
-    const liveDocsId = d.contexts.find((c) => c.url === LIVE_DOCS_URL).id;
-    d = await D.until(
-      (s) => {
-        const item = s.contexts.find((c) => c.id === liveDocsId);
-        return item && !item.agentFetching && (item.via === "mcp" || item.agentNote);
-      },
-      100000,
-      "D: agent finished fetching live docs link via MCP connector",
-    );
-    const liveDocsCtx = d.contexts.find((c) => c.id === liveDocsId);
-    const liveDocsCachePath = path.join(dataD, "context-cache", `${liveDocsId}.md`);
-    const liveDocsText = existsSync(liveDocsCachePath) ? readFileSync(liveDocsCachePath, "utf8") : "";
-    check(
-      liveDocsCtx.via === "mcp" &&
-        liveDocsCtx.hasLocalText === true &&
-        typeof liveDocsCtx.fetchedAt === "string" &&
-        typeof liveDocsCtx.localTextPreview === "string" &&
-        liveDocsCtx.localTextPreview.length > 0 &&
-        existsSync(liveDocsCachePath) &&
-        (statSync(liveDocsCachePath).mode & 0o777) === 0o600 &&
-        liveDocsText.length > 100 &&
-        /claude/i.test(liveDocsText) &&
-        !liveDocsCtx.agentNote &&
-        (await D.exists(`ctx-preview-${liveDocsId}`)),
-      `D: real Claude MCP connector (Context7) fetched "${liveDocsCtx.title}" (${liveDocsText.length} chars, mode 0o600) with visible text preview`,
-    );
-    await D.reveal(`pane-ctx-row-${liveDocsId}`);
-    await D.agentMcpSnap("03-fetched-via-agent.png");
-
-    // Send agent-fetched context to the card's working thread and verify zero fetch-prompt pollution
-    await D.click(`ctx-send-${liveDocsId}`);
-    d = await D.until((s) => s.toast === "Sent context to agent", 20000, "D: sent agent-fetched context to card thread");
-    check(
-      d.lastSendContextMessage?.includes(LIVE_DOCS_URL) && d.lastSendContextMessage?.length > 150,
-      "D: Send to agent worked with agent-fetched context text",
-    );
-    const dToken = JSON.parse(readFileSync(path.join(dataD, "auth.json"), "utf8")).tokens.access_token;
-    const readCard = await mcp(dToken, "t3_thread_read", { threadId: dThreadId, maxCharsPerItem: 20000 });
-    const rawCard = JSON.stringify(readCard);
+    const rawCard = JSON.stringify(await mcp(aToken(), "t3_thread_read", { threadId: launchedThreadId, maxCharsPerItem: 20000 }));
     check(
       !rawCard.includes("You are reading an external link to attach as context") && !rawCard.includes("t3_submit_output"),
-      "T3 Code: card's working thread stayed completely clean (no fetcher prompt or schema noise)",
+      "T3 Code: the thread stayed clean (no fetcher prompt or schema noise)",
     );
-    const listed = await mcp(dToken, "t3_thread_list", { allProjects: true, limit: 50 });
-    const listedThreads =
-      listed?.result?.structuredContent?.threads ??
-      (() => {
-        try {
-          return JSON.parse(listed?.result?.content?.[0]?.text || "{}").threads ?? [];
-        } catch {
-          return [];
-        }
-      })();
-    const activeFetchers = listedThreads.filter((t) => String(t.title || "").startsWith("Read context:"));
-    check(activeFetchers.length === 0, "T3 Code: all ephemeral context-fetcher threads were archived cleanly");
-    await D.stop();
+    const listed = (await mcp(aToken(), "t3_thread_list", { allProjects: true, limit: 50 }))?.result?.structuredContent?.threads ?? [];
+    check(listed.length > 0 && !listed.some((t) => String(t.title || "").startsWith("Read context:")), "T3 Code: the helper threads that read links are archived");
   }
-
-  // Board-level shared context view (close panel so board context view is clean)
-  await A.click("panel-close");
-  await A.until((s) => s.selected === null, 5000, "A closed panel for Board context view");
-  await A.click("view-context");
-  a = await A.until((s) => s.view === "context", 5000, "A on Context view");
-  check(
-    (await A.exists("context-view")) &&
-      (await A.exists(`board-ctx-row-${notionCtx.id}`)) &&
-      !(await A.exists(`board-ctx-row-${figmaCtx.id}`)) &&
-      !(await A.exists(`board-ctx-row-${fileCtx.id}`)),
-    "A: board-level Context view shows shared items only",
-  );
-  await A.ctxSnap("6-board-context.png");
-  await A.click("view-map");
-  await A.until((s) => s.view === "map", 5000, "A back on Map");
-  await A.click(`rail-${childId}`);
-  await A.until((s) => s.selected === childId, 5000, "A re-selected child");
-
-  await A.snap("4-pane-paired-thread.png");
-  await A.shot("e2e-panel-own-A.png");
-  await A.click("open-in-t3");
-  a = await A.state();
-  check(a.lastOpenUrl === A.card(a, CHILD).link, `A: Open in T3 Code hands ${a.lastOpenUrl} to the OS (suppressed in e2e)`);
 
   console.log("scenario 3: asks and history");
   const lines = (s, title) => s.history.filter((h) => h.card === title).map((h) => h.line);
-  await A.click(`rail-${parentId}`);
-  await A.until((s) => s.selected === parentId, 5000, "A on the parent");
+  await A.details(parentId);
   await A.click("ask-review");
   await A.click(`ask-to-${b.me.id}`);
   await A.type("in-note", "Does the goal read right?");
   await A.click("ask-send");
   a = await A.until((s) => s.asks.length === 1 && s.asking === null, 10000, "ask sent");
   const askId = a.asks[0].id;
-  check(a.asks[0].to === "Ben" && a.asks[0].line === "You asked Ben to review" && (await A.exists(`pane-withdraw-${askId}`)), "A: asked Ben to review the parent, and the pane offers Withdraw");
-  b = await B.until((s) => s.forYou[0]?.group === "Needs you" && s.forYou[0].rows[0]?.ask === askId, 10000, "ask in B's For you");
-  check(
-    b.forYou[0].rows[0].reason.startsWith("Ava asked you to review") && b.forYou[0].rows[0].action === "Review" && b.headline === "One thing needs you" && (await B.exists(`fy-ask-${askId}`)),
-    'B: For you puts the ask at the top of "Needs you" with Review',
-  );
-  await B.click("view-lanes");
-  await B.until((s) => s.view === "lanes", 5000, "lanes on B");
-  const lane = (await B.cmd(`bounds lane-${b.me.id}`)).bounds;
-  const slot = (await B.cmd(`bounds slot-ask-${askId}`)).bounds;
-  check(slot && slot[0] >= lane[0] && slot[0] + slot[2] <= lane[0] + lane[2] + 1 && slot[1] > lane[1], "B: the ask sits as a slot at the top of Ben's lane");
-  await B.shot("e2e-ask-lane-B.png");
+  check(a.asks[0].to === "Ben" && a.asks[0].line === "You asked Ben to review" && (await A.exists(`pane-withdraw-${askId}`)), "A: asked Ben to review the parent, and the panel offers Withdraw");
+  b = await B.until((s) => s.inbox.some((i) => i.kind === "ask" && i.id === askId), 10000, "ask in B's Inbox");
+  await B.inbox();
+  check(b.asks[0].line === "Ava asked you to review" && (await B.exists("inbox-count")) && (await B.exists(`slot-ask-${askId}`)), "B: the ask waits in the Inbox, and the top bar counts it");
   await B.click(`slot-accept-${askId}`);
-  b = await B.until((s) => s.asks.length === 0 && s.selected === parentId, 10000, "B accepted");
+  b = await B.until((s) => s.asks.length === 0 && s.selected === parentId && s.drawer === "Card", 10000, "B accepted");
   a = await A.until((s) => s.asks.length === 0 && lines(s, PARENT).includes("Ben accepted Ava's ask"), 10000, "accept reached A");
   check(lines(a, PARENT).includes("Ava asked Ben to review"), "B: Review clears the ask on both apps, opens the thread, and history records the ask and the answer");
 
@@ -1452,37 +1105,33 @@ try {
   await B.click("ask-send");
   a = await A.until((s) => s.asks.length === 1, 10000, "note on A");
   const noteId = a.asks[0].id;
-  check(a.asks[0].line === "Ben left you a note" && a.forYou[0].rows[0]?.ask === noteId && a.forYou[0].rows[0].action === "Got it", "A: Ben's note waits on Ava under \"Needs you\"");
+  check(a.asks[0].line === "Ben left you a note" && a.inbox.some((i) => i.kind === "ask" && i.id === noteId), "A: Ben's note waits in Ava's Inbox");
   await B.click(`pane-withdraw-${noteId}`);
   a = await A.until((s) => s.asks.length === 0 && lines(s, PARENT).includes("Ben withdrew a note"), 10000, "note withdrawn");
   check(lines(a, PARENT).includes("Ben left Ava a note"), "B: withdrawing the note clears it for Ava, and history records both");
 
+  await A.details(parentId);
   await A.click("ask-review");
   await A.click("ask-send");
   b = await B.until((s) => s.asks.length === 1 && s.asks[0].to === null, 10000, "open ask on B");
   const openId = b.asks[0].id;
-  await B.click("view-for-you");
-  b = await B.until((s) => s.view === "for-you" && s.forYou[0]?.rows[0]?.ask === openId, 5000, "open ask in For you");
-  check(b.forYou[0].rows[0].reason.startsWith("Ava asked for a review"), "B: an ask left open to anyone reaches Ben's For you");
-  await B.click(`fy-dismiss-${openId}`);
+  await B.inbox();
+  check(b.asks[0].line === "Ava asked for a review" && (await B.exists(`slot-ask-${openId}`)), "B: an ask left open to anyone reaches Ben's Inbox");
+  await B.click(`slot-dismiss-${openId}`);
   a = await A.until((s) => s.asks.length === 0 && lines(s, PARENT).includes("Ben passed on Ava's ask"), 10000, "open ask dismissed");
   check(true, "B: Not now dismisses the ask, and history records it");
-  check((await B.exists("pane-history")) && (await A.exists("pane-history")), "both panes show the thread's history");
+  await B.openCard(parentId);
+  await A.details(parentId);
+  check((await B.exists("pane-history")) && (await A.exists("pane-history")), "both panels show the thread's history under Details");
   check(
-    ["Ava started this thread", "Ava connected it to T3 Code"].every((l) => lines(a, PARENT).includes(l) && lines(a, CHILD).includes(l)),
-    "A: history has who started each thread and connected it to T3 Code",
+    ["Ava made this thread", "Ava started it"].every((l) => lines(a, PARENT).includes(l) && lines(a, CHILD).includes(l)),
+    "A: history has who made each thread and who started it",
   );
-  await A.click("panel-close");
-  await A.click("view-for-you");
-  a = await A.until((s) => s.view === "for-you" && s.selected === null, 5000, "A on For you");
-  check((await A.exists("today")) && a.today[0] === `Ben passed on Ava's ask on ${PARENT}` && a.today.includes(`Ava started ${PARENT}`), "A: For you shows today's board history beside it, newest first");
-  await A.shot("e2e-today-A.png");
-  await A.click(`rail-${childId}`);
-  await A.until((s) => s.selected === childId, 5000, "A back on the child");
 
   console.log("scenario 4: finish");
+  await A.details(childId);
   await A.click("mark-done");
-  await A.until((s) => s.finishing && A.card(s, CHILD)?.id === s.finishing, 5000, "A: done asks for a summary");
+  await A.until((s) => s.finishing === childId, 5000, "A: done asks for a summary");
   check(await A.exists("in-summary"), "A: Mark done asks for a summary first");
   await A.click("done-confirm");
   b = await B.until((s) => B.card(s, CHILD).status === "Done", 10000, "Done on B");
@@ -1509,9 +1158,8 @@ try {
   const page = (card) => card.link.replace(/^t3code:\/\/threads\//, `${T3_ORIGIN}/`);
   a = await A.state();
   const [parentCard, childCard] = [A.card(a, PARENT), A.card(a, CHILD)];
-  check(a.view === "map", "A: opens on the Map again after the restart");
-  await A.click("view-map");
-  a = await A.until((s) => s.view === "map", 5000, "map view after the restart");
+  check(a.view === "map" && a.openThread === null, "A: opens on the tree again after the restart");
+  // The first view shows the whole tree above the box.
   const rects = async () => Promise.all(a.cards.map(async (c) => (await A.cmd(`bounds card-${c.id}`)).bounds));
   let tree = await rects();
   for (let i = 0; i < 40; i++) {
@@ -1522,39 +1170,32 @@ try {
     if (same) break;
   }
   const [cx0, cy0, cw] = (await A.state()).canvas;
-  const newThread = (await A.cmd("bounds new-thread")).bounds;
+  const box = (await A.cmd("bounds paste-url")).bounds;
   const [left, right] = [Math.min(...tree.map((r) => r[0])), Math.max(...tree.map((r) => r[0] + r[2]))];
   const [top, bottom] = [Math.min(...tree.map((r) => r[1])), Math.max(...tree.map((r) => r[1] + r[3]))];
-  const hits = tree.filter((r) => r[0] < newThread[0] + newThread[2] && r[0] + r[2] > newThread[0] && r[1] < newThread[1] + newThread[3] && r[1] + r[3] > newThread[1]);
-  check(top - cy0 >= 60 && top - cy0 <= 100, `A: opening Map puts the tree's top row ${Math.round(top - cy0)}px under the canvas top (label, then about 48px)`);
-  check(Math.abs((left + right) / 2 - (cx0 + cw / 2)) < 3 && left >= cx0 && right <= cx0 + cw, `A: the tree is centred in the ${cw}px canvas (x ${Math.round(left)}..${Math.round(right)})`);
-  check(hits.length === 0 && bottom <= newThread[1], `A: no card reaches the New thread button (lowest card edge ${Math.round(bottom)}, button top ${Math.round(newThread[1])})`);
-  await A.click(`rail-${parentCard.id}`);
+  check(left >= cx0 && right <= cx0 + cw && top >= cy0 && bottom <= box[1], `A: the whole tree shows above the box (x ${Math.round(left)}..${Math.round(right)} of ${cw}, lowest edge ${Math.round(bottom)}, box from ${Math.round(box[1])})`);
+  await A.openCard(parentCard.id);
   a = await A.until((s) => s.webview?.requested === page(parentCard) && s.webview.shown && s.webview.current?.startsWith(page(parentCard)), 20000, "parent's T3 Code page shown");
   check(!a.webview.current.includes("/pair") && !(await A.exists("pane-connect")), "A: after a restart the web view is still signed in (no pairing page)");
   const view = (await A.cmd("bounds thread-view")).bounds;
   const win = (await A.cmd("bounds root")).bounds;
-  const centre = (await A.cmd("bounds canvas")).bounds;
   check(
-    view[2] >= 359 && view[0] >= centre[0] + centre[2] && Math.abs(view[0] + view[2] - win[2]) < 2,
-    `A: own attached card shows ${a.webview.requested} (page now at ${a.webview.current}) in a ${view[2]}x${view[3]} view from the end of the map (x ${centre[0] + centre[2]}) to the window edge (${win[2]})`,
+    view[0] === 0 && Math.abs(view[2] - win[2]) < 2 && view[1] <= 60 && Math.abs(view[1] + view[3] - win[3]) < 2,
+    `A: my thread shows ${a.webview.requested} in a ${view[2]}x${view[3]} view that fills the window under a ${view[1]}px bar`,
   );
-  const panel = (await A.cmd("bounds panel")).bounds;
-  const summary = (await A.cmd("bounds pane-summary")).bounds;
-  check(view[3] >= panel[3] * 0.55 - 1, `A: the T3 Code view is ${Math.round(view[3])}px of the ${Math.round(panel[3])}px pane (${Math.round((view[3] / panel[3]) * 100)}%, at least 55%)`);
-  check(summary[1] + summary[3] <= view[1] && view[1] + view[3] <= panel[1] + panel[3] + 1, `A: the scrolling summary ends at y ${Math.round(summary[1] + summary[3])}, above the view (y ${Math.round(view[1])}), inside the pane`);
-  await A.shot("e2e-embedded-A.png");
-  await A.click(`rail-${childCard.id}`);
+  await A.click("view-map");
+  a = await A.until((s) => s.openThread === null && s.webview && !s.webview.shown, 5000, "T3 Code view hidden");
+  check(true, "A: Map goes back to the tree and hides the T3 Code view");
+  await A.openCard(childCard.id);
   a = await A.until((s) => s.webview?.requested === page(childCard) && s.webview.shown, 20000, "child's T3 Code page shown");
-  check(true, `A: switching to the child in the rail loads ${a.webview.requested}`);
-  await B.click(`rail-${parentCard.id}`);
-  b = await B.until((s) => s.selected === parentCard.id, 5000, "B opened Ava's card");
-  check(b.webview === null && !(await B.exists("thread-view")), "B: Ava's card keeps the summary panel, no T3 Code view");
-  await A.click("panel-close");
-  a = await A.until((s) => s.selected === null && s.webview && !s.webview.shown, 5000, "T3 Code view hidden");
-  check(true, "A: closing the panel hides the T3 Code view");
+  check(true, `A: a click on the child loads ${a.webview.requested}`);
+  await A.cmd("key escape");
+  await A.until((s) => s.openThread === null && !s.webview.shown, 5000, "Esc goes back");
+  check(true, "A: Esc goes back to the tree");
+  b = await B.openCard(parentCard.id);
+  check(b.drawer === "Card" && b.webview === null && !(await B.exists("thread-view")), "B: Ava's thread keeps the side panel, no T3 Code view");
 
-  console.log("scenario: the paste screen still works when the link cannot be made");
+  console.log("scenario: the connect screen takes a pasted link when the app cannot make one");
   const C = new App("C", dataC, { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_T3_CLI: path.join(tmp, "no-such-t3") });
   apps.push(C);
   C.start();
@@ -1563,7 +1204,6 @@ try {
   await C.click("continue");
   await C.until((s) => s.screen === "pick", 5000, "pick a board");
   await C.type("in-board", `Paste board ${TAG}`);
-  await C.click("sharing-opt-none");
   await C.click("create-board");
   await C.until((s) => s.screen === "board" && s.t3 === "needs-auth", 20000, "C: T3 Code not connected yet");
   await C.click("t3-connect");
@@ -1606,11 +1246,9 @@ try {
   await DA.click("continue");
   await DA.until((s) => s.screen === "pick", 5000, "DA pick board");
   await DA.type("in-board", `Direct board ${TAG}`);
-  await DA.click("sharing-opt-direct");
-  let da = await DA.until((s) => s.createSharingMode === "direct", 5000, "DA selected direct sharing");
   await DA.sharingSnap("1-mode-choice.png");
   await DA.click("create-board");
-  da = await DA.until((s) => s.screen === "board" && s.live, 20000, "DA direct board open");
+  let da = await DA.until((s) => s.screen === "board" && s.live, 20000, "DA direct board open");
   check(da.sharingMode === "direct" && !da.hasSharingKey && !da.shareLink.includes("&k="), "DA: created Direct board with no server encryption key in link");
 
   await DB.until((s) => s.screen === "name", 20000, "DB first run");
@@ -1623,25 +1261,18 @@ try {
   await DA.until((s) => s.online.includes("Ben"), 15000, "DA sees Ben online");
 
   // DA creates a thread, adds a fetched Notion item (board-scoped) and a file (thread-scoped)
-  await DA.click("view-map");
-  await DA.until((s) => s.view === "map", 5000, "DA on map");
-  await DA.click("new-thread");
-  await DA.type("in-title", "Direct sharing thread");
-  await DA.type("in-goal", "Share specs directly with Ben");
-  await DA.click("dlg-add");
-  da = await DA.until((s) => s.cards.some((c) => c.title === "Direct sharing thread"), 10000, "DA thread created");
+  await DA.newThread("Direct sharing thread", { goal: "Share specs directly with Ben" });
+  da = await DA.state();
   const directCard = da.cards.find((c) => c.title === "Direct sharing thread");
 
-  await DA.click("board-ctx-add");
-  await DA.click("ctx-menu-notion");
-  await DA.until((s) => s.contextPicker?.source === "notion" && !s.contextPicker.loading && s.contextPicker.hits.length >= 2, 15000, "DA picker loaded");
-  await DA.click("ctx-pick-0");
+  await DA.addLink("https://www.notion.so/Checkout-spec-0123456789abcdef0123456789abcdef");
   da = await DA.until((s) => s.contexts.some((c) => c.via === "mcp" && c.hasLocalText), 15000, "DA fetched Notion item");
   const directNotion = da.contexts.find((c) => c.via === "mcp");
 
   const directPdfPath = path.join(tmp, "direct-spec.pdf");
   const directPdfBytes = Buffer.from("%PDF-1.4\n% UNIQUE_DIRECT_PDF_MARKER_987654\n" + "D".repeat(48 * 1024) + "\n%%EOF\n");
   writeFileSync(directPdfPath, directPdfBytes);
+  await DA.details(directCard.id);
   const directFileRes = await DA.cmd(`add-file ${directPdfPath}`);
   check(directFileRes.ok, "DA: added file for direct sharing");
   da = await DA.until((s) => s.contexts.some((c) => c.id === directFileRes.id), 10000, "DA file synced");
@@ -1651,45 +1282,21 @@ try {
     10000,
     "DA shared both items",
   );
-  check(
-    !(await DA.exists(`ctx-share-${directNotion.id}`)) &&
-      !(await DA.exists(`ctx-share-${directFile.id}`)) &&
-      !(await DA.exists(`ctx-unshare-${directNotion.id}`)) &&
-      !(await DA.exists(`ctx-unshare-${directFile.id}`)),
-    "DA: a Direct board shares added items with no Share click",
-  );
+  for (const { id } of [directNotion, directFile]) {
+    await DA.item(id);
+    check((await DA.exists(`ctx-del-${id}`)) && !(await DA.exists(`ctx-share-${id}`)) && !(await DA.exists(`ctx-unshare-${id}`)), "DA: a Direct board shares an added item with no Share button");
+  }
   await DA.sharingSnap("2-owner-shared-item.png");
   if (OWNER_FIXED_SHOT) {
     await DA.snapTo(path.dirname(OWNER_FIXED_SHOT), path.basename(OWNER_FIXED_SHOT));
   }
-  {
-    const panelB = (await DA.cmd("bounds panel")).bounds;
-    const sumB = (await DA.cmd("bounds pane-summary")).bounds;
-    const actB = (await DA.cmd("bounds pane-actions")).bounds;
-    const markB = (await DA.cmd("bounds mark-done")).bounds;
-    const dropB = (await DA.cmd("bounds card-more")).bounds; // Drop sits behind ⋯
-    check(
-      panelB &&
-        sumB &&
-        actB &&
-        markB &&
-        dropB &&
-        actB[1] >= sumB[1] + sumB[3] - 1 &&
-        markB[1] >= actB[1] &&
-        markB[1] + markB[3] <= actB[1] + actB[3] + 1 &&
-        dropB[1] + dropB[3] <= panelB[1] + panelB[3] + 1,
-      "DA: owner pane action row (Mark done, ⋯) stays pinned and unclipped below shared items",
-    );
-  }
-
-  // DB opens Ava's thread and sees Get buttons on both items
+  // DB opens Ava's thread and gets both items
   await DB.until(
     (s) => s.contexts.find((c) => c.id === directNotion.id)?.shared && s.contexts.find((c) => c.id === directFile.id)?.shared,
     10000,
     "DB sees shared flags",
   );
-  await DB.click(`rail-${directCard.id}`);
-  db = await DB.until((s) => s.selected === directCard.id, 5000, "DB opened Ava's thread");
+  await DB.openCard(directCard.id);
   // DB gets both items directly peer-to-peer from DA with no click
   db = await DB.until(
     (s) =>
@@ -1698,10 +1305,10 @@ try {
     20000,
     "DB fetched both items directly from DA",
   );
-  check(
-    !(await DB.exists(`ctx-get-${directNotion.id}`)) && !(await DB.exists(`ctx-get-${directFile.id}`)),
-    "DB: both shared items arrived on their own, with no Get click and no Get button",
-  );
+  for (const { id } of [directNotion, directFile]) {
+    await DB.item(id);
+    check((await DB.exists(`ctx-facts-${id}`)) && !(await DB.exists(`ctx-get-${id}`)), "DB: a shared item arrived on its own, with no click and nothing to try again");
+  }
   await DB.sharingSnap("3-teammate-get-action.png");
   const daNotionCache = path.join(dataDA, "context-cache", `${directNotion.id}.md`);
   const dbNotionCache = path.join(dataDB, "context-cache", `${directNotion.id}.md`);
@@ -1721,12 +1328,7 @@ try {
   );
 
   // DB creates its own thread and verifies its launch message contains the fetched Notion text
-  await DB.click("view-map");
-  await DB.until((s) => s.view === "map", 5000, "DB on map");
-  await DB.click("new-thread");
-  await DB.type("in-title", "Ben direct follow-up");
-  await DB.type("in-goal", "Use Ava's shared spec");
-  await DB.click("dlg-add");
+  await DB.newThread("Ben direct follow-up", { goal: "Use Ava's shared spec" });
   db = await DB.until((s) => s.selectedLaunchPreview?.includes("UNIQUE_MCP_BODY_V2"), 10000, "DB launch message includes shared Notion text");
   check(db.selectedLaunchPreview.includes("UNIQUE_MCP_BODY_V2"), "DB: launch message includes direct-fetched Notion text");
 
@@ -1765,12 +1367,13 @@ try {
   }, memberSecretOf(DA));
   db = await DB.until((s) => s.contexts.find((c) => c.id === tamperRes.id)?.fetchError?.includes("discarded"), 15000, "DB rejected hash mismatch");
   const dbTamperCtx = db.contexts.find((c) => c.id === tamperRes.id);
-  await DB.click(`rail-${directCard.id}`);
+  await DB.openCard(directCard.id);
+  await DB.item(tamperRes.id);
   check(
     dbTamperCtx.fetchState === "available" &&
       JSON.parse(readFileSync(path.join(dataDB, "fetched-context.json"), "utf8"))[tamperRes.id] !== "0".repeat(64) &&
       (await DB.exists(`ctx-get-${tamperRes.id}`)),
-    `DB: hash mismatch rejected and discarded, one Retry control left ("${dbTamperCtx.fetchError}")`,
+    `DB: hash mismatch rejected and discarded, Try again is offered ("${dbTamperCtx.fetchError}")`,
   );
 
   // The tampered item stays un-fetched on DB, so it shows the offline line once DA quits (wait out the mismatch toast first)
@@ -1785,7 +1388,7 @@ try {
   );
   const offlineReason = db.contexts.find((c) => c.id === tamperRes.id)?.fetchReason;
   check(
-    offlineReason === "Ava is offline. You can get this when they are back." && (await DB.exists(`ctx-unavail-${tamperRes.id}`)),
+    offlineReason === "Ava is offline. You can get this when they are back." && (await DB.exists(`ctx-row-${tamperRes.id}`)),
     `DB: offline line reads "${offlineReason}"`,
   );
   await DB.sharingSnap("4-teammate-offline-line.png");
@@ -1793,7 +1396,7 @@ try {
   await tcpTap.close();
   tcpTap = null;
 
-  // ---- scenario 7: Stored encrypted sharing (upgrade from Not shared, old link, ciphertext in R2, offline get, unshare delete, non-member 403) ----
+  // ---- scenario 7: Stored encrypted sharing (old link, ciphertext in R2, offline get, unshare delete, non-member 403) ----
   console.log("scenario 7: stored encrypted content sharing");
   const dataSA = path.join(tmp, "sa");
   const dataSBOld = path.join(tmp, "sb-old");
@@ -1812,22 +1415,13 @@ try {
   await SA.click("continue");
   await SA.until((s) => s.screen === "pick", 5000, "SA pick board");
   await SA.type("in-board", `Stored board ${TAG}`);
-  // Pick "Not shared" (Direct is the default) and upgrade once inside the board!
-  await SA.click("sharing-opt-none");
+  await SA.click("sharing-opt-stored");
   await SA.click("create-board");
-  let sa = await SA.until((s) => s.screen === "board" && s.live, 20000, "SA not-shared board open");
-  check(sa.sharingMode === "none", "SA: new board starts as Not shared");
-
-  // Upgrade once from Not shared -> Stored, encrypted
-  await SA.click("view-context");
-  await SA.click("board-sharing-enable");
-  await SA.click("board-sharing-opt-stored");
-  await SA.click("board-sharing-confirm");
-  sa = await SA.until((s) => s.sharingMode === "stored" && s.hasSharingKey, 10000, "SA upgraded board to Stored");
+  let sa = await SA.until((s) => s.screen === "board" && s.live && s.sharingMode === "stored" && s.hasSharingKey, 20000, "SA stored board open");
   const storedLink = sa.shareLink;
   const oldStoredLink = storedLink.split("&k=")[0];
   const { roomId: storedRoomId, secret: storedSecret, key: storedKey } = parseRoomLink(storedLink);
-  check(!!storedKey && storedKey.length === 43 && !(await SA.exists("board-sharing-enable")), "SA: Stored mode set once, key in link fragment, mode picker locked");
+  check(!!storedKey && storedKey.length === 43, "SA: a Stored board has its key in the link fragment");
 
   // Attempt to change mode from stored -> direct via WS must be rejected
   await sendRawWsOp(roomPort, storedRoomId, storedSecret, sa.me, { op: "board.sharing", mode: "direct" }, memberSecretOf(SA));
@@ -1835,30 +1429,26 @@ try {
   check(sa.sharingMode === "stored", "Room: mode cannot be changed once set");
 
   // SA adds a thread, fetched Notion item, and file, and shares both
-  await SA.click("view-map");
-  await SA.click("new-thread");
-  await SA.type("in-title", "Stored sharing thread");
-  await SA.type("in-goal", "Share encrypted specs for offline teammates");
-  await SA.click("dlg-add");
-  sa = await SA.until((s) => s.cards.some((c) => c.title === "Stored sharing thread"), 10000, "SA thread created");
+  await SA.newThread("Stored sharing thread", { goal: "Share encrypted specs for offline teammates" });
+  sa = await SA.state();
   const storedCard = sa.cards.find((c) => c.title === "Stored sharing thread");
 
-  await SA.click("board-ctx-add");
-  await SA.click("ctx-menu-notion");
-  await SA.until((s) => s.contextPicker?.source === "notion" && !s.contextPicker.loading && s.contextPicker.hits.length >= 2, 15000, "SA picker loaded");
-  await SA.click("ctx-pick-0");
+  await SA.addLink("https://www.notion.so/Checkout-spec-0123456789abcdef0123456789abcdef");
   sa = await SA.until((s) => s.contexts.some((c) => c.via === "mcp" && c.hasLocalText), 15000, "SA fetched Notion item");
   const storedNotion = sa.contexts.find((c) => c.via === "mcp");
 
   const storedPdfPath = path.join(tmp, "stored-spec.pdf");
   const storedPdfBytes = Buffer.from("%PDF-1.4\n% UNIQUE_STORED_PDF_MARKER_123456\n" + "S".repeat(48 * 1024) + "\n%%EOF\n");
   writeFileSync(storedPdfPath, storedPdfBytes);
+  await SA.details(storedCard.id);
   const storedFileRes = await SA.cmd(`add-file ${storedPdfPath}`);
   sa = await SA.until((s) => s.contexts.some((c) => c.id === storedFileRes.id), 10000, "SA file synced");
   const storedFile = sa.contexts.find((c) => c.id === storedFileRes.id);
 
-  await SA.click(`ctx-share-${storedNotion.id}`);
-  await SA.click(`ctx-share-${storedFile.id}`);
+  for (const { id } of [storedNotion, storedFile]) {
+    await SA.item(id);
+    await SA.click(`ctx-share-${id}`);
+  }
   sa = await SA.until(
     (s) => s.contexts.find((c) => c.id === storedNotion.id)?.shared && s.contexts.find((c) => c.id === storedFile.id)?.shared,
     15000,
@@ -1916,8 +1506,7 @@ try {
   await SB.type("in-link", storedLink);
   await SB.click("join-board");
   let sb = await SB.until((s) => s.screen === "board" && s.live && !s.online.includes("Ava"), 20000, "SB joined stored board while Ava offline");
-  await SB.click(`rail-${storedCard.id}`);
-  await SB.until((s) => s.selected === storedCard.id, 5000, "SB opened Ava's thread while offline");
+  await SB.details(storedCard.id);
   sb = await SB.until(
     (s) =>
       s.contexts.find((c) => c.id === storedNotion.id)?.fetchState === "ready" &&
@@ -1943,7 +1532,8 @@ try {
   apps.push(SA);
   SA.start();
   await SA.until((s) => s.screen === "board" && s.live, 20000, "SA restarted");
-  await SA.click(`rail-${storedCard.id}`);
+  await SA.details(storedCard.id);
+  await SA.item(storedNotion.id);
   await SA.click(`ctx-unshare-${storedNotion.id}`);
   await SB.until((s) => !s.contexts.find((c) => c.id === storedNotion.id)?.shared, 10000, "SB sees unshare");
   const getAfterUnshare = await fetch(`${roomUrl}/rooms/${storedRoomId}/content/${storedNotion.id}`, {
@@ -2097,8 +1687,13 @@ try {
   };
 
   try {
-    // 8a. Part C: Direct lookup UI (custom server + local UDP STUN responder + "None, same network only") + screenshot
+    // 8a. Part C: Direct lookup (custom server + local UDP STUN responder + "none"), set when the board is made
     const stunSrv = await startLocalStun();
+    const lookupBoard = async (name, directLookup) => {
+      const res = await fetch(`${roomUrl}/rooms`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, sharingMode: "direct", directLookup }) });
+      const { id, secret } = await res.json();
+      return `${roomUrl}/rooms/${id}#${secret}`;
+    };
     const dataDL1 = path.join(tmp, "dl1");
     const dataDL2 = path.join(tmp, "dl2");
     extraDirs.push(dataDL1, dataDL2);
@@ -2109,27 +1704,16 @@ try {
     await DL1.type("in-name", "Nora");
     await DL1.click("continue");
     await DL1.until((s) => s.screen === "pick", 5000, "DL1 pick");
-    await DL1.type("in-board", "Direct Lookup Board");
-    await DL1.click("sharing-opt-direct");
-    await DL1.until(async () => (await DL1.exists("direct-lookup-opt-custom")) && (await DL1.exists("direct-lookup-opt-none")), 5000, "Direct lookup choices shown");
-    await DL1.click("direct-lookup-opt-custom");
-    await DL1.type("in-direct-lookup", stunSrv.addr);
-    await DL1.prodSnap("direct-lookup-choice.png");
-    await DL1.click("create-board");
-    let dl1 = await DL1.until((s) => s.screen === "board" && s.live && s.sharingMode === "direct", 20000, "DL1 created custom-lookup direct board");
+    await DL1.type("in-link", await lookupBoard("Direct Lookup Board", { kind: "custom", server: stunSrv.addr }));
+    await DL1.click("join-board");
+    let dl1 = await DL1.until((s) => s.screen === "board" && s.live && s.sharingMode === "direct", 20000, "DL1 opened the custom-lookup direct board");
     check(
       dl1.directLookup?.kind === "custom" && dl1.directLookup?.server === stunSrv.addr && dl1.version === "0.2.0",
-      "Part C: Direct board stores custom lookup server and reports version 0.2.0",
+      "Part C: Direct board keeps its custom lookup server and the app reports version 0.2.0",
     );
-    await DL1.click("view-context");
-    await DL1.until(async () => await DL1.exists("board-direct-lookup"), 5000, "Context view displays Direct lookup setting");
     // Add & share a tiny file, fetch from DL2 -> proves custom UDP lookup server is actually queried!
-    await DL1.click("view-map");
-    await DL1.click("new-thread");
-    await DL1.type("in-title", "Lookup check");
-    await DL1.type("in-goal", "Verify custom lookup server");
-    await DL1.click("dlg-add");
-    dl1 = await DL1.until((s) => s.cards.length === 1 && s.selected, 10000, "DL1 card created");
+    await DL1.details(await DL1.newThread("Lookup check", { goal: "Verify custom lookup server" }));
+    dl1 = await DL1.state();
     const dlFile = path.join(tmp, "dl-check.txt");
     writeFileSync(dlFile, "DIRECT_CUSTOM_LOOKUP_PAYLOAD");
     const dlAdd = await DL1.cmd(`add-file ${dlFile}`);
@@ -2146,7 +1730,7 @@ try {
     await DL2.type("in-link", dl1.shareLink);
     await DL2.click("join-board");
     await DL2.until((s) => s.screen === "board" && s.live, 20000, "DL2 joined");
-    await DL2.click(`rail-${dl1.cards[0].id}`);
+    await DL2.openCard(dl1.cards[0].id);
     const dl2 = await DL2.until((s) => s.contexts.find((c) => c.id === dlAdd.id)?.fetchState === "ready", 20000, "DL2 fetched via custom lookup");
     check(
       stunSrv.hits() >= 1 && dl2.lastDirectTransfer?.lookupServer === stunSrv.addr && dl2.lastDirectTransfer?.stunSucceeded === true,
@@ -2166,12 +1750,10 @@ try {
     await DLNone.type("in-name", "Pat");
     await DLNone.click("continue");
     await DLNone.until((s) => s.screen === "pick", 5000, "DLNone pick");
-    await DLNone.type("in-board", "Same Network Board");
-    await DLNone.click("sharing-opt-direct");
-    await DLNone.click("direct-lookup-opt-none");
-    await DLNone.click("create-board");
-    const dln = await DLNone.until((s) => s.screen === "board" && s.live, 20000, "DLNone board created");
-    check(dln.directLookup?.kind === "none" && stunSrv.hits() === hitsBeforeNone, "Part C: Direct 'None, same network only' stored cleanly with zero lookup calls");
+    await DLNone.type("in-link", await lookupBoard("Same Network Board", { kind: "none" }));
+    await DLNone.click("join-board");
+    const dln = await DLNone.until((s) => s.screen === "board" && s.live, 20000, "DLNone board open");
+    check(dln.directLookup?.kind === "none" && stunSrv.hits() === hitsBeforeNone, "Part C: a Direct board with no lookup server makes zero lookup calls");
     await DLNone.stop();
 
     // 8b. Part B1 & B3: Mid-session drop, offline state UI + screenshot, queued offline edits (no loss/duplication), and sleep/wake proxy pause
@@ -2187,7 +1769,6 @@ try {
     await PA.click("continue");
     await PA.until((s) => s.screen === "pick", 5000, "PA pick");
     await PA.type("in-board", "Resilience Board");
-    await PA.click("sharing-opt-none");
     await PA.click("create-board");
     let pa = await PA.until((s) => s.screen === "board" && s.live, 20000, "PA board live");
 
@@ -2206,14 +1787,9 @@ try {
     proxyResil.setDropNew(true);
     proxyResil.killActive();
     pa = await PA.until((s) => s.screen === "board" && !s.live, 10000, "PA detects mid-session drop");
-    const b1 = [await PA.cmd("bounds offline-banner"), await PA.cmd("bounds rail-status")];
-    check(b1.every((r) => r.ok), `B1: offline state shows shape + word banner and rail status (${JSON.stringify(b1)} view ${pa.view})`);
+    check(await PA.exists("offline-banner"), "B1: the top bar says with a shape and words that the board is offline");
     // Create a card while offline -> queued locally, never lost, never duplicated on return!
-    await PA.click("view-map");
-    await PA.click("new-thread");
-    await PA.type("in-title", "Typed while offline");
-    await PA.type("in-goal", "Must sync once on return");
-    await PA.click("dlg-add");
+    await PA.newThread("Typed while offline", { goal: "Must sync once on return" });
     pa = await PA.until((s) => s.pendingOps >= 1 && s.cards.some((c) => c.title === "Typed while offline"), 5000, "PA queued offline card");
     await PA.prodSnap("offline-state.png");
     // Restore proxy -> reconnects, drains queue, PB receives card exactly once, PA has it exactly once
@@ -2234,11 +1810,7 @@ try {
     proxyResil.killActive();
     proxyResil.setPaused(false);
     pa = await PA.until((s) => s.live, 35000, "PA recovered automatically after sleep/wake proxy pause");
-    await PB.click("view-map");
-    await PB.click("new-thread");
-    await PB.type("in-title", "Post-wake sync");
-    await PB.type("in-goal", "Confirm live after wake");
-    await PB.click("dlg-add");
+    await PB.newThread("Post-wake sync", { goal: "Confirm live after wake" });
     pa = await PA.until((s) => s.cards.some((c) => c.title === "Post-wake sync"), 10000, "PA synced after wake");
     check(pa.live && pa.cards.some((c) => c.title === "Post-wake sync"), `B3: connection recovered on its own after ${SLEEP_PAUSE_MS}ms blackhole pause`);
 
@@ -2388,7 +1960,6 @@ try {
     await B6.click("sharing-opt-stored");
     await B6.click("create-board");
     await B6.until((s) => s.screen === "board" && s.live, 20000, "B6 board");
-    await B6.click("view-context");
     const sampleMainThread = async (samples = 8) => {
       let maxMs = 0;
       for (let i = 0; i < samples; i++) {
@@ -2406,35 +1977,26 @@ try {
       ["fail", "https://www.notion.so/fail-cccccccccccccccccccccccccccccccc"],
     ]) {
       slowMcpMode = m;
-      await B6.click("board-ctx-add");
-      await B6.click("ctx-menu-link");
-      await B6.until((s) => s.contextForm?.source === "link", 5000, `B6 link form (${m})`);
-      await B6.type("in-context-url", url);
-      await B6.click("ctx-form-submit");
+      await B6.addLink(url);
       worstLatency = Math.max(worstLatency, await sampleMainThread(10));
-      await B6.until((s) => !s.contextForm?.resolving, 10000, `B6 resolve done (${m})`);
-      if ((await B6.state()).contextForm) {
-        await B6.click("ctx-form-cancel");
-        await B6.until((s) => !s.contextForm, 5000, `B6 form closed (${m})`);
-      }
+      await B6.until((s) => s.paste?.url === url && s.paste.step === (m === "slow" ? "done" : "failed"), 20000, `B6 read ended (${m})`);
     }
-    // Aborted R2 share halfway: add a thread + file, enable abortContentMidway, click Share -> UI stays responsive & shows clean error
-    await B6.click("view-map");
-    await B6.click("new-thread");
-    await B6.type("in-title", "Abort share");
-    await B6.type("in-goal", "Mid-upload fail");
-    await B6.click("dlg-add");
-    await B6.until((s) => s.cards.length === 1 && s.selected, 10000, "B6 card");
+    // Aborted R2 share halfway: add a file, enable abortContentMidway, click Share -> UI stays responsive & shows clean error
+    // The first page that was read named the main thread.
+    const b6Main = (await B6.until((s) => s.cards.length === 1, 10000, "B6 main thread")).cards[0];
+    check(b6Main.title === "Slow Page", "B6: a link pasted first on an empty board makes the main thread from its title");
+    await B6.details(b6Main.id);
     const abortFile = path.join(tmp, "abort-upload.bin");
     writeFileSync(abortFile, randomBytes(8192));
     const abortAdd = await B6.cmd(`add-file ${abortFile}`);
     await B6.until((s) => s.contexts.some((c) => c.id === abortAdd.id), 10000, "B6 file added");
     abortProxy.setAbortContentMidway(true);
+    await B6.item(abortAdd.id);
     await B6.click(`ctx-share-${abortAdd.id}`);
     worstLatency = Math.max(worstLatency, await sampleMainThread(6));
     const b6AfterAbort = await B6.until((s) => s.toast !== null, 10000, "B6 showed clean toast on halfway upload failure");
     check(
-      worstLatency < 150 && b6AfterAbort.contexts.find((c) => c.id === abortAdd.id)?.shared !== true,
+      worstLatency < 150 * SLOW && b6AfterAbort.contexts.find((c) => c.id === abortAdd.id)?.shared !== true,
       `B6: slow/huge/failing Notion & aborted R2 share never froze main thread (max=${worstLatency}ms)`,
     );
     await B6.stop();
@@ -2625,28 +2187,8 @@ try {
     apps.push(GH);
     GH.start();
     await GH.until((s) => s.screen === "board" && s.live, 20000, "GH board open");
-    await GH.click("view-context");
-    await GH.click("board-ctx-add");
-    await GH.click("ctx-menu-github");
-    await GH.until(
-      (s) =>
-        s.sourceConnect?.source === "github" &&
-        s.sourceConnect?.stage === "signing-in" &&
-        s.webview?.shown &&
-        s.webview.current?.startsWith(`${fakeGhMcp.origin}/authorize`),
-      20000,
-      "GH: pre-registered GitHub OAuth sign-in page loaded in WKWebView",
-    );
-    await GH.webClick("Approve access", false, "source-connect-view");
-    let ghState = await GH.until(
-      (s) =>
-        s.connectedSources?.includes("github") &&
-        s.contextPicker?.source === "github" &&
-        !s.contextPicker.loading &&
-        s.contextPicker.hits.length >= 1,
-      20000,
-      "GH: connected via Worker /oauth/token and picker populated",
-    );
+    await connectByPaste(GH, "https://github.com/acme/shop/issues/42", "GitHub", fakeGhMcp);
+    const ghState = await GH.until((s) => s.contexts.some((c) => c.title === "Pre-registered MCP issue" && c.via === "mcp"), 20000, "GH: connected via Worker /oauth/token and the pasted issue read");
     const ghAuthPath = path.join(dataGh, "context-auth.json");
     const ghAuthRaw = readFileSync(ghAuthPath, "utf8");
     const ghAuthMode = statSync(ghAuthPath).mode & 0o777;
@@ -2659,12 +2201,6 @@ try {
       "A6: pre-registered client skipped DCR, exchanged code via Worker /oauth/token with server-side secret, and kept secret off disk",
     );
 
-    await GH.click("ctx-pick-0");
-    ghState = await GH.until(
-      (s) => s.contexts.some((c) => c.title === "Pre-registered MCP issue" && c.via === "mcp"),
-      15000,
-      "GH: picked GitHub issue added",
-    );
     const ghCtx = ghState.contexts.find((c) => c.title === "Pre-registered MCP issue");
     const ghCacheFile = path.join(dataGh, "context-cache", `${ghCtx.id}.md`);
     check(
@@ -2678,6 +2214,7 @@ try {
     // Expire access token so Refresh must call Worker POST /oauth/token (grant_type=refresh_token)
     fakeGhMcp.control.expireAccessTokens();
     fakeGhMcp.control.bumpVersion();
+    await GH.click(`node-source-${ghCtx.id}`);
     await GH.click(`ctx-refresh-${ghCtx.id}`);
     await GH.until(
       (s) => s.contexts.find((c) => c.id === ghCtx.id)?.title === "Pre-registered MCP issue (v2)",
@@ -2988,36 +2525,6 @@ try {
   }
 
   // ---- Scenarios 9 to 11 (CollabCore phases 0, 1 and 5) share one new board: Lena (L) leads it and owns it, Wes (W) builds. ----
-  // Shared by scenarios 9 to 12.
-  const connectT3 = async (app) => {
-    await app.until((s) => s.t3 === "needs-auth", 20000, "T3 Code not connected yet");
-    await app.click("t3-connect");
-    await app.until((s) => s.t3 === "awaiting-approval" && s.webview?.shown && s.webview.current?.startsWith(`${T3_ORIGIN}/connect-agent`), 30000, "approval page");
-    await app.webClick("Supervised");
-    await waitFor(async () => (await app.cmd("web-find Supervised")).checked, 10000, `${app.name}: Supervised chosen`);
-    await app.webClick("Approve", true);
-    return app.until((s) => s.t3 === "connected" && s.projects.includes("No project") && s.modelKeys.includes(MODEL), 30000, "connected with projects and models");
-  };
-  // A card through the app's own buttons: a root card from the map, a child from its parent's pane.
-  const newCard = async (app, title, goal, { parent, assignee } = {}) => {
-    if (parent) {
-      await app.click(`rail-${parent}`);
-      await app.until((s) => s.selected === parent, 5000, "parent selected");
-      await app.click("new-child");
-    } else {
-      await app.click("view-map");
-      if ((await app.state()).selected) await app.click("panel-close");
-      await app.click("new-thread");
-    }
-    await app.type("in-title", title);
-    await app.type("in-goal", goal);
-    if (assignee) await app.click(`dlg-assign-${assignee}`);
-    await app.click("dlg-add");
-    const s = await app.until((s) => app.card(s, title) && s.selected === app.card(s, title).id, 10000, `card ${title} added`);
-    return app.card(s, title).id;
-  };
-
-
   if ([9, 10, 11].some(runs)) {
     const dataL = path.join(tmp, "lead");
     const dataW = path.join(tmp, "worker");
@@ -3033,7 +2540,6 @@ try {
     await L.click("continue");
     await L.until((s) => s.screen === "pick", 5000, "pick a board");
     await L.type("in-board", `Plan board ${TAG}`);
-    await L.click("sharing-opt-none");
     await L.click("create-board");
     let l = await L.until((s) => s.screen === "board" && s.live, 20000, "board open");
     l = await connectT3(L);
@@ -3068,7 +2574,7 @@ try {
     if (runs(9)) {
       console.log("scenario 9: phase 0, board owner and refusals");
       const wesCard = `Wes card ${TAG}`;
-      const wesCardId = await newCard(W, wesCard, "Owned by Wes");
+      const wesCardId = await W.newThread(wesCard, { goal: "Owned by Wes" });
       const raw = await rawSession(roomPort, planRoom, planSecret, rex);
       raw.send({ op: "card.patch", id: wesCardId, patch: { facts: { run: "running", pendingRequests: 0, pullRequests: [], latest: { text: "forged", at: new Date().toISOString() }, seenAt: new Date().toISOString() } } });
       raw.send({ op: "card.del", id: wesCardId });
@@ -3084,8 +2590,7 @@ try {
         [l, w].every((s) => L.card(s, wesCard)?.status === "Not started" && L.card(s, wesCard)?.latest == null),
         "phase 0: the card is unchanged in both apps after the refused ops",
       );
-      await L.click(`rail-${wesCardId}`);
-      await L.until((s) => s.selected === wesCardId, 5000, "L selected Wes's card");
+      await L.details(wesCardId);
       await L.click("delete-card");
       l = await L.until((s) => s.deleting === wesCardId, 5000, "delete waits for confirm");
       check(await L.exists("delete-confirm"), "phase 0: Delete asks to confirm first");
@@ -3099,7 +2604,8 @@ try {
       console.log("scenario 10: phase 1, assignee, spec, roll-up, report and inbox");
       const MAIN = `Checkout main ${TAG}`;
       const SPEC = "Prices come from the shared price table. Totals are in cents.";
-      const mainId = await newCard(L, MAIN, "Ship the new checkout");
+      const mainId = await L.newThread(MAIN, { goal: "Ship the new checkout" });
+      await L.details(mainId);
       await L.click("spec-edit");
       await L.type("in-spec", SPEC);
       await L.until((s) => s.selected === mainId, 2000, "main selected");
@@ -3111,22 +2617,16 @@ try {
       const branches = [`Price table ${TAG}`, `Cart totals ${TAG}`, `Pay button ${TAG}`];
       const goals = ["Reply with the single word OK.", "Show cart totals in cents", "Add the pay button"];
       const ids = [];
-      for (const [i, t] of branches.entries()) ids.push(await newCard(L, t, goals[i], { parent: mainId, assignee: wesId }));
+      for (const [i, t] of branches.entries()) ids.push(await L.newThread(t, { goal: goals[i], parent: mainId, assignee: wesId }));
       l = await L.state();
-      check(branches.every((t) => L.card(l, t).assignee === "Wes" && L.card(l, t).driver === "Wes" && L.card(l, t).parentId === mainId), "phase 1: three branches under the main card, assigned to Wes in the new-thread dialog");
-      w = await W.until((s) => s.forYou.find((g) => g.group === "Assigned to you")?.rows.length === 3, 10000, "W: three assigned rows");
-      const assigned = w.forYou.find((g) => g.group === "Assigned to you");
-      check(branches.every((t) => assigned.rows.some((r) => r.title === t && r.reason === "Lena assigned this to you")), 'phase 1: W sees the three branches under "Assigned to you"');
-      await W.click("view-for-you");
+      check(branches.every((t) => L.card(l, t).assignee === "Wes" && L.card(l, t).driver === "Wes" && L.card(l, t).parentId === mainId), "phase 1: three branches under the main card, given to Wes in the box");
+      w = await W.until((s) => s.inbox.filter((i) => i.kind === "assigned").length === 3, 10000, "W: three threads in the Inbox");
+      check(ids.every((id) => w.inbox.some((i) => i.id === id)) && (await W.exists(`inbox-start-${ids[0]}`)), "phase 1: the three threads wait in Wes's Inbox with Start");
       await W.shot("phase01/assigned-to-you.png");
 
       // W launches the first branch for real.
-      await W.click(`fy-act-${ids[0]}`);
-      await W.until((s) => s.selected === ids[0], 5000, "W selected the branch");
-      check(await W.exists("board-project-fixed"), "phase 1: the launch form uses the board's project");
-      await W.click("pick-model");
-      await W.click(`model-opt-${w.modelKeys.indexOf(MODEL)}`);
-      await W.click("launch");
+      await W.click(`inbox-start-${ids[0]}`);
+      await W.until((s) => s.openThread === ids[0], 5000, "W's thread fills the window");
       w = await W.until((s) => W.card(s, branches[0])?.threadId, 30000, "W: branch launched");
       const branchThread = W.card(w, branches[0]).threadId;
       extraThreadsToArchive.push({ dataDir: dataW, threadId: branchThread });
@@ -3138,30 +2638,28 @@ try {
       check(true, "phase 1: the bridge writes facts for the card Wes drives (Lena created it)");
 
       // W marks it done: the summary is prefilled from the agent's latest line.
+      await W.details(ids[0]);
       await W.click("mark-done");
       w = await W.until((s) => s.finishing === ids[0], 5000, "W: done asks for a summary");
       check(w.summaryDraft === latest, `phase 1: Mark done asks for a summary, prefilled with the agent's latest line ("${latest}")`);
       await W.click("done-confirm");
       w = await W.until((s) => W.card(s, branches[0])?.status === "Done", 10000, "W: branch done");
       check(W.card(w, branches[0]).summary === latest, "phase 1: the summary is stored in closed.summary");
-      l = await L.until((s) => L.card(s, MAIN)?.rollup === "1 of 3 done" && L.card(s, MAIN).notices.length === 1, 10000, "L: roll-up and report");
+      l = await L.until((s) => s.tree.progress.join() === "1,3" && L.card(s, MAIN).notices.length === 1, 10000, "L: roll-up and report");
       const report = L.card(l, MAIN).notices[0];
       check(report.kind === "report" && report.state === "new" && report.text.includes(branches[0]) && report.text.includes(latest), `phase 1: the parent shows "1 of 3 done" and the summary in its inbox ("${report.text}")`);
-      await L.click(`rail-${mainId}`);
-      await L.until((s) => s.selected === mainId, 5000, "L selected main");
-      check((await L.exists(`notice-pull-${report.id}`)) && (await L.exists(`notice-skip-${report.id}`)) && (await L.exists("rollup")), "phase 1: the parent's panel shows Branches and the inbox with Pull and Skip");
+      await L.details(mainId);
+      check((await L.exists(`notice-pull-${report.id}`)) && (await L.exists(`notice-skip-${report.id}`)), "phase 1: the parent's panel shows the report with Pull and Skip");
       await L.shot("phase01/parent-rollup-inbox.png");
 
       // Pull with no thread on the parent says so and stays unpulled.
       await L.click(`notice-pull-${report.id}`);
-      l = await L.until((s) => /no T3 Code thread yet/.test(s.toast || ""), 5000, "L: pull explains there is no thread");
+      l = await L.until((s) => /not started yet/.test(s.toast || ""), 5000, "L: pull explains there is no thread");
       check(L.card(l, MAIN).notices[0].state === "new" && !l.lastPullMessage, `phase 1: Pull on a card with no thread says so ("${l.toast}") and stays unpulled`);
 
       // The lead launches the main card, then pulls the report into that real thread.
-      await L.click("pick-model");
-      await L.click(`model-opt-${l.modelKeys.indexOf(MODEL)}`);
-      await L.click("launch");
-      l = await L.until((s) => L.card(s, MAIN)?.threadId, 30000, "L: main launched");
+      await L.openCard(mainId);
+      l = await L.until((s) => L.card(s, MAIN)?.threadId, 30000, "L: main started");
       mainThreadId = L.card(l, MAIN).threadId;
       extraThreadsToArchive.push({ dataDir: dataL, threadId: mainThreadId });
       await L.click(`notice-pull-${report.id}`);
@@ -3175,13 +2673,12 @@ try {
       check(!!read, "phase 1: T3 Code's own thread holds the pulled report (read back with t3_thread_read)");
 
       // A second report, skipped.
-      await W.click(`rail-${ids[1]}`);
-      await W.until((s) => s.selected === ids[1], 5000, "W selected branch 2");
+      await W.details(ids[1]);
       await W.click("mark-done");
       await W.until((s) => s.finishing === ids[1], 5000, "W: summary asked");
       await W.type("in-summary", "Not needed after all.");
       await W.click("done-confirm");
-      l = await L.until((s) => L.card(s, MAIN)?.rollup === "2 of 3 done" && L.card(s, MAIN).notices.length === 2, 10000, "L: second report");
+      l = await L.until((s) => s.tree.progress.join() === "2,3" && L.card(s, MAIN).notices.length === 2, 10000, "L: second report");
       const second = L.card(l, MAIN).notices.find((n) => n.state === "new");
       check(second.text.includes("Not needed after all."), "phase 1: a typed summary reaches the parent too");
       await L.click(`notice-skip-${second.id}`);
@@ -3189,6 +2686,7 @@ try {
       check(l.lastPullMessage.includes(latest) && !l.lastPullMessage.includes("Not needed"), "phase 1: Skip marks it skipped and sends nothing to the thread");
 
       // Each save adds one to the spec version.
+      await L.details(mainId);
       await L.click("spec-edit");
       await L.type("in-spec", " Round half up.");
       await L.click("spec-save");
@@ -3233,14 +2731,12 @@ try {
         a.with === cards[1].title && b.with === cards[0].title && JSON.stringify(a.files) === '["src/shared/price.ts"]' && JSON.stringify(b.files) === '["src/shared/price.ts"]',
         "phase 5: both cards warn, each naming the other branch and the shared file",
       );
-      await L.click(`rail-${cards[0].id}`);
-      await L.until((s) => s.selected === cards[0].id, 5000, "L selected the pay card");
-      check(await L.exists("collision-0"), "phase 5: the panel shows the warning");
-      await L.click("view-map");
+      await L.openCard(cards[0].id);
+      check(await L.exists("notice-collision-0"), "phase 5: the panel shows the warning");
       await L.shot("phase01/collision.png");
       raw.send({ op: "card.patch", id: cards[1].id, patch: { facts: facts(cards[1], "merged") } });
       l = await L.until((s) => cards.every((c) => L.card(s, c.title)?.collisions.length === 0), 10000, "L: warnings clear");
-      check(!(await L.exists("collision-0")), "phase 5: the warning clears on both cards when one PR is merged");
+      check(!(await L.exists("notice-collision-0")), "phase 5: the warning clears on both cards when one PR is merged");
       raw.close();
     }
   }
@@ -3290,25 +2786,15 @@ try {
     await Q.until((s) => s.screen === "board" && s.live, 20000, "Quin joined");
     await P.until((s) => s.online.includes("Quin") && s.boardOwner === "Pia", 10000, "Quin online, Pia owns the board");
 
-    await P.click("view-context");
-    await P.click("board-ctx-add");
-    await P.until((s) => s.contextMenu, 5000, "context menu");
-    await P.click("ctx-menu-notion");
-    await P.until((s) => s.sourceConnect?.stage === "signing-in" && s.webview?.current?.startsWith(`${treeMcp.origin}/authorize`), 20000, "Notion sign-in page");
-    await P.webClick("Approve access", false, "source-connect-view");
-    await P.until((s) => s.connectedSources?.includes("notion") && s.contextPicker && !s.contextPicker.loading, 20000, "Notion connected");
-    await P.click("ctx-picker-cancel");
+    const rootId = await P.newThread("Quote work", { goal: "Ship the quote flow" });
+    p = await connectByPaste(P, tree.rootUrl, "Notion", treeMcp);
     check(true, "phase 2: P connected Notion through the app's own MCP connection");
 
     console.log("scenario 12: build a map from one parent link");
-    await P.click("map-add");
-    p = await P.until((s) => s.contextMaps.formOpen, 5000, "map form");
-    check(p.contextMaps.model === MODEL, `phase 2: the map form picks the cheapest model by default (${p.contextMaps.model})`);
-    check(await P.exists("map-model"), "phase 2: the form shows which model writes the summaries");
+    check(p.contextMaps.model === MODEL, `phase 2: the map takes the cheapest model by default (${p.contextMaps.model})`);
     treeMcp.control.resetCounts();
     const t0 = Date.now();
-    await P.type("in-map-url", tree.rootUrl);
-    await P.click("map-build");
+    await mapPages(P, tree.rootUrl);
     const want = tree.list();
     p = await P.until(
       (s) => (mapOf(s)?.items.length === want.length && Object.keys(s.contextMaps.busy).length === 0) || Object.keys(s.contextMaps.errors).length > 0,
@@ -3370,7 +2856,7 @@ try {
     check(mapOf(q).items.every((i) => i.summary === itemOf(p, i.id).summary && i.ingested.model === itemOf(p, i.id).ingested.model), "phase 2: a second member sees the map with summaries and provenance");
     check(mapOf(q).items.every((i) => !i.hasLocalText), "phase 2: the second member has no raw copies until a thread asks");
 
-    await P.reveal(`map-${mapId}`);
+    await P.click(`node-map-${mapId}`);
     await P.snapTo(shots, "map-tree.png");
     const fraudId = tree.idByTitle("Fraud signals");
     await P.click(`map-item-${fraudId}`);
@@ -3380,18 +2866,18 @@ try {
     await P.snapTo(shots, "map-page-provenance.png");
 
     console.log("scenario 12: cards, spec and scope");
-    const rootId = await newCard(P, "Quote work", "Ship the quote flow");
+    await P.details(rootId);
     await P.click("spec-edit");
     await P.type("in-spec", "Quotes use the Quotes API. Amounts are in cents.");
     await P.click("spec-save");
     await P.until((s) => P.card(s, "Quote work")?.spec?.version === 1 || s.cards.find((c) => c.id === rootId)?.spec, 10000, "spec saved");
-    const quoteBranch = await newCard(P, "Quote API branch", "Build POST /quotes", { parent: rootId });
-    const claimsBranch = await newCard(P, "Fraud branch", "Fraud signals for claims", { parent: rootId });
+    const quoteBranch = await planThread(P, "Quote API branch", "Build POST /quotes", { parent: rootId });
+    const claimsBranch = await planThread(P, "Fraud branch", "Fraud signals for claims", { parent: rootId });
     // Scope: the Quote branch covers the Quotes API page, the Fraud branch covers the Fraud signals page.
     const pickPage = async (cardId, itemId) => {
-      await P.click(`rail-${cardId}`);
-      await P.until((s) => s.selected === cardId, 5000, "card selected");
-      if (!(await P.exists(`scope-item-${itemId}`))) await P.click(`scope-pages-${mapId}`);
+      await P.details(cardId);
+      if (!(await P.cmd(`bounds scope-map-${mapId}`)).ok) await P.click("scope-edit");
+      if (!(await P.cmd(`bounds scope-item-${itemId}`)).ok) await P.click(`scope-pages-${mapId}`);
       await P.click(`scope-item-${itemId}`);
     };
     await pickPage(quoteBranch, quotesApi);
@@ -3428,7 +2914,7 @@ try {
     const summaryAt = Object.fromEntries(map.items.map((i) => [i.id, i.ingested.at]));
     tree.editPage(fraudId, "Fraud signals for Claims. A claim filed within 3 days of a new policy is always flagged for review. UNIQUE_FRAUD_V2");
     treeMcp.control.resetCounts();
-    await P.click("view-context");
+    await P.click(`node-map-${mapId}`);
     await P.click(`map-refresh-${mapId}`);
     p = await P.until((s) => itemOf(s, fraudId).editedAt === tree.get(fraudId).editedAt && !s.contextMaps.busy[mapId], 10 * 60000, "refresh after edit");
     check((treeMcp.control.stats.perTool["notion-fetch"] ?? 0) === 50, "refresh: the app re-read the whole tree");
@@ -3436,15 +2922,14 @@ try {
     check(mapOf(p).items.filter((i) => i.ingested.at !== summaryAt[i.id]).map((i) => i.id).join() === fraudId, "refresh: only the edited page was re-summarised (its ingest time moved, no other did)");
     p = await P.until((s) => notices(s, claimsBranch).some((n) => n.kind === "heads-up"), 15000, "heads-up on the fraud branch");
     check(notices(p, quoteBranch).length === 0, "refresh: the branch with the page in scope got a heads-up; the unrelated branch got none");
-    await P.click(`rail-${claimsBranch}`);
-    await P.until((s) => s.selected === claimsBranch, 5000, "fraud branch selected");
+    await P.details(claimsBranch);
     await P.reveal("inbox");
     await P.snapTo(shots, "inbox-heads-up.png");
 
     console.log("scenario 12: refresh after a contract change");
     const jobs1 = p.contextMaps.jobsStarted;
     tree.addField(quotesApi, "POST /quotes", "currency", "request");
-    await P.click("view-context");
+    await P.click(`node-map-${mapId}`);
     await P.click(`map-refresh-${mapId}`);
     p = await P.until((s) => itemOf(s, quotesApi).editedAt === tree.get(quotesApi).editedAt && !s.contextMaps.busy[mapId], 10 * 60000, "refresh after field change");
     check(p.contextMaps.jobsStarted === jobs1 + 1 && itemOf(p, quotesApi).contracts.includes("POST /quotes > currency"), "refresh: the new field shows in the page's contracts");
@@ -3458,7 +2943,7 @@ try {
     const added = tree.addChild(claimsArea, "Claims glossary", "Words the claims team uses. UNIQUE_GLOSSARY_V1");
     tree.deletePage(gone);
     const jobs2 = p.contextMaps.jobsStarted;
-    await P.click("view-context");
+    await P.click(`node-map-${mapId}`);
     await P.click(`map-refresh-${mapId}`);
     p = await P.until((s) => itemOf(s, added) && !itemOf(s, gone) && !s.contextMaps.busy[mapId], 10 * 60000, "refresh after add and delete");
     check(itemOf(p, added).parentId === claimsArea && itemOf(p, added).summary.length > 0 && mapOf(p).items.length === tree.list().length, "refresh: the added child page shows in the map with a summary, the deleted one is gone");
@@ -3469,7 +2954,7 @@ try {
     console.log("scenario 12: a refresh with no change");
     const jobs3 = p.contextMaps.jobsStarted, ops3 = p.contextMaps.itemOps;
     treeMcp.control.resetCounts();
-    await P.click("view-context");
+    await P.click(`node-map-${mapId}`);
     await P.click(`map-refresh-${mapId}`);
     p = await P.until((s) => s.contextMaps.checked[mapId] && !s.contextMaps.busy[mapId], 60000, "no-change refresh");
     check(p.contextMaps.jobsStarted === jobs3 && p.contextMaps.itemOps === ops3 && (treeMcp.control.stats.perTool["notion-fetch"] ?? 0) === tree.list().length, "refresh: no change re-reads the tree but sends no item ops and starts no helper thread");
@@ -3509,10 +2994,6 @@ try {
     const cardOf = (s, id) => s.cards.find((c) => c.id === id);
     const notices = (s, id) => cardOf(s, id)?.notices ?? [];
     const propOf = (s, id) => (s.proposals ?? []).find((p) => p.id === id);
-    const select = async (app, id) => {
-      await app.click(`rail-${id}`);
-      await app.until((s) => s.selected === id, 5000, `${id} selected`);
-    };
     const snap = async (app, id, file) => {
       if (id) await app.reveal(id);
       await app.snapTo(shots, file);
@@ -3546,18 +3027,9 @@ try {
     let r = await connectT3(R);
     await S.until((x) => x.online.includes("Rae") && x.boardOwner === "Sol", 10000, "Rae online, Sol owns the board");
 
-    await R.click("view-context");
-    await R.click("board-ctx-add");
-    await R.until((x) => x.contextMenu, 5000, "context menu");
-    await R.click("ctx-menu-notion");
-    await R.until((x) => x.sourceConnect?.stage === "signing-in" && x.webview?.current?.startsWith(`${treeMcp13.origin}/authorize`), 20000, "Notion sign-in page");
-    await R.webClick("Approve access", false, "source-connect-view");
-    await R.until((x) => x.connectedSources?.includes("notion") && x.contextPicker && !x.contextPicker.loading, 20000, "Notion connected");
-    await R.click("ctx-picker-cancel");
-    await R.click("map-add");
-    await R.until((x) => x.contextMaps.formOpen, 5000, "map form");
-    await R.type("in-map-url", tree.rootUrl);
-    await R.click("map-build");
+    const root = await R.newThread("Quote flow", { goal: "Ship quotes end to end" });
+    await connectByPaste(R, tree.rootUrl, "Notion", treeMcp13);
+    await mapPages(R, tree.rootUrl);
     const want = tree.list();
     r = await R.until((x) => (mapOf(x)?.items.length === want.length && Object.keys(x.contextMaps.busy).length === 0) || Object.keys(x.contextMaps.errors).length > 0, 10 * 60000, "small map built");
     check(Object.keys(r.contextMaps.errors).length === 0 && mapOf(r).items.length === 5, `phase 3 setup: a map of ${want.length} pages built (${JSON.stringify(r.contextMaps.errors)})`);
@@ -3568,19 +3040,19 @@ try {
     let jobThreads = [...r.contextMaps.jobThreads];
 
     console.log("scenario 13: cards, scopes and contract names");
-    const root = await newCard(R, "Quote flow", "Ship quotes end to end");
-    const fe = await newCard(R, "Quote form", "Reply with the single word OK.", { parent: root });
-    const be = await newCard(R, "Quote service", "Build POST /quotes", { parent: root, assignee: solId });
-    const docs = await newCard(R, "Quote docs", "Reply with the single word OK.", { parent: root });
-    const research = await newCard(R, "Quote research", "Compare quote engines", { parent: root });
+    const fe = await planThread(R, "Quote form", "Reply with the single word OK.", { parent: root });
+    const be = await planThread(R, "Quote service", "Build POST /quotes", { parent: root, assignee: solId });
+    const docs = await planThread(R, "Quote docs", "Reply with the single word OK.", { parent: root });
+    const research = await planThread(R, "Quote research", "Compare quote engines", { parent: root });
     const pickPage = async (cardId, itemId) => {
-      await select(R, cardId);
-      if (!(await R.exists(`scope-item-${itemId}`))) await R.click(`scope-pages-${mapId}`);
+      await R.details(cardId);
+      if (!(await R.cmd(`bounds scope-map-${mapId}`)).ok) await R.click("scope-edit");
+      if (!(await R.cmd(`bounds scope-item-${itemId}`)).ok) await R.click(`scope-pages-${mapId}`);
       await R.click(`scope-item-${itemId}`);
       await R.until((x) => cardOf(x, cardId)?.sources.includes(`${mapId}/${itemId}`), 10000, "scope saved");
     };
     const addEndpoint = async (cardId, name) => {
-      await select(R, cardId);
+      await R.details(cardId);
       await R.type("in-endpoint", name);
       await R.click("endpoint-add");
       await R.until((x) => cardOf(x, cardId)?.endpoints.includes(name), 10000, `${name} on ${cardId}`);
@@ -3614,12 +3086,7 @@ try {
     const repoDocs = makeRepo("p3-repo-docs", "docs-change", "guide.md");
     writeFileSync(worktreesFile, JSON.stringify({ [fe]: repoFe, [docs]: repoDocs }));
     const launchOn = async (cardId) => {
-      await select(R, cardId);
-      await R.click("pick-project");
-      await R.click(`project-opt-${(await R.state()).projects.indexOf("No project")}`);
-      await R.click("pick-model");
-      await R.click(`model-opt-${(await R.state()).modelKeys.indexOf(MODEL)}`);
-      await R.click("launch");
+      await R.openCard(cardId);
       const x = await R.until((y) => cardOf(y, cardId)?.threadId, 30000, `${cardId} launched`);
       const threadId = cardOf(x, cardId).threadId;
       extraThreadsToArchive.push({ dataDir: dataR, threadId });
@@ -3645,9 +3112,9 @@ try {
     );
     s = await S.until((x) => cardOf(x, fe)?.collisions.length === 1 && cardOf(x, docs)?.collisions.length === 1, 10000, "S sees the collision");
     check(cardOf(s, fe).collisions[0].with === "Quote docs" && cardOf(s, docs).collisions[0].with === "Quote form" && cardOf(s, fe).collisions[0].files.join() === "shared.txt", "no PR: both cards warn about shared.txt and name the other branch, with no PR on either, for both members");
-    await select(R, fe);
-    check(await R.exists("collision-0"), "no PR: the panel shows the shared-files warning");
-    await snap(R, "collision-0", "collision-no-pr.png");
+    await R.details(fe);
+    check(await R.exists("notice-collision-0"), "no PR: the panel shows the shared-files warning");
+    await snap(R, "notice-collision-0", "collision-no-pr.png");
     git(repoDocs, "checkout", "-q", "main");
     r = await R.until((x) => cardOf(x, fe)?.collisions.length === 0 && cardOf(x, docs)?.collisions.length === 0, 150000, "collision clears");
     check(cardOf(r, docs).files.length === 0, "no PR: the warning clears when one branch's change is gone");
@@ -3655,7 +3122,7 @@ try {
     console.log("scenario 13: a wording change reaches only the affected branches");
     tree.editPage(rating, "Rating factors for Quotes. Drivers under 25 pay a 20% loading. UNIQUE_RATING_V2");
     tree.editPage(discounts, "Discount rules for Quotes. Multi-car policies get 10% off. UNIQUE_DISCOUNT_V2");
-    await R.click("view-context");
+    await R.click(`node-map-${mapId}`);
     await R.click(`map-refresh-${mapId}`);
     r = await R.until((x) => itemOf(x, rating).editedAt === tree.get(rating).editedAt && itemOf(x, discounts).editedAt === tree.get(discounts).editedAt && !x.contextMaps.busy[mapId], 10 * 60000, "refresh after wording edits");
     r = await R.until((x) => notices(x, fe).filter((n) => n.kind === "heads-up").length === 2, 15000, "two heads-ups on the form branch");
@@ -3664,7 +3131,7 @@ try {
     const huDiscount = notices(r, fe).find((n) => n.kind === "heads-up" && n.text.includes("Discount rules"));
     check(huRating && huDiscount && huRating.source.includes('Page "Rating factors"'), `phase 3: a notice names its source ("${huRating?.source}")`);
     check(cardOf(r, fe).newNotices === 2 && !cardOf(r, fe).mustReview, "phase 3: the card counts its new notices");
-    await select(R, fe);
+    await R.details(fe);
     await R.click(`notice-skip-${huDiscount.id}`);
     r = await R.until((x) => notices(x, fe).find((n) => n.id === huDiscount.id)?.state === "skipped", 10000, "heads-up skipped");
     check(true, "phase 3: Skip sets a heads-up aside with one click");
@@ -3674,19 +3141,8 @@ try {
     const pulledIn = await waitFor(async () => ((await threadText(dataR, feThread)).includes("Heads-up from the board") ? true : null), 30000, "pulled text in the thread");
     check(pulledIn, "phase 3: the pulled notice is in the real T3 thread");
 
-    console.log("scenario 13: send a map page to a thread");
-    await select(R, fe);
-    await R.click("view-context");
-    await R.click(`map-item-${rating}`);
-    await R.until((x) => x.contextMaps.openItem?.[1] === rating, 5000, "page open");
-    await R.click("map-page-send");
-    r = await R.until((x) => x.toast === "Sent the page to the thread", 30000, "page sent");
-    const pageIn = await waitFor(async () => ((await threadText(dataR, feThread)).includes('Context page \\"Rating factors\\"') ? true : null), 30000, "page in the thread");
-    check(pageIn, "maps: Send to thread puts the page's text into the selected card's own thread");
-
     console.log("scenario 13: proposals, the room's checks, and the discussion");
-    await S.click("view-map");
-    await select(S, be);
+    await S.details(be);
     await S.click("proposal-new");
     await S.until((x) => x.proposalForm === be, 5000, "proposal form");
     await S.type("in-proposal-change", "Add a currency field to quotes");
@@ -3701,7 +3157,7 @@ try {
     s = await S.until((x) => notices(x, be).some((n) => n.kind === "bounce"), 10000, "bounce notice");
     check(notices(s, be).find((n) => n.kind === "bounce").text === bounced.check && (await S.exists(`proposal-check-${bounced.id}`)) && (await S.exists(`proposal-resend-${bounced.id}`)), "phase 3: the sender's card shows the bounce notice and the sent-back proposal with its reason and Edit and send again");
     await snap(S, `proposal-${bounced.id}`, "proposal-bounced.png");
-    await select(R, root);
+    await R.details(root);
     check(!(await R.exists(`proposal-${bounced.id}`)), "phase 3: a bounced proposal does not reach the parent's discussion");
 
     await S.click(`proposal-resend-${bounced.id}`);
@@ -3738,7 +3194,6 @@ try {
       "phase 3: replies show for both members, with who wrote them",
     );
 
-    await R.click("view-map");
     await R.click(`proposal-approve-${open1.id}`);
     await R.type("in-why", "Brokers need it; amounts stay in cents per currency");
     await snap(R, `proposal-resolve-${open1.id}`, "proposal-discussion-approve.png");
@@ -3751,43 +3206,37 @@ try {
     s = await S.until((x) => cardOf(x, be)?.mustReview, 10000, "S sees must review");
     const mr = notices(s, be).find((n) => n.kind === "must-review");
     check(mr.source.includes("Decision by Rae"), `phase 3: the must-review notice names its decision ("${mr.source}")`);
-    await S.click("view-map");
-    check(await S.exists(`badge-must-${be}`), "phase 3: the branch shows a must-review badge on the map");
-    await snap(S, `badge-must-${be}`, "must-review-map.png");
-    await S.click("view-for-you");
-    check(await S.exists(`fy-notices-${be}`), "phase 3: For you shows the new-notice count with must review");
-    await select(S, be);
-    await snap(S, "inbox", "must-review-inbox.png");
-    check((await S.exists(`notice-${mr.id}`)) && !(await S.exists(`notice-skip-${mr.id}`)), "must-review gate: the inbox offers no Skip on a must-review notice");
+    await S.inbox();
+    check(s.inbox.some((x) => x.kind === "notice" && x.id === mr.id) && (await S.exists(`notice-${mr.id}`)), "phase 3: the must-review notice waits in the builder's Inbox");
+    await snap(S, null, "must-review-inbox.png");
+    await S.details(be);
+    check((await S.exists(`notice-${mr.id}`)) && !(await S.exists(`notice-skip-${mr.id}`)), "must-review gate: the panel offers no Skip on a must-review notice");
     check(await S.exists("done-blocked"), "must-review gate: the branch's Mark done is blocked and says why");
     await snap(S, "done-blocked", "must-review-done-blocked.png");
     await S.click("mark-done");
     s = await S.state();
     check(s.finishing !== be && cardOf(s, be).status !== "Done" && notices(s, be).find((n) => n.id === mr.id).state === "new", "must-review gate: Mark done does nothing while the notice waits");
-    await S.click("view-map");
-    check(await S.exists(`badge-must-${be}`), "must-review gate: the must-review badge stays until the notice is pulled");
     s = await S.until((x) => x.decisions.some((d) => d.id === d1.id), 10000, "S has the decision");
-    await S.click("view-decisions");
+    await S.inbox();
     check((await S.exists(`decision-${d1.id}`)) && s.decisions.find((d) => d.id === d1.id).byName === "Rae" && s.decisions.find((d) => d.id === d1.id).why === d1.why, "phase 3: the decision log shows who decided and why, in both apps");
-    await R.click("view-decisions");
+    await R.inbox();
     check(await R.exists(`decision-${d1.id}`), "phase 3: the decision log shows the decision in the deciding app too");
 
     console.log("scenario 13: a room-made contract proposal from a source change");
     tree.addField(quotesApi, "POST /quotes", "currency", "request");
-    await R.click("view-context");
+    await R.click(`node-map-${mapId}`);
     await R.click(`map-refresh-${mapId}`);
     r = await R.until((x) => itemOf(x, quotesApi).editedAt === tree.get(quotesApi).editedAt && !x.contextMaps.busy[mapId], 10 * 60000, "refresh after the field change");
     r = await R.until((x) => (x.proposals ?? []).some((p) => p.by === "room" && p.state === "open"), 15000, "room-made proposal");
     const roomProp = r.proposals.find((p) => p.by === "room" && p.state === "open");
     check(roomProp.to === root && roomProp.added.includes("POST /quotes > currency"), `phase 3: a source change makes an open proposal on the root card (added ${JSON.stringify(roomProp.added)})`);
     jobThreads = r.contextMaps.jobThreads;
-    await S.click("view-map");
-    await select(S, root);
+    await S.details(root);
     check((await S.exists(`proposal-${roomProp.id}`)) && (await S.exists(`proposal-added-${roomProp.id}`)), "phase 3: the room-made proposal shows in the discussion with the added name");
     // Sol (board owner) starts to approve; Rae (the parent's creator) decides first. Sol's click then meets the room's refusal.
     await S.click(`proposal-approve-${roomProp.id}`);
     await S.type("in-why", "Matches the earlier decision");
-    await select(R, root);
+    await R.details(root);
     await R.click(`proposal-approve-${roomProp.id}`);
     await R.type("in-why", "Same change as the approved proposal");
     await R.click(`proposal-resolve-${roomProp.id}`);
@@ -3799,7 +3248,7 @@ try {
     check([docs, research, root].every((id) => !notices(r, id).some((n) => n.kind === "must-review")), "phase 3: approving the room-made proposal sends must review to the branches whose scope holds the page");
 
     console.log("scenario 13: must review blocks done until the builder pulls it");
-    await select(R, fe);
+    await R.details(fe);
     check((await R.exists("done-blocked")) && cardOf(r, fe).mustReview, "must-review gate: Rae's branch with two new must-review notices cannot be marked done");
     for (const n of notices(r, fe).filter((x) => x.kind === "must-review")) {
       check(!(await R.exists(`notice-skip-${n.id}`)), `must-review gate: no Skip on must-review notice ${n.id}`);
@@ -3816,7 +3265,6 @@ try {
     check(true, "must-review gate: Mark done opens once every must-review notice is pulled");
 
     console.log("scenario 13: a decision logged by hand");
-    await S.click("view-decisions");
     await S.click("decision-new");
     await S.type("in-decision-text", "Amounts stay in cents");
     await S.type("in-decision-why", "Agreed in the Tuesday planning meeting");
@@ -3825,8 +3273,8 @@ try {
     const logged = r.decisions.find((d) => d.text === "Amounts stay in cents");
     s = await S.until((x) => x.decisions.some((d) => d.id === logged.id), 10000, "S sees it");
     check(logged.outcome === "logged" && logged.byName === "Sol" && logged.why === "Agreed in the Tuesday planning meeting" && r.decisions[0].id === logged.id && s.decisions[0].id === logged.id, "phase 3: a hand-logged decision shows first in the log for both members");
-    await R.click("view-decisions");
-    await snap(R, null, "decision-log.png");
+    await R.inbox();
+    await snap(R, `decision-${logged.id}`, "decision-log.png");
 
     console.log("scenario 13: the app's MCP server for threads");
     const srv = r.contextMaps.pullServer;
@@ -3837,7 +3285,7 @@ try {
     const ok = await callTool(srv, "send_proposal", { cardId: fe, change: "Show the rating factors on the form", reason: "Brokers asked for it", targetKind: "page", targetId: `${mapId}/${rating}` });
     check(ok?.structuredContent?.state === "open", `pull server: send_proposal in scope returns open (${JSON.stringify(ok?.structuredContent)})`);
     r = await R.until((x) => propOf(x, ok.structuredContent.id)?.state === "open", 10000, "MCP proposal on the board");
-    await select(R, root);
+    await R.details(root);
     check(await R.exists(`proposal-${ok.structuredContent.id}`), "pull server: the proposal appears on the parent card like one from the panel");
     const notDriven = await callTool(srv, "send_proposal", { cardId: be, change: "x", reason: "y", targetKind: "contract", targetId: "POST /quotes" });
     check(notDriven?.isError === true && /cards you drive/.test(notDriven.content?.[0]?.text), "pull server: send_proposal refuses a card this member does not drive");
@@ -3848,16 +3296,10 @@ try {
     check(ld.length === 3 && JSON.stringify(ld.map((d) => [d.id, d.why, d.byName])) === JSON.stringify(r.decisions.map((d) => [d.id, d.why, d.byName])), `pull server: list_decisions returns the decision log (${ld.length})`);
 
     console.log("scenario 13: a branch done with no PR, with a result link");
-    await select(R, research);
-    await R.click("ctx-add-btn");
-    await R.click("ctx-menu-drive");
-    await R.until((x) => x.contextForm, 5000, "link form");
-    await R.type("in-context-url", "https://github.com/acme/quote-engines-comparison");
-    await R.click("ctx-form-submit");
-    r = await R.until((x) => x.contexts.some((c) => c.url === "https://github.com/acme/quote-engines-comparison"), 10000, "result link on the card");
+    await R.addLink("https://github.com/acme/quote-engines-comparison", research);
+    r = await R.until((x) => x.contexts.some((c) => c.url === "https://github.com/acme/quote-engines-comparison"), 180000, "result link on the card");
     const resultCtx = r.contexts.find((c) => c.url === "https://github.com/acme/quote-engines-comparison");
-    // The app reads the link with a helper thread; let it finish so the helper is archived before the apps stop.
-    await R.until((x) => !x.contexts.find((c) => c.id === resultCtx.id)?.agentFetching, 180000, "link read finished");
+    await R.details(research);
     await R.click("mark-done");
     await R.until((x) => x.finishing === research, 5000, "finish step");
     await R.click(`finish-result-${resultCtx.id}`);
@@ -3875,7 +3317,7 @@ try {
     check(true, "no PR: the parent's inbox report holds the summary and the result link for every member");
   }
 
-  // ---- Scenario 14 (import from T3 Code): the offer, the import sheet, import to a new board, sync, an archived chat. ----
+  // ---- Scenario 14 (import from T3 Code): the import sheet, import to a new board, sync, an archived chat. ----
   // Ivy (I) has T3 Code with the owner's real chats. The test imports only the chats it launches here (titles carry the
   // run tag), never prints chat titles, and takes screenshots only with the sheet filtered to the tag. June (J) joins
   // without T3 Code.
@@ -3898,30 +3340,34 @@ try {
     const imp = (s) => s.import;
     const tag = `Import check ${TAG}`;
     const pickNoProject = async () => {
-      let x = await I.until((s) => imp(s).open && imp(s).projects.some((p) => p.title === "No project"), 20000, "sheet lists projects");
-      if (imp(x).step === 2) {
-        await I.click("imp-back");
-        x = await I.until((s) => imp(s).step === 1, 5000, "step one");
+      const at = (s) => imp(s).projects.findIndex((p) => p.id === noProject.id);
+      const next = async () => {
+        await I.click("imp-next");
+        await I.until((s) => imp(s).step === 2, 5000, "step two");
+      };
+      let x = await I.until((s) => imp(s).open && at(s) >= 0, 20000, "sheet lists projects");
+      if (!imp(x).projects[at(x)].picked) {
+        if (imp(x).step === 2) await I.click("imp-back");
+        await I.click(`imp-project-${at(x)}`);
+        await next();
       }
-      await I.click(`imp-project-${imp(x).projects.findIndex((p) => p.title === "No project")}`);
-      await I.click("imp-next");
-      await I.until((s) => imp(s).step === 2, 5000, "step two");
       await I.type("imp-search", tag);
+      x = await I.until((s) => imp(s).chats.length === 2, 20000, "the test's two chats listed");
+      // Next ticks the chats of that moment. One that came later needs Next again.
+      if (imp(x).chats.some((c) => !c.on && !c.ticked)) {
+        await I.click("imp-back");
+        await next();
+      }
     };
     I.start();
-    console.log("scenario 14: the offer on the Boards screen");
     await I.until((s) => s.screen === "name", 20000, "first run");
     await I.type("in-name", "Ivy");
     await I.click("continue");
-    let i = await I.until((s) => s.screen === "pick" && imp(s).offer?.kind === "connect", 20000, "offer to connect T3 Code first");
-    check((await I.exists("import-offer-go")) && (await I.exists("import-open")), "import: before T3 Code is connected, the Boards screen offers to bring chats in, and has Import from T3 Code");
-    await I.click("import-offer-go");
-    await I.until((s) => s.t3 === "awaiting-approval" && s.webview?.shown && s.webview.current?.startsWith(`${T3_ORIGIN}/connect-agent`), 30000, "approval page");
-    await I.webClick("Supervised");
-    await waitFor(async () => (await I.cmd("web-find Supervised")).checked, 10000, "I: Supervised chosen");
-    await I.webClick("Approve", true);
-    i = await I.until((s) => s.t3 === "connected" && imp(s).open && imp(s).listed, 60000, "the sheet opens after connect");
-    check(imp(i).projects.length > 0, `import: Import leads through the connect step, then opens the sheet (real T3 Code: ${imp(i).projects.length} projects with chats, ${imp(i).chatCount} chats, listed in ${imp(i).listMs} ms)`);
+    await I.until((s) => s.screen === "pick", 5000, "pick a board");
+    await I.type("in-board", `Before import ${TAG}`);
+    await I.click("create-board");
+    await I.until((s) => s.screen === "board" && s.live, 20000, "board open");
+    let i = await connectT3(I);
 
     const token = JSON.parse(readFileSync(path.join(dataI, "auth.json"), "utf8")).tokens.access_token;
     const noProject = (await mcp(token, "t3_project_list", { limit: 100 }))?.result?.structuredContent?.projects?.find((p) => p.title === "No project" && !p.archivedAt);
@@ -3934,15 +3380,7 @@ try {
       extraThreadsToArchive.push({ dataDir: dataI, threadId: id });
       return id;
     };
-    const before = imp(i).unplaced;
     const ours = [await launch(1), await launch(2)];
-    await I.click("imp-cancel");
-    i = await I.until((s) => !imp(s).open && imp(s).offer?.kind === "count" && imp(s).offer.count >= before + 2, 30000, "the offer counts the new chats");
-    check((await I.exists("import-offer-text")) && (await I.exists("import-offer-later")), `import: connected, the offer asks "You have N chats in T3 Code. Bring them into CollabCore?" (N = ${imp(i).offer.count})`);
-    await shot("offer.png");
-    await I.click("import-offer-later");
-    i = await I.until((s) => imp(s).offer === null && imp(s).notNow, 5000, "offer hidden");
-    check(!(await I.exists("import-offer")) && (await I.exists("import-open")), "import: Not now hides the offer; the Import from T3 Code button stays");
 
     console.log("scenario 14: the import sheet");
     await I.click("import-open");
@@ -3962,17 +3400,13 @@ try {
     );
     i = await I.until((s) => s.cards.length === 2 && s.cards.every((c) => c.status !== "Not started"), 60000, "facts on the imported cards");
     check(true, `import: the bridge fills facts on the imported cards (${i.cards.map((c) => c.status).join(", ")})`);
-    await I.click("view-map");
     await shot("imported-board.png");
     const first = i.cards.find((c) => c.threadId === ours[0]);
-    await I.click(`rail-${first.id}`);
-    i = await I.until((s) => s.selected === first.id && s.webview?.shown, 30000, "thread view shown");
+    await I.openCard(first.id);
+    i = await I.until((s) => s.openThread === first.id && s.webview?.shown, 30000, "thread view shown");
     check(await I.exists("thread-view"), "import: opening an imported card shows its thread view");
 
     console.log("scenario 14: import again");
-    const boardRoom = i.savedRooms.find((r) => r.name === "No project");
-    await I.click("switch-boards");
-    await I.until((s) => s.screen === "pick", 5000, "back on Boards");
     await I.click("import-open");
     await pickNoProject();
     i = await I.until((s) => imp(s).chats.length === 2 && imp(s).chats.every((c) => c.on === "No project" && !c.ticked) && imp(s).willImport === 0, 15000, "chats marked already on");
@@ -3981,8 +3415,6 @@ try {
     i = await I.state();
     check(imp(i).progress === null && imp(i).willImport === 0, 'import: running import again offers nothing; both chats read "Already on No project"');
     await I.click("imp-cancel");
-    await I.click(`saved-board-${boardRoom.id}`);
-    i = await I.until((s) => s.screen === "board" && s.live && s.cards.length === 2, 20000, "board open again");
     await sleep(2000);
     i = await I.state();
     check(i.cards.length === 2, "import: the board still holds one card per chat, no duplicates");
@@ -4028,7 +3460,7 @@ try {
     if (archived?.result?.isError) throw new Error("archiving the test chat failed");
     i = await I.until((s) => s.cards.find((c) => c.threadId === ours[1])?.t3Gone === "archived", 30000, "archived shown");
     const gone = i.cards.find((c) => c.threadId === ours[1]);
-    await I.click("view-map");
+    await I.details(gone.id);
     check((await I.exists(`card-gone-${gone.id}`)) && i.cards.length === 3, 'import: a card whose chat was archived in T3 Code says "Archived in T3 Code" and stays on the board');
   }
 
@@ -4058,15 +3490,12 @@ try {
     const itemOf = (s, id) => figMap(s)?.items.find((i) => i.id === id);
     const regionOf = (s, id) => s.screens.regions.find((r) => r.id === id);
     const frameOf = (s, key) => s.screens.frames.find((f) => `${f.mapId}/${f.id}` === key);
-    const select = async (app, id) => {
-      await app.click(`rail-${id}`);
-      await app.until((s) => s.selected === id, 5000, `${id} selected`);
-    };
+    const select = (app, id) => app.details(id);
     const snap = async (app, id, file) => {
       if (id) await app.reveal(id);
       await app.snapTo(shots, file);
     };
-    const T3_ATTACH = path.join(os.homedir(), ".t3/userdata/attachments");
+    const T3_ATTACH = path.join(process.env.T3CODE_HOME || path.join(os.homedir(), ".t3"), "userdata/attachments");
     // Only files that T3 Code stored for our own helper thread (their names start with the thread id).
     const attachedTo = (threadId) => {
       const slug = threadId.toLowerCase().replace(/[^a-z0-9]+/g, "-");
@@ -4138,25 +3567,14 @@ try {
     await M.click("join-board");
     let m = await M.until((x) => x.screen === "board" && x.live, 20000, "Max joined");
     const maxId = m.me.id;
+    const root = await L.newThread("Quote app", { goal: "Ship the quote app" });
+    await connectByPaste(L, fig.fileUrl, "Figma", figmaMcp15);
     let l = await connectT3(L);
     await L.until((x) => x.online.includes("Max") && x.boardOwner === "Lea", 10000, "Max online, Lea owns the board");
-    await L.click("view-context");
-    await L.click("board-ctx-add");
-    await L.until((x) => x.contextMenu, 5000, "context menu");
-    await L.click("ctx-menu-figma");
-    await L.until((x) => x.sourceConnect?.stage === "signing-in" && x.webview?.current?.startsWith(`${figmaMcp15.origin}/authorize`), 20000, "Figma sign-in page");
-    await L.webClick("Approve access", false, "source-connect-view");
-    l = await L.until((x) => x.connectedSources?.includes("figma") && !x.sourceConnect, 20000, "Figma connected");
-    if (l.contextPicker) await L.click("ctx-picker-cancel");
-    if ((await L.state()).contextForm) await L.click("ctx-form-cancel");
-
     console.log("scenario 15: a Figma file becomes a frame map");
     stats.frameReads = {};
     stats.imageRequests = 0;
-    await L.click("map-add");
-    await L.until((x) => x.contextMaps.formOpen, 5000, "map form");
-    await L.type("in-map-url", fig.fileUrl);
-    await L.click("map-build");
+    await L.addLink(fig.fileUrl);
     // Read the helper thread while it runs, before the app archives it.
     const running = (await L.until((x) => x.contextMaps.jobThreads.length > 0, 60000, "helper thread started")).contextMaps.jobThreads[0];
     const liveItems = await waitFor(async () => {
@@ -4181,20 +3599,18 @@ try {
     check(running === jobThreads[0] && /"image": 4/.test(firstMsg) && /"nodeData"/.test(firstMsg) && /Vehicle year/.test(firstMsg), `phase 4: read before archive, the helper thread's message numbers the 4 attached images and carries the node data inline (${firstMsg.length} chars${/"image": 4/.test(firstMsg) ? "" : ", no image 4"}${/"nodeData"/.test(firstMsg) ? "" : ", no nodeData"})`);
     let archivedErr = await waitFor(async () => ((await provedArchived(jobThreads)) === null ? "ok" : null), 30000, "helper threads archived").catch(async () => provedArchived(jobThreads));
     check(archivedErr === "ok", `phase 4: the helper thread is archived (${archivedErr})`);
-    await L.reveal(`map-${mapId}`);
-    await snap(L, `map-${mapId}`, "figma-frame-list.png");
+    await L.click(`node-map-${mapId}`);
+    await snap(L, null, "figma-frame-list.png");
 
     console.log("scenario 15: Max sees the frames and their images");
-    await M.click("view-screens");
     m = await M.until((x) => x.screens.frames.length === 4 && x.screens.frames.every((f) => f.hasImage), 30000, "Max has the images");
     check(m.screens.frames.every((f) => f.imageSha === f.hash), "phase 4: Max downloaded and decrypted every frame image, and each matches its hash");
 
     console.log("scenario 15: branches and regions");
-    const root = await newCard(L, "Quote app", "Ship the quote app");
-    const quote = await newCard(L, "Quotation", "Build the quotation box", { parent: root, assignee: maxId });
-    const under = await newCard(L, "Underwriting", "Build the underwriting panel", { parent: root });
-    const header = await newCard(L, "Vehicle header", "Build the header of the vehicle step", { parent: root });
-    await L.click("view-screens");
+    const quote = await L.newThread("Quotation", { goal: "Build the quotation box", parent: root, assignee: maxId });
+    const under = await planThread(L, "Underwriting", "Build the underwriting panel", { parent: root });
+    const header = await planThread(L, "Vehicle header", "Build the header of the vehicle step", { parent: root });
+    const pay = await planThread(L, "Card entry", "Build card entry", { parent: root });
     await pickFrame(L, mapId, "1:10");
     const quoteRegion = await drawRegion(L, [0.08, 0.3, 0.92, 0.6]);
     await editRegion(L, { label: "Quotation", card: quote, endpoints: ["POST /quotes"], suggestion: true });
@@ -4219,7 +3635,7 @@ try {
     await L.until((x) => regionOf(x, underRegion)?.cardId === under && cardOf(x, under)?.sources.includes(`${mapId}/1:11`), 10000, "underwriting region saved");
     await pickFrame(L, mapId, "1:13");
     const payRegion = await drawRegion(L, [0.1, 0.2, 0.9, 0.5]);
-    await L.type("in-region-label", "Card entry");
+    await editRegion(L, { label: "Card entry", card: pay });
     await L.click("region-save");
     l = await L.until((x) => regionOf(x, payRegion)?.label === "Card entry", 10000, "payment region saved");
     m = await M.until((x) => regionOf(x, quoteRegion)?.cardId === quote && regionOf(x, underRegion)?.cardId === under, 10000, "Max sees the regions");
@@ -4244,7 +3660,7 @@ try {
     const ingestedAt = Object.fromEntries(figMap(l).items.map((i) => [i.id, i.ingested.at]));
     const props0 = (l.proposals ?? []).length;
     fig.bumpVisualOnly("1:10");
-    await L.click("view-context");
+    await L.click(`node-map-${mapId}`);
     await L.click(`map-refresh-${mapId}`);
     l = await L.until((x) => itemOf(x, "1:10")?.editedAt === String(fig.version) && !x.contextMaps.busy[mapId], 5 * 60000, "visual refresh");
     check(l.contextMaps.jobsStarted === 2, `phase 4: one helper thread re-described only the changed frame (${l.contextMaps.jobsStarted - 1})`);
@@ -4263,10 +3679,11 @@ try {
     await select(M, quote);
     m = await M.until((x) => frameOf(x, `${mapId}/1:10`)?.hasImage, 20000, "Max has the changed Vehicle details image");
     check(true, "phase 4: Max downloads the new image of a changed frame");
-    await snap(M, "inbox", "inbox-heads-up-visual.png");
+    await snap(M, null, "inbox-heads-up-visual.png");
 
     console.log("scenario 15: two new inputs are a contract proposal on the parent");
     fig.bumpAddInputs("1:11", ["input: Employer name", "select: Marital status"]);
+    await L.click(`node-map-${mapId}`);
     await L.click(`map-refresh-${mapId}`);
     l = await L.until((x) => (x.proposals ?? []).some((p) => p.by === "room" && p.target?.id === `${mapId}/1:11`) && !x.contextMaps.busy[mapId], 5 * 60000, "room-made proposal");
     const prop = l.proposals.find((p) => p.by === "room" && p.target?.id === `${mapId}/1:11`);
@@ -4284,20 +3701,21 @@ try {
 
     console.log("scenario 15: a refresh with no new version does nothing");
     const [jobs0, ops0, reads0] = [l.contextMaps.jobsStarted, l.contextMaps.itemOps, JSON.stringify(stats.frameReads)];
+    await L.click(`node-map-${mapId}`);
     await L.click(`map-refresh-${mapId}`);
     l = await L.until((x) => x.contextMaps.checked[mapId] && !x.contextMaps.busy[mapId], 60000, "checked");
     check(l.contextMaps.jobsStarted === jobs0 && l.contextMaps.itemOps === ops0 && JSON.stringify(stats.frameReads) === reads0, "phase 4: no new version: no helper thread, no item ops, no frame reads");
 
     console.log("scenario 15: a deleted frame keeps its region");
     fig.deleteFrame("1:13");
+    await L.click(`node-map-${mapId}`);
     await L.click(`map-refresh-${mapId}`);
     l = await L.until((x) => !itemOf(x, "1:13") && !x.contextMaps.busy[mapId], 60000, "frame removed");
     check(l.contextMaps.jobsStarted === jobs0, "phase 4: removing a frame needs no helper thread");
     m = await M.until((x) => regionOf(x, payRegion)?.frameRemoved && frameOf(x, `${mapId}/1:13`)?.removed, 10000, "Max sees the removed frame");
     check([l, m].every((s) => frameOf(s, `${mapId}/1:13`).hasImage && frameOf(s, `${mapId}/1:13`).title === "Payment"), 'phase 4: the region stays, listed under "Frame removed" with its stored image');
-    await L.click("view-screens");
     await pickFrame(L, mapId, "1:13");
-    check(await L.exists("screen-removed"), "phase 4: the canvas says the frame was removed");
+    check(await L.exists("screen-removed"), "phase 4: a frame that is gone stays on the tree while a thread works on it, and its page says the frame was removed");
 
     console.log("scenario 15: get_frame over HTTP");
     const srv = l.contextMaps.pullServer;
@@ -4353,13 +3771,12 @@ try {
     const nodeFiles = () => listFilesRecursive(path.join(dataM, "frames")).filter((f) => f.endsWith(".node.txt"));
     check(nodeFiles().length === 0 && !!itemOf(l, "1:10").nodeContentId, "offline owner: Max never read Figma himself, and the changed frame's node data is in the room");
     await L.stop();
-    await M.click("view-context");
+    await M.click(`node-map-${mapId}`);
     m = await M.until((x) => !x.online.includes("Lea") && /Refresh needs Lea online/.test(figMap(x)?.ownerNote ?? ""), 15000, "Max sees the offline owner note");
     check(
       /^Last refreshed by Lea at .+\. Refresh needs Lea online\.$/.test(figMap(m).ownerNote) && (await M.exists(`map-owner-${mapId}`)) && !(await M.exists(`map-refresh-${mapId}`)) && Object.keys(m.contextMaps.errors).length === 0,
       `offline owner: Max sees "${figMap(m).ownerNote}" on the map, no refresh button and no error`,
     );
-    await M.reveal(`map-${mapId}`);
     await M.snapTo(SHOTS ? path.join(SHOTS, "lane2") : null, "offline-owner.png", true);
     const mSrv = m.contextMaps.pullServer;
     const mgf = (await rpc(mSrv, "tools/call", { name: "get_frame", arguments: { regionId: quoteRegion } }))?.result;
@@ -4402,10 +3819,7 @@ try {
     const item = (s, id) => items(s).find((i) => i.id === id);
     const byUrl = (s, url) => items(s).filter((i) => i.ask.url === url);
     const states = (s) => JSON.stringify(Object.fromEntries(items(s).map((i) => [i.id, [i.state, i.flags.filter((f) => f !== "no-owner").sort()]])));
-    const select = async (app, id) => {
-      await app.click(`rail-${id}`);
-      await app.until((s) => s.selected === id, 5000, `${id} selected`);
-    };
+    const select = (app, id) => app.details(id);
     const snap = async (app, id, file) => {
       if (id) await app.reveal(id);
       await app.snapTo(shots, file);
@@ -4433,7 +3847,6 @@ try {
       return app.until((x) => x.screens.frame === `${mapId}/${frameId}` && x.screens.imageRect, 10000, `frame ${frameId} on the canvas`);
     };
     const checkSources = async (app, n) => {
-      await app.click("view-questions");
       await app.click("q-check");
       let x = await app.until((y) => y.questions.checks === n && !y.questions.busy, 20 * 60000, `check ${n} of the sources`);
       // The items come back from the room after the check ends: wait until the list holds still for 2 s.
@@ -4468,33 +3881,22 @@ try {
     await L.click("join-board");
     let l = await L.until((x) => x.screen === "board" && x.live, 20000, "Lea joined");
     const leaId = l.me.id;
+    const root = await L.newThread("Quote app", { goal: "Ship the quote app" });
+    await connectByPaste(L, fig.fileUrl, "Figma", figmaMcp16);
+    await connectByPaste(L, tree.rootUrl, "Notion", treeMcp16);
     l = await connectT3(L);
     check(l.questions.model === MODEL, `ledger setup: helper jobs will run on ${MODEL} (${l.questions.model})`);
     await L.until((x) => x.online.includes("Max") && x.boardOwner === "Max", 10000, "Max online and the board owner");
-    for (const [menu, mcpSrv, source] of [["ctx-menu-figma", figmaMcp16, "figma"], ["ctx-menu-notion", treeMcp16, "notion"]]) {
-      await L.click("view-context");
-      await L.click("board-ctx-add");
-      await L.until((x) => x.contextMenu, 5000, "context menu");
-      await L.click(menu);
-      await L.until((x) => x.sourceConnect?.stage === "signing-in" && x.webview?.current?.startsWith(`${mcpSrv.origin}/authorize`), 20000, `${source} sign-in page`);
-      await L.webClick("Approve access", false, "source-connect-view");
-      l = await L.until((x) => x.connectedSources?.includes(source) && !x.sourceConnect, 20000, `${source} connected`);
-      if (l.contextPicker) await L.click("ctx-picker-cancel");
-      if ((await L.state()).contextForm) await L.click("ctx-form-cancel");
-    }
 
     console.log("scenario 16: a Figma map and a small Notion map");
-    for (const [url, done] of [
-      [fig.fileUrl, (x) => figMap(x)?.items.length === 4],
-      [tree.rootUrl, (x) => notionMap(x)?.items.length > 0],
+    for (const [url, add, done] of [
+      [fig.fileUrl, () => L.addLink(fig.fileUrl), (x) => figMap(x)?.items.length === 4],
+      [tree.rootUrl, () => mapPages(L, tree.rootUrl), (x) => notionMap(x)?.items.length > 0],
     ]) {
-      await L.click("map-add");
-      await L.until((x) => x.contextMaps.formOpen, 5000, "map form");
-      await L.type("in-map-url", url);
-      await L.click("map-build");
+      await add();
       l = await L.until((x) => (done(x) && Object.keys(x.contextMaps.busy).length === 0) || Object.keys(x.contextMaps.errors).length > 0, 6 * 60000, `map of ${url}`).catch(async (e) => {
         const x = await L.state();
-        throw new Error(`${e.message}: ${JSON.stringify({ maps: x.contextMaps.maps.map((m) => [m.source, m.items.length]), busy: x.contextMaps.busy, errors: x.contextMaps.errors, form: x.contextMaps.formOpen })}`);
+        throw new Error(`${e.message}: ${JSON.stringify({ maps: x.contextMaps.maps.map((m) => [m.source, m.items.length]), busy: x.contextMaps.busy, errors: x.contextMaps.errors })}`);
       });
       check(Object.keys(l.contextMaps.errors).length === 0, `ledger setup: map built (${JSON.stringify(l.contextMaps.errors)})`);
     }
@@ -4505,11 +3907,9 @@ try {
     check(notionMap(l).items.some((i) => (i.id === dupA && i.duplicateOf === dupB) || (i.id === dupB && i.duplicateOf === dupA)), "ledger setup: the two near-duplicate final specs are marked at ingest");
 
     console.log("scenario 16: branches and regions");
-    const root = await newCard(L, "Quote app", "Ship the quote app");
-    const quote = await newCard(L, "Quotation", "Build the quotation box", { parent: root });
-    const under = await newCard(L, "Underwriting", "Build the underwriting panel", { parent: root, assignee: maxId });
-    const pay = await newCard(L, "Payments", "Build card entry", { parent: root, assignee: maxId });
-    await L.click("view-screens");
+    const quote = await planThread(L, "Quotation", "Plan the quotation box. Reply with OK only; do not edit files.", { parent: root });
+    const under = await L.newThread("Underwriting", { goal: "Build the underwriting panel", parent: root, assignee: maxId });
+    const pay = await L.newThread("Payments", { goal: "Build card entry", parent: root, assignee: maxId });
     const regionFor = async (frame, rect, label, card) => {
       await pickFrame(L, figMapId, frame);
       const id = await drawRegion(L, rect);
@@ -4525,12 +3925,7 @@ try {
     const payRegion = await regionFor("1:13", [0.0, 0.0, 1.0, 0.6], "Card entry", pay);
 
     console.log("scenario 16: Lea starts her branch; a decision is made and pulled into it");
-    await select(L, quote);
-    await L.click("pick-project");
-    await L.click(`project-opt-${(await L.state()).projects.indexOf("No project")}`);
-    await L.click("pick-model");
-    await L.click(`model-opt-${(await L.state()).modelKeys.indexOf(MODEL)}`);
-    await L.click("launch");
+    await L.openCard(quote);
     l = await L.until((x) => cardOf(x, quote)?.threadId, 30000, "Quotation launched");
     const quoteThread = cardOf(l, quote).threadId;
     extraThreadsToArchive.push({ dataDir: dataL, threadId: quoteThread });
@@ -4633,13 +4028,12 @@ try {
     // Counts.
     const openIds = items(l).filter((i) => i.state === "open" || i.state === "possibly").map((i) => i.id);
     check(l.questions.openCount === openIds.length, `ledger: the open count is open plus possibly answered (${l.questions.openCount})`);
-    await L.click("view-map");
-    check(await L.exists(`card-questions-${root}`), "ledger: the root card shows the count of open questions");
-    await L.click("view-questions");
+    await L.questions();
     await snap(L, null, "questions-mixed-states.png");
     // Max sees every state.
     m = await M.until((x) => states(x) === states(l), 20000, "Max sees the same items");
     check(items(m).length === items(l).length, `ledger: Max sees all ${items(m).length} items in the same states`);
+    check(m.inbox.filter((i) => i.kind === "question").length === openIds.length, "ledger: every open question waits in the board owner's Inbox");
     check(byUrl(m, figUrl("1:13", "fc4"))[0]?.ask.cropSize?.length === 2, "ledger: Max downloaded and decrypted the crop from the content store");
 
     console.log("scenario 16: confirm, reject, pick, own, decide");
@@ -4651,7 +4045,7 @@ try {
     const conf = l.decisions.find((d) => d.ledgerId === ask6.id);
     check(conf.outcome === "confirmed" && conf.byName === "Lea", "possibly answered: Confirm makes it confirmed and the Decisions log names who confirmed");
     m = await M.until((x) => item(x, ask6.id)?.state === "confirmed" && x.decisions.some((d) => d.ledgerId === ask6.id), 10000, "Max sees the confirmation");
-    await M.click("view-questions");
+    await M.questions();
     await snap(M, `q-${conflict.id}`, "conflict-side-by-side.png");
     await M.click(`q-reject-${conflict.id}`);
     m = await M.until((x) => item(x, conflict.id)?.state === "open" && !item(x, conflict.id).answer, 10000, "rejected");
@@ -4696,7 +4090,6 @@ try {
     l = await checkSources(L, 2);
     check(l.questions.jobsStarted === jobs1 && l.questions.lastCollect.length === 0, "refresh: a check with nothing new starts no helper thread");
     check(byUrl(l, figUrl("1:13", "fc4")).every((i) => i.flags.includes("mismatch") && i.doneBranch === "Payments"), "row 5 (plain code): an open item on the region of a branch marked done is flagged as a mismatch (the branch card stands for the ticket)");
-    await L.click("view-screens");
     await pickFrame(L, figMapId, "1:13");
     check((await L.exists(`pin-${ask4.id}`)) && (await L.exists(`region-mismatch-${payRegion}`)), "ledger: the open question is a pin on its region, and the region shows the mismatch");
     await snap(L, null, "screens-pins.png");
@@ -4705,7 +4098,7 @@ try {
     await select(M, pay);
     check((await M.exists(`panel-q-${ask4.id}`)) && (await M.exists(`panel-mismatch-${pay}`)), "row 5: the branch panel lists its open question and the mismatch with the screen's link");
     await L.click(`pin-${ask4.id}`);
-    l = await L.until((x) => x.view === "questions" && x.questions.focus === ask4.id, 5000, "pin opens the question");
+    l = await L.until((x) => x.drawer === "Inbox" && x.questions.focus === ask4.id, 5000, "pin opens the question");
     await snap(L, `q-${ask4.id}`, "open-item-with-proof.png");
     check(true, "ledger: a pin opens its question with its proof");
     await snap(L, `q-${ask3.id}`, "answered-with-screenshot.png");
@@ -4733,7 +4126,7 @@ try {
 
     console.log("scenario 16: a deleted frame");
     fig.deleteFrame("1:13");
-    await L.click("view-context");
+    await L.click(`node-map-${figMapId}`);
     await L.click(`map-refresh-${figMapId}`);
     l = await L.until((x) => !figMap(x).items.some((i) => i.id === "1:13") && !x.contextMaps.busy[figMapId], 60000, "frame removed");
     l = await checkSources(L, 3);
@@ -4759,7 +4152,7 @@ try {
     const samNow = item(l, sam.id);
     check(samNow.flags.includes("reversed") && samNow.decisionId === ruleDecision, `row 9 [model: contradiction]: the new email answers the open question and contradicts the logged decision (${JSON.stringify({ flags: samNow.flags, decisionId: samNow.decisionId, state: samNow.state })})`);
     m = await M.until((x) => x.decisions.find((d) => d.id === ruleDecision)?.possiblyReversedBy === sam.id && (x.allNotices ?? []).some((n) => n.kind === "reversed" && n.to === quote), 15000, "decision marked and branch told");
-    await M.click("view-decisions");
+    await M.inbox();
     check(await M.exists(`decision-reversed-${ruleDecision}`), "row 9: the decision shows as possibly reversed in the Decisions log, and the branch that pulled it gets a reversed notice");
 
     console.log("scenario 16: every helper thread is archived");
@@ -4769,7 +4162,7 @@ try {
   }
 
   // ---- Scenario 19 (phase 2, lane 3): page attachments, a Google Drive map, Notion's real fetch format with a child database,
-  // the item cap on the card, a real agent through the pull server, pull-register against a stand-in T3 Code, and the shipped
+  // the item cap, a real agent through the pull server, its registration with a stand-in T3 Code, and the shipped
   // ingest skill. Vic (V) owns a stored board; Xan (X) joins with a stand-in T3 Code; Wyn (W) builds a map past a lowered cap. ----
   if (runs(19)) {
     treeMcp19 = await startFakeMcpServer({ mode: "notion-tree", small: true });
@@ -4820,22 +4213,8 @@ try {
       await app.click("create-board");
       return app.until((s) => s.screen === "board" && s.live && s.sharingMode === "stored", 20000, "stored board open");
     };
-    const connectSource = async (app, menuId, server, key) => {
-      await app.click("view-context");
-      await app.click("board-ctx-add");
-      await app.until((s) => s.contextMenu, 5000, "context menu");
-      await app.click(menuId);
-      await app.until((s) => s.sourceConnect?.stage === "signing-in" && s.webview?.current?.startsWith(`${server.origin}/authorize`), 20000, `${key} sign-in page`);
-      await app.webClick("Approve access", false, "source-connect-view");
-      await app.until((s) => s.connectedSources?.includes(key) && s.contextPicker && !s.contextPicker.loading, 20000, `${key} connected`);
-      await app.click("ctx-picker-cancel");
-    };
     const buildMap = async (app, url, done, what) => {
-      await app.click("view-context");
-      await app.click("map-add");
-      await app.until((s) => s.contextMaps.formOpen, 5000, "map form");
-      await app.type("in-map-url", url);
-      await app.click("map-build");
+      await mapPages(app, url);
       return app.until((s) => (done(s) && Object.keys(s.contextMaps.busy).length === 0) || !noErrors(s), 15 * 60000, what);
     };
     const tokenOf = (dir) => JSON.parse(readFileSync(path.join(dir, "auth.json"), "utf8")).tokens.access_token;
@@ -4850,14 +4229,14 @@ try {
     console.log("scenario 19 setup: Vic's stored board, T3 Code, Notion and Google Drive through the app's own connections");
     await firstRun(V, "Vic");
     await storedBoard(V, `Lane3 board ${TAG}`);
+    await connectByPaste(V, tree.rootUrl, "Notion", treeMcp19);
+    await connectByPaste(V, drive.rootUrl, "Google Drive", driveMcp19);
+    check(true, "lane 3: Vic connected Notion and Google Drive through the app's own MCP connections");
     let v = await connectT3(V);
     const vicId = v.me.id;
     await V.click("board-project-change");
     await V.click(`board-project-opt-${v.projects.indexOf("No project")}`);
     await V.until((s) => s.boardProject === "No project", 10000, "board project set");
-    await connectSource(V, "ctx-menu-notion", treeMcp19, "notion");
-    await connectSource(V, "ctx-menu-drive", driveMcp19, "google-drive");
-    check(true, "lane 3: Vic connected Notion and Google Drive through the app's own MCP connections");
 
     console.log("scenario 19: a Notion map from the real fetch format, with a child database and two page attachments");
     treeMcp19.control.resetCounts();
@@ -4891,6 +4270,7 @@ try {
       atts.every((a) => a.summary.trim().length > 0 && a.summary.length <= 400 && a.url === tree.urlOf(quotesApi) && a.ingested.by === vicId && a.ingested.model === MODEL.split("/")[1] && /^m[0-9a-f]{40}$/.test(a.contentId) && /^[0-9a-f]{64}$/.test(a.hash)),
       "attachments: each has a short summary, a link back to the page that holds the file, provenance, and a stored copy",
     );
+    await V.click(`node-map-${nmap.id}`);
     check((await V.exists(`map-item-${img?.id}`)) && (await V.exists(`map-item-${pdf?.id}`)), "attachments: both show as rows in the map");
     await V.click(`map-item-${img.id}`);
     await V.until((s) => s.contextMaps.openItem?.[1] === img.id, 5000, "image row open");
@@ -4916,7 +4296,7 @@ try {
     const oldEdited = pageItems.find((i) => i.id === quotesApi).editedAt;
     tree.editPage(quotesApi, "OpenAPI notes for the Quotes service, edited. UNIQUE_QUOTES_API_V2");
     writeFileSync(failFile, quotesApi);
-    await V.click("view-context");
+    await V.click(`node-map-${nmap.id}`);
     await V.click(`map-refresh-${nmap.id}`);
     v = await V.until((s) => (s.contextMaps.stale?.[nmap.id]?.length ?? 0) > 0 && Object.keys(s.contextMaps.busy).length === 0, 120000, "refresh with a failed read");
     let n2 = mapBy(v, "Notion");
@@ -4965,7 +4345,8 @@ try {
     );
 
     console.log("scenario 19: a real agent reads a page and the spec through the pull server");
-    const signupCard = await newCard(V, "Sign-up work", "Build the sign-up flow");
+    const signupCard = await planThread(V, "Sign-up work", "Build the sign-up flow");
+    await V.details(signupCard);
     await V.click("spec-edit");
     await V.type("in-spec", "Sign-up uses a one-time code. Codes last 10 minutes.");
     await V.click("spec-save");
@@ -4985,7 +4366,7 @@ try {
     check(seen.includes(`get_page ${pageRef}`) && seen.includes(`get_spec ${signupCard}`), `pull: the pull server saw a real agent (claude -p, claude-haiku-5-5) call get_page and get_spec (${JSON.stringify(seen)})`);
     check(agentOut.includes("UNIQUE_DRIVE_SIGNUP_V1") && agentOut.includes("Codes last 10 minutes"), `pull: the agent's answer holds the page text and the spec (${JSON.stringify(agentOut.trim().slice(0, 300))})`);
 
-    console.log("scenario 19: the pull-register button, against a stand-in T3 Code");
+    console.log("scenario 19: Add the skill registers the pull server, against a stand-in T3 Code");
     await V.click("share-link");
     const link = (await V.state()).clipboard;
     await firstRun(X, "Xan");
@@ -4993,29 +4374,25 @@ try {
     await X.click("join-board");
     let x = await X.until((s) => s.screen === "board" && s.live && s.boardProject === "No project" && s.contextMaps.maps.length === 2, 30000, "Xan joined and sees the maps");
     const noProject = (await mcp(vToken, "t3_project_list", { limit: 100 }))?.result?.structuredContent?.projects?.find((p) => p.title === "No project");
-    await X.click("view-context");
-    await X.click("pull-register");
+    fakeT319.control.refuseServerUpdate = true;
+    await X.click("skill-add");
+    x = await X.until((s) => s.toast?.includes("full-access"), 15000, "refusal shown");
+    check(!x.contextMaps.registered && x.toast.startsWith("The coding engine said no"), `pull server: a refusal for a caller without full access shows plainly and nothing is marked registered (${x.toast})`);
+    fakeT319.control.refuseServerUpdate = false;
+    rmSync(path.join(dataX, "agent-home"), { recursive: true });
+    await X.click("skill-add");
     x = await X.until((s) => s.contextMaps.registered, 15000, "registered");
-    const updates = () => fakeT319.control.calls.filter((c) => c.name === "t3_mcp_server_update");
-    const reg = updates().at(-1)?.arguments;
+    const reg = fakeT319.control.calls.filter((c) => c.name === "t3_mcp_server_update").at(-1)?.arguments;
     check(
       reg?.name === "collabcore" && reg.projectId === noProject?.id && reg.server?.url === x.contextMaps.pullServer.url && reg.server?.headers?.Authorization === `Bearer ${x.contextMaps.pullServer.token}` && Object.keys(reg).sort().join() === "name,projectId,server",
-      `pull-register: the button sends t3_mcp_server_update with the board's project, the name "collabcore", and this app's pull server URL and token (${JSON.stringify(reg && { ...reg, server: { ...reg.server, headers: "…" } })})`,
+      `pull server: the app sends t3_mcp_server_update with the board's project, the name "collabcore", and this app's pull server URL and token (${JSON.stringify(reg && { ...reg, server: { ...reg.server, headers: "…" } })})`,
     );
-    await X.snapTo(shots, "pull-registered.png");
-    await X.click("pull-unregister");
-    await X.until((s) => !s.contextMaps.registered, 15000, "unregistered");
-    check(updates().at(-1)?.arguments?.server === null, "pull-register: Stop sends the same call with server null");
-    fakeT319.control.refuseServerUpdate = true;
-    await X.click("pull-register");
-    x = await X.until((s) => s.toast?.includes("full-access"), 15000, "refusal shown");
-    check(!x.contextMaps.registered && x.toast.startsWith("T3 Code said no"), `pull-register: T3 Code's refusal for a caller without full access shows plainly and nothing is marked registered (${x.toast})`);
 
     console.log("scenario 19: the item cap shows on the map card");
     await firstRun(W, "Wyn");
     await storedBoard(W, `Cap board ${TAG}`);
+    await connectByPaste(W, tree.rootUrl, "Notion", treeMcp19);
     await connectT3(W);
-    await connectSource(W, "ctx-menu-notion", treeMcp19, "notion");
     let w = await buildMap(W, tree.rootUrl, (s) => s.contextMaps.maps[0]?.items.length > 0, "capped map built");
     check(noErrors(w), `cap: the capped map built with no error ${JSON.stringify(w.contextMaps.errors)}`);
     const cmap = w.contextMaps.maps[0];
@@ -5055,7 +4432,6 @@ try {
     await A.click("continue");
     await A.until((s) => s.screen === "pick", 5000, "pick a board");
     await A.type("in-board", `Lane 2 board ${TAG}`);
-    await A.click("sharing-opt-none");
     await A.click("create-board");
     let a = await A.until((s) => s.screen === "board" && s.live, 20000, "board open");
     await A.click("share-link");
@@ -5075,11 +4451,11 @@ try {
         modeOf(dataA) === 0o600 && modeOf(dataB) === 0o600 && b.boardOwner === "Ada",
       "identity: each install makes its own member secret (0600) in its own data folder and joins as its own member",
     );
-    const adaCard = await newCard(A, `Ada card ${TAG}`, "Built on machine one");
+    const adaCard = await A.newThread(`Ada card ${TAG}`, { goal: "Built on machine one" });
     b = await B.until((s) => B.card(s, `Ada card ${TAG}`)?.owner === "Ada", 15000, "Ben sees Ada's card");
-    const benCard = await newCard(B, `Ben card ${TAG}`, "Built on machine two");
+    const benCard = await B.newThread(`Ben card ${TAG}`, { goal: "Built on machine two" });
     a = await A.until((s) => A.card(s, `Ben card ${TAG}`)?.owner === "Ben", 15000, "Ada sees Ben's card");
-    check(B.card(b, `Ada card ${TAG}`).goal === "Built on machine one" && A.card(a, `Ben card ${TAG}`).goal === "Built on machine two", "join: two machines on one board from a share link see each other's cards live");
+    check(B.card(b, `Ada card ${TAG}`).goal === "Built on machine one" && A.card(a, `Ben card ${TAG}`).goal === "Built on machine two", "join: two machines on one board from a share link see each other's threads live");
 
     console.log("scenario 18: a copied identity is refused, visibly");
     mkdirSync(dataC, { recursive: true });
@@ -5103,7 +4479,7 @@ try {
     );
     await C.stop();
 
-    console.log("scenario 18: attach and launch follow the board's T3 Code project");
+    console.log("scenario 18: attach and start follow the board's T3 Code project");
     a = await connectT3(A);
     a = await A.until((s) => s.threads > 0, 20000, "T3 Code threads loaded");
     const byProject = Object.entries(a.threadProjects).filter(([name]) => a.projects.includes(name)).sort((x, y) => y[1] - x[1]);
@@ -5116,14 +4492,12 @@ try {
     check(
       JSON.stringify(Object.keys(a.attachThreadProjects)) === JSON.stringify([project]) && a.attachThreads === a.threadProjects[project] && a.attachThreads < a.threads &&
         JSON.stringify(a.launchProjects) === JSON.stringify([project]) && a.chosenProject === project && JSON.stringify(b.launchProjects) === JSON.stringify([project]),
-      `attach filter: with a board project, Attach lists only that project's ${a.attachThreads} of ${a.threads} threads and Launch offers only that project`,
+      `attach filter: with a board project, the list of threads to attach holds only that project's ${a.attachThreads} of ${a.threads}, and a new thread starts in that project`,
     );
-    await A.click(`rail-${adaCard}`);
-    await A.until((s) => s.selected === adaCard, 5000, "Ada's card selected");
+    await A.details(adaCard);
     await A.click("tab-attach");
-    check((await A.exists("thread-0")) && (await A.exists("board-project-fixed")) === false, "attach filter: the Attach tab of Ada's card shows the project's threads");
-    await A.click("tab-launch");
-    check(await A.exists("board-project-fixed"), "attach filter: the Launch tab names the board's project and gives no other choice");
+    check(await A.exists("thread-0"), "attach filter: Attach a thread, in the thread's menu, lists the project's threads");
+    await A.click("attach-cancel");
 
     console.log("scenario 18: an edit on one machine shows on the other");
     await A.click("drop");
@@ -5177,10 +4551,7 @@ try {
     apps.push(P);
     P.start();
     const cardOf = (s, id) => s.cards.find((c) => c.id === id);
-    const select = async (id) => {
-      await P.click(`rail-${id}`);
-      await P.until((s) => s.selected === id, 5000, `${id} selected`);
-    };
+    const select = (id) => P.details(id);
     const snap = async (id, file) => {
       if (id) await P.reveal(id);
       await P.snapTo(shots, file, true);
@@ -5229,25 +4600,20 @@ try {
     await P.click("continue");
     await P.until((s) => s.screen === "pick", 5000, "pick a board");
     await P.type("in-board", `Handoff board ${TAG}`);
-    await P.click("sharing-opt-none");
     await P.click("create-board");
     await P.until((s) => s.screen === "board" && s.live, 20000, "board open");
     await connectT3(P);
-    const root = await newCard(P, "Shop", "Sell things");
+    const root = await P.newThread("Shop", { goal: "Sell things" });
+    await select(root);
     await P.click("spec-edit");
     await P.type("in-spec", "Prices are integers in cents.");
     await P.click("spec-save");
     await P.until((s) => cardOf(s, root)?.spec?.version === 1, 10000, "spec v1");
-    const cart = await newCard(P, "Cart", "Reply with the single word OK.", { parent: root });
-    const checkout = await newCard(P, "Checkout", "Reply with the single word OK.", { parent: root });
+    const cart = await planThread(P, "Cart", "Reply with the single word OK.", { parent: root });
+    const checkout = await planThread(P, "Checkout", "Reply with the single word OK.", { parent: root });
     writeFileSync(worktreesFile, JSON.stringify({ [cart]: cartDir, [checkout]: checkoutDir }));
     const launchOn = async (cardId) => {
-      await select(cardId);
-      await P.click("pick-project");
-      await P.click(`project-opt-${(await P.state()).projects.indexOf("No project")}`);
-      await P.click("pick-model");
-      await P.click(`model-opt-${(await P.state()).modelKeys.indexOf(MODEL)}`);
-      await P.click("launch");
+      await P.openCard(cardId);
       const x = await P.until((y) => cardOf(y, cardId)?.threadId, 30000, `${cardId} launched`);
       const threadId = cardOf(x, cardId).threadId;
       extraThreadsToArchive.push({ dataDir: dataP, threadId });
@@ -5270,7 +4636,7 @@ try {
     check(cardOf(p, cart).files.length === 0 && cardOf(p, checkout).files.length === 0, "PR files: the worktrees sit on main with no local change, so only the PR files can make a collision");
     check(git(cartDir, "for-each-ref", "refs/pull").trim() === "" && !existsSync(path.join(cartDir, ".git", "FETCH_HEAD")), "PR files: the fetch adds objects only (no refs/pull ref and no FETCH_HEAD in the worktree)");
 
-    console.log("scenario 17: both cards warn, in the panel and as an inbox notice");
+    console.log("scenario 17: both threads warn, in the panel and in the Inbox");
     p = await P.until((s) => cardOf(s, cart)?.collisions.length === 1 && cardOf(s, checkout)?.collisions.length === 1, 30000, "collision from PR files");
     check(
       cardOf(p, cart).collisions[0].with === "Checkout" && cardOf(p, checkout).collisions[0].with === "Cart" && cardOf(p, cart).collisions[0].files.join() === "src/price.ts" && cardOf(p, checkout).collisions[0].files.join() === "src/price.ts",
@@ -5278,17 +4644,17 @@ try {
     );
     for (const id of [cart, checkout]) {
       await select(id);
-      check((await P.exists("notice-collision-0")) && (await P.exists("collision-0")), `collision: ${id === cart ? "Cart" : "Checkout"} shows the warning in its panel and as a notice in its inbox`);
+      check(await P.exists("notice-collision-0"), `collision: ${id === cart ? "Cart" : "Checkout"} shows the warning in its panel`);
     }
+    await P.inbox();
+    check((await P.state()).inbox.some((i) => i.kind === "same-files"), "collision: the Inbox has the warning too");
     await snap("notice-collision-0", "collision-inbox.png");
-    await P.click("view-map");
-    await snap(null, "collision-map.png");
 
     prs[checkoutThread] = [pr(8, "merged", "Checkout prices")];
     writeFileSync(prsFile, JSON.stringify(prs));
     p = await P.until((s) => cardOf(s, cart)?.collisions.length === 0 && cardOf(s, checkout)?.collisions.length === 0, 60000, "collision clears after the merge");
     await select(cart);
-    check(!(await P.exists("notice-collision-0")) && !(await P.exists("collision-0")) && cardOf(p, checkout).prFiles[0].state === "merged", "collision: the warning and the inbox notice clear once one PR merges");
+    check(!(await P.exists("notice-collision-0")) && !p.inbox.some((i) => i.kind === "same-files") && cardOf(p, checkout).prFiles[0].state === "merged", "collision: the warning clears in the panel and in the Inbox once one PR merges");
 
     if (process.env.REAL_PR) {
       const m = /^([^/#]+)\/([^#]+)#(\d+)@(.+)$/.exec(process.env.REAL_PR);
@@ -5314,10 +4680,9 @@ try {
     await P.click("spec-save");
     p = await P.until((s) => cardOf(s, root)?.spec?.version === 2 && cardOf(s, cart)?.specBehind === 2 && cardOf(s, checkout)?.specBehind === 2, 10000, "spec v2, both threads behind");
     check(cardOf(p, root).specBehind === null, "spec: both launched branches are behind on v2; the unlaunched root gets no notice");
-    await P.click("view-map");
-    check((await P.exists(`badge-spec-${cart}`)) && (await P.exists(`badge-spec-${checkout}`)), "spec: the map shows 'Spec changed to v2' on both launched cards");
+    check(p.inbox.filter((i) => i.kind === "spec").length === 2, "spec: the Inbox says the spec changed for both started threads");
     await select(cart);
-    check((await P.exists(`notice-spec-${cart}`)) && (await P.exists(`spec-resend-${cart}`)), "spec: the card's inbox has the 'Spec changed to v2' notice with Resend");
+    check((await P.exists(`notice-spec-${cart}`)) && (await P.exists(`spec-resend-${cart}`)), "spec: the thread's panel says that the spec changed, with Send the new spec");
     await snap(`notice-spec-${cart}`, "spec-changed-inbox.png");
     await P.click(`spec-resend-${cart}`);
     p = await P.until((s) => cardOf(s, cart)?.specSent === 2 && cardOf(s, cart).specBehind === null, 30000, "spec resent");
@@ -5358,12 +4723,8 @@ try {
       if (id) await app.reveal(id);
       await app.snapTo(shots, file);
     };
-    const select = async (app, id) => {
-      await app.click(`rail-${id}`);
-      await app.until((s) => s.selected === id, 5000, `${id} selected`);
-    };
+    const select = (app, id) => app.details(id);
     const checkSources = async (app, n) => {
-      await app.click("view-questions");
       await app.click("q-check");
       let x = await app.until((y) => y.questions.checks === n && !y.questions.busy, 20 * 60000, `check ${n} of the sources`);
       // The items come back from the room after the check ends: wait until the list holds still for 2 s.
@@ -5399,35 +4760,24 @@ try {
       await app.click("join-board");
       ids[name] = (await app.until((x) => x.screen === "board" && x.live, 20000, `${name} joined`)).me.id;
     }
+    const root = await L.newThread("Quote app", { goal: "Ship the quote app" });
+    const frameUrl = (node) => `${fig.fileUrl}?node-id=${node.replace(":", "-")}`;
+    const eng1 = lin.addIssue({ title: "Round the corners of the Get quote button", figmaUrl: frameUrl("1:10") });
+    await connectByPaste(L, fig.fileUrl, "Figma", figmaMcp20);
+    await connectByPaste(L, lin.get(eng1).url, "Linear", linearMcp20);
     let l = await connectT3(L);
     // Before any helper thread starts: the helpers run on the plain Claude instance's Haiku, never a "work" instance.
     check(l.questions.model === MODEL, `scenario 20 setup: helper jobs will run on ${MODEL} (${l.questions.model})`);
     await L.until((x) => x.online.includes("Max") && x.online.includes("Ola") && x.boardOwner === "Max", 10000, "everyone online, Max the lead");
-    for (const [menu, srv, source] of [["ctx-menu-figma", figmaMcp20, "figma"], ["ctx-menu-linear", linearMcp20, "linear"]]) {
-      await L.click("view-context");
-      await L.click("board-ctx-add");
-      await L.until((x) => x.contextMenu, 5000, "context menu");
-      await L.click(menu);
-      await L.until((x) => x.sourceConnect?.stage === "signing-in" && x.webview?.current?.startsWith(`${srv.origin}/authorize`), 20000, `${source} sign-in page`);
-      await L.webClick("Approve access", false, "source-connect-view");
-      l = await L.until((x) => x.connectedSources?.includes(source) && !x.sourceConnect, 20000, `${source} connected`);
-      if (l.contextPicker) await L.click("ctx-picker-cancel");
-      if ((await L.state()).contextForm) await L.click("ctx-form-cancel");
-    }
-    check(l.questions.linearConnected === true, "row 5 setup: Lea connects Linear in Context through its MCP server's sign-in (fake server with Linear's tool names)");
+    check(l.questions.linearConnected === true, "row 5 setup: Lea pastes a Linear link and connects Linear through its MCP server's sign-in (fake server with Linear's tool names)");
 
     console.log("scenario 20: a Figma map, branches and regions");
-    await L.click("map-add");
-    await L.until((x) => x.contextMaps.formOpen, 5000, "map form");
-    await L.type("in-map-url", fig.fileUrl);
-    await L.click("map-build");
+    await L.addLink(fig.fileUrl);
     l = await L.until((x) => (figMap(x)?.items.length === 4 && Object.keys(x.contextMaps.busy).length === 0) || Object.keys(x.contextMaps.errors).length > 0, 6 * 60000, "Figma map");
     check(Object.keys(l.contextMaps.errors).length === 0, `scenario 20 setup: map built (${JSON.stringify(l.contextMaps.errors)})`);
     const figMapId = figMap(l).id;
-    const root = await newCard(L, "Quote app", "Ship the quote app");
-    const quote = await newCard(L, "Quotation", "Build the quotation box", { parent: root });
-    const under = await newCard(L, "Underwriting", "Build the underwriting panel", { parent: root, assignee: ids.Ola });
-    await L.click("view-screens");
+    const quote = await planThread(L, "Quotation", "Build the quotation box", { parent: root });
+    const under = await L.newThread("Underwriting", { goal: "Build the underwriting panel", parent: root, assignee: ids.Ola });
     const regionFor = async (frame, rect, label, card) => {
       await L.click(`screen-frame-${figMapId}-${frame}`);
       let s = await L.until((x) => x.screens.frame === `${figMapId}/${frame}` && x.screens.imageRect, 10000, `frame ${frame} on the canvas`);
@@ -5447,8 +4797,6 @@ try {
     const underRegion = await regionFor("1:11", [0.05, 0.05, 0.95, 0.9], "Underwriting", under);
 
     console.log("scenario 20: the sources: a Figma comment, two email threads, two Linear tickets");
-    const frameUrl = (node) => `${fig.fileUrl}?node-id=${node.replace(":", "-")}`;
-    const eng1 = lin.addIssue({ title: "Round the corners of the Get quote button", figmaUrl: frameUrl("1:10") });
     lin.close(eng1);
     const eng2 = lin.addIssue({ title: "Add the employer field to driver details", figmaUrl: frameUrl("1:11") });
     const fcx = fig.addComment({ nodeId: "1:12", author: "Dana Reyes", message: "Should the quote summary show the excess amount?", at: "2026-12-14T10:00:00Z" });
@@ -5479,7 +4827,7 @@ try {
       cover && cover.state === "open" && cover.flags.includes("partial") && /minimum cover amount is 5,000/i.test(cover.answer?.quote ?? "") && /maxim/i.test(cover.answer?.left ?? ""),
       `section 10 [model: partial]: a reply that answers part of a question leaves it open, shows the partial answer, and names the part still open (${JSON.stringify(cover && { state: cover.state, flags: cover.flags, a: cover.answer?.quote, left: cover.answer?.left })})`,
     );
-    await L.click("view-questions");
+    await L.questions();
     check(await L.exists(`q-left-${cover.id}`), "section 10: the item shows the part that is still open");
     await snap(L, `q-${cover.id}`, "partial-answer.png");
     await snap(L, `q-${ex.id}`, "answer-in-second-screenshot.png");
@@ -5495,7 +4843,6 @@ try {
     const tk1 = t1[0].id;
     check((await L.exists(`q-ticket-link-${tk1}`)) && (await L.exists(`q-frame-link-${tk1}`)), "row 5: the item has the ticket's link and the frame's link");
     await snap(L, `q-${tk1}`, "ticket-done-design-old.png");
-    await L.click("view-screens");
     await L.click(`screen-frame-${figMapId}-1:10`);
     await L.until((x) => x.screens.frame === `${figMapId}/1:10`, 10000, "frame 1:10");
     check((await L.exists(`region-ticket-${quoteRegion}`)) && (await L.exists(`pin-${tk1}`)), "row 5: the region shows the mismatch and its pin");
@@ -5506,7 +4853,7 @@ try {
     // Row 7: who raised and who owns each open item.
     const ola = items(l).filter((i) => (i.state === "open" || i.state === "possibly") && i.regionId === underRegion);
     check(ola.length > 0 && ola.every((i) => i.owner === "Ola" && i.raisedBy === i.ask.author), `row 7: open items on Ola's branch show who raised them and that Ola owns them (${JSON.stringify(ola.map((i) => [i.raisedBy, i.owner]))})`);
-    await M.click("view-questions");
+    await M.questions();
     check((await M.exists(`q-raised-${ola[0].id}`)) && (await M.exists(`q-owner-name-${ola[0].id}`)), "row 7: the lead sees who raised it and who owns it");
 
     console.log("scenario 20: Ola leaves the board");
@@ -5529,7 +4876,7 @@ try {
     const jobs1 = l.questions.jobsStarted;
     fig.bumpVisualOnly("1:10");
     fig.bumpVisualOnly("1:11");
-    await L.click("view-context");
+    await L.click(`node-map-${figMapId}`);
     const r0 = figMap(await L.state()).refreshedAt;
     await L.click(`map-refresh-${figMapId}`);
     l = await L.until((x) => figMap(x).refreshedAt !== r0 && !x.contextMaps.busy[figMapId], 6 * 60000, "map refreshed");
@@ -5541,7 +4888,7 @@ try {
       settled.state === "superseded" && t2.length === 1 && t2[0].state === "open" && t2[0].flags.includes("mismatch") && t2[0].regionId === underRegion && t2[0].frameUrl === frameUrl("1:11"),
       `row 5 (the reverse): once the design changes, the closed ticket's flag is settled, and a ticket still open while its design changed is flagged (${JSON.stringify(tickets(l).map((i) => [i.ask.quote, i.state]))})`,
     );
-    await L.click("view-questions");
+    await L.questions();
     await snap(L, `q-${t2[0].id}`, "design-changed-ticket-open.png");
 
     console.log("scenario 20: every helper thread is archived");
@@ -5587,23 +4934,15 @@ try {
       let off = await OFF.until((s) => s.screen === "pick" && s.serviceConfig, 10000, "OFF pick screen with the room's config");
       check(off.serviceConfig.storedModeEnabled === false, "flag off: the room's config says storedModeEnabled false");
       check(
-        off.createSharingMode === "direct" && (await OFF.exists("sharing-opt-direct")) && (await OFF.exists("sharing-opt-none")) && !(await OFF.exists("sharing-opt-stored")),
-        "flag off: the create screen lists Not shared and Direct, no Stored, and Direct is preselected",
+        off.createSharingMode === "direct" && !(await OFF.exists("sharing-opt-direct")) && !(await OFF.exists("sharing-opt-stored")),
+        "flag off: the boards screen asks nothing about sharing",
       );
       await OFF.snapTo(flagShots, "1-create-flag-off.png", true);
 
       await OFF.type("in-board", "Flag off board");
-      await OFF.click("sharing-opt-none");
       await OFF.click("create-board");
-      await OFF.until((s) => s.screen === "board" && s.live && s.sharingMode === "none", 20000, "OFF not-shared board open");
-      await OFF.click("view-context");
-      await OFF.click("board-sharing-enable");
-      off = await OFF.until((s) => s.boardSharingPicker === "direct", 5000, "OFF turn-on picker open");
-      check(
-        (await OFF.exists("board-sharing-opt-direct")) && !(await OFF.exists("board-sharing-opt-stored")),
-        "flag off: the Turn on sharing picker lists Direct and no Stored, with Direct preselected",
-      );
-      await OFF.snapTo(flagShots, "2-turn-on-flag-off.png", true);
+      await OFF.until((s) => s.screen === "board" && s.live && s.sharingMode === "direct", 20000, "OFF board open");
+      check(true, "flag off: a new board is Direct");
 
       await ON.until((s) => s.screen === "name", 20000, "ON first run");
       await ON.type("in-name", "Gus");
@@ -5611,7 +4950,7 @@ try {
       const on = await ON.until((s) => s.screen === "pick" && s.serviceConfig, 10000, "ON pick screen with the room's config");
       check(
         on.serviceConfig.storedModeEnabled === true && on.createSharingMode === "direct" && (await ON.exists("sharing-opt-stored")),
-        "flag on: the create screen lists Stored, and Direct is still preselected",
+        "flag on: the boards screen lists Stored, and Direct is preselected",
       );
       await ON.snapTo(flagShots, "3-create-flag-on.png", true);
     } finally {
@@ -5631,7 +4970,7 @@ try {
     const t322 = await startFakeT3Server({
       models: [
         { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", options: [effort] },
-        { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", options: [effort] },
+        { id: "claude-sonnet-5-2", label: "Claude Sonnet 5.2", options: [effort] },
         { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", options: [effort] },
       ],
     });
@@ -5712,7 +5051,7 @@ setTimeout(() => {
     let pasted = null;
     // Settled: the step is not running, and a filed link is back from the room.
     const settle = (what, ms = 30000) =>
-      P.until((s) => s.paste && s.paste.url === pasted && s.paste.step !== "reading" && s.paste.step !== "connecting" && (!s.paste.line.startsWith("Added to the project") || ctxBy(s, pasted)), ms, what);
+      P.until((s) => s.paste && s.paste.url === pasted && s.paste.step !== "reading" && s.paste.step !== "connecting" && (!/^Added to the project|Kept as a link/.test(s.paste.line) || ctxBy(s, pasted)), ms, what);
     const paste = async (url) => {
       pasted = url;
       await P.type("paste-url", url);
@@ -5725,18 +5064,16 @@ setTimeout(() => {
       await P.click("continue");
       await P.until((s) => s.screen === "pick", 10000, "P pick");
       await P.type("in-board", "Paste board");
-      await P.click("sharing-opt-none");
       await P.click("create-board");
       await P.until((s) => s.screen === "board" && s.live && s.t3 === "connected" && s.models === 3, 30000, "P board open, stand-in T3 Code connected with three models");
-      await P.click("view-map");
-      check(await P.exists("paste-url"), "paste: the map has a paste bar");
+      check(await P.exists("paste-url"), "paste: an empty board shows the box");
       await P.snapTo(shots22, "1-map-paste-bar.png", true);
 
       // Agent skill: offered once T3 Code connects; the test's agent home is a temp folder, never the real ~.
       const home22 = path.join(data22, "agent-home");
       let p = await P.until((s) => s.skill?.offer === "add", 5000, "skill offer");
-      check((await P.exists("skill-banner")) && (await P.exists("skill-add")) && (await P.exists("skill-not-now")), "skill: after T3 Code connects the map offers to add the agent skill");
-      await P.snapTo(shots22, "0-skill-banner.png", true);
+      check(await P.exists("skill-add"), "skill: the board menu offers the agent skill in one line");
+      await P.snapTo(shots22, "0-skill-line.png", true);
       await P.click("board-project-change");
       await P.click(`board-project-opt-${p.projects.indexOf("No project")}`);
       await P.until((s) => s.boardProject === "No project", 10000, "P: board project set");
@@ -5745,11 +5082,11 @@ setTimeout(() => {
       const skillFiles = [".claude/skills/collabcore/SKILL.md", ".agents/skills/collabcore/SKILL.md"].map((f) => path.join(home22, f));
       const skillText = skillFiles.map((f) => (existsSync(f) ? readFileSync(f, "utf8") : ""));
       check(
-        skillText.every((t) => t.startsWith("---\nname: collabcore\n") && /<!-- collabcore-version: \S+ · sha256: [0-9a-f]{16} -->/.test(t)) && !(await P.cmd("bounds skill-banner")).ok,
-        "skill: Add skill writes SKILL.md for Claude Code and Codex in the agent home, with a version and hash line",
+        skillText.every((t) => t.startsWith("---\nname: collabcore\n") && /<!-- collabcore-version: \S+ · sha256: [0-9a-f]{16} -->/.test(t)) && !(await P.exists("skill-add")),
+        "skill: Add writes SKILL.md for Claude Code and Codex in the agent home, with a version and hash line",
       );
       await waitFor(async () => t322.control.calls.some((c) => c.name === "t3_mcp_server_update" && c.arguments.name === "collabcore" && c.arguments.server?.url), 10000, "pull server registered");
-      check(true, "skill: Add skill also registers the board's collabcore MCP server for the project");
+      check(true, "skill: Add also registers the board's collabcore MCP server for the project");
       // An edited skill is never overwritten.
       writeFileSync(skillFiles[0], skillText[0].replace("# CollabCore board", "# My board notes"));
       p = await P.until((s) => s.skill?.files[0] === "Edited", 5000, "edited skill seen");
@@ -5825,7 +5162,7 @@ setTimeout(() => {
       await paste(DESIGN);
       p = await P.until((s) => s.paste?.url === DESIGN && s.paste.step !== "reading" && figmaMaps(s).length === 1, 30000, "Figma design on the map");
       const frame = figmaMaps(p)[0].items[0];
-      check(p.paste.line === "Added a picture of the design to the screen map." && figmaMaps(p)[0].items.length === 1 && frame.title === "Quote screens" && !ctxBy(p, DESIGN), `figma: a design link with no connector becomes a screen on the map, not a source ("${p.paste.line}")`);
+      check(p.paste.line === "Added a picture of the design to the tree." && figmaMaps(p)[0].items.length === 1 && frame.title === "Quote screens" && !ctxBy(p, DESIGN), `figma: a design link with no connector becomes a screen on the map, not a source ("${p.paste.line}")`);
       check(chromeRuns().at(-1).args[run1.indexOf("--allowedTools") + 1].endsWith("mcp__claude-in-chrome__computer"), "figma: only a design read may take a screenshot");
       await paste(`${DESIGN}?t=2`);
       p = await settle("same design again");
@@ -5891,45 +5228,45 @@ setTimeout(() => {
       await P.click("paste-add");
       p = await P.until((s) => s.toast?.includes("own network"), 5000, "private address refused");
       check(p.paste === null && !chromeRuns().some((r) => r.url.includes("192.168")), "paste: a private address is refused and never opened");
+      // The box keeps the refused address for the person to correct.
+      await P.click("paste-url");
+      await P.cmd("key cmd-a");
+      await P.cmd("key backspace");
 
-      // Sources drawer: every pasted item under its source.
-      await P.cmd("click sources-pill");
-      p = await P.until((s) => s.sourceGroups?.length >= 3, 5000, "sources drawer");
-      const groupOf = (url) => p.sourceGroups.find((g) => g.ids.includes(ctxBy(p, url)?.id))?.group;
-      const want = { [NOTION_A]: "Notion", [NOTION_B]: "Notion", [LADDER]: "Google Drive", [PUBLIC]: "Links", [PRIVATE]: "Links" };
-      const wrong = Object.entries(want).filter(([u, g]) => groupOf(u) !== g);
-      const shown = [];
-      for (const g of ["notion", "links"]) shown.push(await P.exists(`sources-group-${g}`));
-      check(
-        wrong.length === 0 && shown.every(Boolean) && (await P.exists(`sources-item-${ctxBy(p, PUBLIC).id}`)) && (await P.exists("view-context")) && (await P.exists("view-screens")),
-        `sources: the drawer groups items by source (${p.sourceGroups.map((g) => `${g.group} ${g.ids.length}`).join(", ")}) and holds Context and Screens`,
-      );
-      await P.snapTo(shots22, "9-sources-drawer.png", true);
-      await P.click("sources-close");
+      // The first link named the main thread, as Chrome read it then; every source is a node with a wire to it, and the design's screen too.
+      const tree = p.tree;
+      const main = p.cards.find((c) => c.id === tree.main);
+      check(p.cards.length === 1 && main.title === "Private design doc", `tree: the first link made the main thread from the title of the page ("${main.title}")`);
+      const wired = (id) => tree.wires.some(([from, to]) => from === id && to === `card-${tree.main}`);
+      const sources = [NOTION_A, NOTION_B, LADDER, PUBLIC, PRIVATE].map((u) => `node-source-${ctxBy(p, u).id}`);
+      check(sources.every(wired) && tree.wires.some(([from, to]) => from === `card-${tree.main}` && to.startsWith("screen-frame-")), "tree: every pasted source is wired to the main thread, and the main thread to the design's screen");
+      await P.cmd("scroll 400 400 0 -40");
+      await P.click("fit");
+      await P.snapTo(shots22, "9-tree.png", true);
 
-      // New nav: Map and Inbox in the sidebar; the rare actions in the header ⋯ menu.
-      check((await P.exists("view-map")) && (await P.exists("view-inbox")) && !(await P.cmd("bounds view-questions")).ok, "nav: the sidebar has Map and Inbox; Questions sits inside Inbox");
-      await P.click("view-inbox");
-      check((await P.exists("view-for-you")) && (await P.exists("view-questions")) && (await P.exists("view-decisions")), "nav: Inbox has the Needs you, Questions and Decisions tabs");
-      await P.snapTo(shots22, "10-inbox.png", true);
-      await P.click("view-map");
-      await P.cmd("click header-more");
-      check((await P.cmd("bounds switch-boards")).ok && (await P.cmd("bounds room-settings-btn")).ok, "nav: Boards and Room are in the header ⋯ menu");
-      await P.snapTo(shots22, "11-header-menu.png", true);
-      await P.cmd("click canvas");
+      // A source opens in the side panel with its text, where it came from, Refresh and Remove.
+      const publicId = ctxBy(p, PUBLIC).id;
+      await P.click(`node-source-${publicId}`);
+      await P.until((s) => s.drawer?.startsWith("Source"), 5000, "source panel");
+      check((await P.exists(`ctx-preview-${publicId}`)) && (await P.exists(`ctx-refresh-${publicId}`)) && (await P.exists(`ctx-del-${publicId}`)), "source: the side panel shows the text, Refresh and Remove");
+      await P.click("panel-close");
 
-      // Card panel: one main button, the rest behind ⋯.
-      await P.click("new-thread");
-      await P.type("in-title", "Nav check");
-      await P.click("dlg-add");
-      p = await P.until((s) => s.cards?.some((c) => c.title === "Nav check"), 10000, "card made");
-      const navCard = P.card(p, "Nav check");
-      if (p.selected !== navCard.id) await P.click(`rail-${navCard.id}`);
-      await P.until((s) => s.selected === navCard.id, 5000, "card open");
-      check((await P.exists("launch")) && !(await P.cmd("bounds drop")).ok && (await P.exists("pick-model")), "card: Launch is the main action; Drop waits behind ⋯; the model is a Change link");
-      await P.cmd("click card-more");
-      check((await P.cmd("bounds drop")).ok && (await P.cmd("bounds ask-review")).ok && (await P.cmd("bounds new-child")).ok, "card: ⋯ holds New child thread, Ask for a review and Drop");
-      await P.snapTo(shots22, "12-card-panel.png", true);
+      // One bar: the board's name, the people, Inbox and Invite. Boards and settings are behind the name.
+      check((await P.exists("board-name")) && (await P.exists("view-inbox")) && (await P.exists("share-link")), "bar: the board's name, Inbox and Invite");
+      await P.click("board-name");
+      check((await P.cmd("bounds switch-boards")).ok && (await P.cmd("bounds room-settings-btn")).ok && (await P.cmd("bounds pick-model")).ok, "bar: boards, room settings and the model are behind the board's name");
+      await P.snapTo(shots22, "11-board-menu.png", true);
+      await P.cmd("key escape");
+
+      // A thread of mine fills the window; Esc goes back to the tree. Right-click holds the rest.
+      const nav = await P.newThread("Nav check");
+      p = await P.until((s) => s.openThread === nav, 5000, "my new thread fills the window");
+      check((await P.exists("trail")) && (await P.exists("thread-context")) && !(await P.cmd("bounds canvas")).ok, "thread: a new thread of mine opens at full size with its trail and Context");
+      await P.snapTo(shots22, "12-thread.png", true);
+      await P.cmd("key escape");
+      await P.until((s) => s.openThread === null && s.view === "map", 5000, "Esc goes back to the tree");
+      await P.rightClick(`card-${nav}`);
+      check((await P.cmd("bounds menu-drop")).ok && (await P.cmd("bounds menu-ask-review")).ok && (await P.cmd("bounds menu-new-child")).ok, "thread: right-click holds New thread under this, Ask for a review and Drop");
     } finally {
       await notion22.close();
       await t322.close();
@@ -5979,7 +5316,6 @@ setTimeout(() => {
       await A.click("continue");
       await A.until((s) => s.screen === "pick", 5000, "A pick");
       await A.type("in-board", `Flow board ${TAG}`);
-      await A.click("sharing-opt-direct");
       await A.click("create-board");
       let a = await A.until((s) => s.screen === "board" && s.live, 20000, "A board open");
       await B.until((s) => s.screen === "name", 20000, "B first run");
@@ -5992,31 +5328,16 @@ setTimeout(() => {
       await A.until((s) => s.online.includes("Ben"), 15000, "A sees Ben");
 
       // Ava's parent thread gets a pasted page; Ben starts a child thread under it.
-      await A.click("view-map");
-      await A.click("new-thread");
-      await A.type("in-title", "Pricing");
-      await A.type("in-goal", "Price a quote");
-      await A.click("dlg-add");
-      a = await A.until((s) => s.cards.some((c) => c.title === "Pricing") && s.selected, 10000, "parent thread");
-      const parent = A.card(a, "Pricing");
-      await A.type("paste-url", URL23);
-      await A.click("paste-add");
+      const parent = { id: await A.newThread("Pricing", { goal: "Price a quote" }) };
+      await A.addLink(URL23, parent.id);
       a = await A.until((s) => s.paste?.step === "done" && item(s)?.shared, 20000, "page read and shared");
-      check(a.paste.line === "Added to Pricing. Read as a public page." && item(a).cardId === parent.id, `flow: a link pasted with a thread open goes to that thread ("${a.paste.line}")`);
+      check(a.paste.line === "Added to Pricing. Read as a public page." && item(a).cardId === parent.id, `flow: a link pasted with a thread selected goes to that thread ("${a.paste.line}")`);
       const id = item(a).id;
-      await B.click(`rail-${parent.id}`);
-      let b = await B.until((s) => s.selected === parent.id, 10000, "B opens the parent");
-      await B.click("new-thread");
-      await B.type("in-title", "Fee screen");
-      await B.type("in-goal", "Build the fee screen");
-      await B.click("dlg-add");
-      b = await B.until((s) => s.cards.some((c) => c.title === "Fee screen"), 10000, "child thread");
-      const child = B.card(b, "Fee screen");
-      if (b.selected !== child.id) await B.click(`rail-${child.id}`);
-      b = await B.until((s) => s.selected === child.id && item(s)?.freshness === "latest", 20000, "Ben has the newest copy");
+      let b = await B.until((s) => item(s)?.freshness === "latest", 20000, "Ben has the newest copy");
 
-      // The parent's item is in the child's launch message and in Ben's pull server.
-      await B.click("launch");
+      // Ben's new thread starts at once. The parent's item is in its first message and in Ben's pull server.
+      const child = { id: await B.newThread("Fee screen", { goal: "Build the fee screen", parent: parent.id }) };
+      b = await B.until((s) => s.openThread === child.id, 5000, "Ben's thread fills the window");
       const sent = await waitFor(() => t323.control.calls.find((c) => c.name === "t3_thread_launch")?.arguments.message, 15000, "launch message sent");
       check(sent.includes("FEE_RULES_V1") && sent.includes('[from the thread above, "Pricing"]'), "flow: the child's launch message has the parent's page, and says it comes from the parent");
       check(sent.includes(`call the CollabCore tool list_context with cardId "${child.id}"`), "flow: the launch message tells the agent to ask for the newest context before new work");
@@ -6058,7 +5379,7 @@ setTimeout(() => {
       apps.push(B);
       B.start();
       await B.until((s) => s.screen === "board" && s.live && item(s), 25000, "Ben is back");
-      await B.click(`rail-${child.id}`);
+      await B.openCard(child.id);
       b = await B.until((s) => s.selected === child.id && item(s).freshness === "behind", 15000, "Ben's copy is behind");
       const old = await pull(dataF, "get_page", { id, cardId: child.id });
       check(
@@ -6074,7 +5395,7 @@ setTimeout(() => {
       await B.snapTo(shots23, "3-caught-up.png", true);
 
       // A copy that fails is tried again by itself: Ava's file is not readable at first, then it is, and nobody clicks.
-      await A.click(`rail-${parent.id}`);
+      await A.details(parent.id);
       await B.stop();
       const late = path.join(tmp, "late.txt");
       writeFileSync(late, "LATE_FILE");
@@ -6096,6 +5417,105 @@ setTimeout(() => {
       page23.closeAllConnections();
       await new Promise((r) => page23.close(r));
     }
+  }
+
+  // ---- Scenario 24 (the tree): the first thing pasted on an empty board is a Figma link. Its file names the main thread
+  // and its screens hang under it. Then Start on a screen, a wire to a thread, a wire to empty canvas, a drag and Tidy up,
+  // and a thread for a teammate. ----
+  if (runs(24)) {
+    figmaMcp24 = await startFakeMcpServer({ mode: "figma" });
+    const fig = figmaMcp24.control.figma;
+    const [dataT, dataU] = ["p24-tia", "p24-uma"].map((d) => path.join(tmp, d));
+    extraDirs.push(dataT, dataU);
+    const T = new App("T24", dataT, { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_MCP_FIGMA_URL: figmaMcp24.url });
+    const U = new App("U24", dataU, { COLLABCORE_ROOM_URL: roomUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}` });
+    apps.push(T, U);
+    T.start();
+    U.start();
+    // A thread hangs on the API node of its screen, or straight on a screen with no APIs.
+    const wired = (s, from, to) => s.tree.wires.some(([a, b]) => a === from && (b === to || (b.startsWith("node-api-") && wired(s, b, to))));
+    const rectOf = (s, id) => s.tree.nodes.find((n) => n.id === id)?.rect;
+    const middle = async (app, id) => {
+      await app.reveal(id);
+      const [x, y, w, h] = (await waitFor(async () => { const r = await app.cmd(`bounds ${id}`); return r.ok && r; }, 10000, `${app.name}: ${id} on screen`)).bounds;
+      return [x + w / 2, y + h / 2];
+    };
+
+    console.log("scenario 24: a Figma link is the first thing on an empty board");
+    await T.until((s) => s.screen === "name", 20000, "first run");
+    await T.type("in-name", "Tia");
+    await T.click("continue");
+    await T.until((s) => s.screen === "pick", 5000, "pick a board");
+    await T.type("in-board", `Tree board ${TAG}`);
+    await T.click("create-board");
+    await T.until((s) => s.screen === "board" && s.live, 20000, "board open");
+    check((await T.exists("empty-board")) && (await T.exists("paste-url")), "tree: an empty board shows one line and the box");
+    await connectT3(T);
+    await connectByPaste(T, fig.fileUrl, "Figma", figmaMcp24);
+    let s = await T.until((s) => s.contextMaps.maps[0]?.items.length === 4 && Object.keys(s.contextMaps.busy).length === 0 && s.cards.length > 0, 6 * 60000, "screens on the tree");
+    const main = s.tree.main;
+    const map = s.contextMaps.maps[0].id;
+    const screens = s.contextMaps.maps[0].items.map((i) => `screen-frame-${map}-${i.id}`);
+    check(s.cards.length === 1 && s.cards[0].id === main && s.cards[0].title === s.contextMaps.maps[0].title && s.cards[0].status === "Not started", `tree: the main thread takes the file's title ("${s.cards[0].title}") and waits for its owner`);
+    check(screens.every((id) => wired(s, `card-${main}`, id)), "tree: all four screens hang under the main thread");
+
+    console.log("scenario 24: Start on a screen");
+    const [frame] = s.contextMaps.maps[0].items.map((i) => i.id);
+    const screen = `screen-frame-${map}-${frame}`;
+    await T.click(`start-${map}-${frame}`);
+    s = await T.until((s) => s.cards.length === 2 && s.openThread, 15000, "the screen's thread is open");
+    const child = s.cards.find((c) => c.id !== main);
+    check(child.parentId === main && child.sources.includes(`${map}/${frame}`) && s.screens.regions.some((r) => r.cardId === child.id), `tree: Start makes a thread of the main thread with this screen, opened at once ("${child.title}")`);
+    s = await T.until((s) => s.cards.find((c) => c.id === child.id).threadId, 60000, "the screen's thread started");
+    extraThreadsToArchive.push({ dataDir: dataT, threadId: s.cards.find((c) => c.id === child.id).threadId });
+    await T.click("view-map");
+    s = await T.until((s) => !s.openThread && wired(s, screen, `card-${child.id}`), 5000, "the thread hangs under its screen");
+    check(!(await T.exists(`start-${map}-${frame}`)), "tree: a screen that has a thread has no Start");
+
+    console.log("scenario 24: wires, a drag and Tidy up");
+    const plan = await planThread(T, "Copy review", "Check the words", { parent: main });
+    const other = `screen-frame-${map}-${s.contextMaps.maps[0].items[1].id}`;
+    let from = await middle(T, `port-${other}`);
+    let to = await middle(T, `card-${plan}`);
+    from = await middle(T, `port-${other}`);
+    to = (await T.cmd(`bounds card-${plan}`)).bounds;
+    await T.cmd(`drag ${from[0]} ${from[1]} ${to[0] + to[2] / 2} ${to[1] + to[3] / 2}`);
+    s = await T.until((s) => wired(s, other, `card-${plan}`), 10000, "a wire from a screen to a thread");
+    check(s.cards.find((c) => c.id === plan).sources.some((x) => other.endsWith(x.replace("/", "-"))), "tree: a wire from a screen to a thread gives the thread that screen");
+    from = await middle(T, `port-card-${plan}`);
+    const [cx, cy, cw, ch] = (await T.cmd("bounds canvas")).bounds;
+    await T.cmd(`drag ${from[0]} ${from[1]} ${cx + cw - 30} ${cy + 30}`);
+    check(await T.exists("box-parent"), "tree: a wire to empty canvas opens the box with that thread as the parent");
+    await T.cmd("key escape");
+    const before = rectOf(await T.state(), `card-${plan}`);
+    from = await middle(T, `card-${plan}`);
+    await T.cmd(`drag ${from[0]} ${from[1]} ${from[0] + 60} ${from[1] + 40}`);
+    s = await T.until((s) => rectOf(s, `card-${plan}`)[0] !== before[0], 5000, "the node moved");
+    await T.click("tidy-up");
+    s = await T.until((s) => JSON.stringify(rectOf(s, `card-${plan}`)) === JSON.stringify(before), 5000, "Tidy up put the node back");
+    check(true, "tree: a drag moves a node on this Mac, and Tidy up puts it back");
+    const boxes = s.tree.nodes.map((n) => n.rect);
+    check(boxes.every(([x, y, w, h], i) => boxes.every(([X, Y, W, H], j) => i === j || x + w <= X || X + W <= x || y + h <= Y || Y + H <= y)), `tree: no two of the ${boxes.length} nodes overlap`);
+
+    console.log("scenario 24: a thread for a teammate");
+    await T.click("share-link");
+    const link = (await T.state()).clipboard;
+    await U.until((x) => x.screen === "name", 20000, "first run");
+    await U.type("in-name", "Uma");
+    await U.click("continue");
+    await U.until((x) => x.screen === "pick", 5000, "pick a board");
+    await U.type("in-link", link);
+    await U.click("join-board");
+    let u = await U.until((x) => x.screen === "board" && x.live, 20000, "Uma joined");
+    check(u.tree.nodes.length === s.tree.nodes.length && screens.every((id) => u.tree.nodes.some((n) => n.id === id)), "tree: a teammate sees the same tree");
+    await T.until((x) => x.online.includes("Uma"), 10000, "Uma online");
+    const forUma = await T.newThread("Payment errors", { goal: "Say what went wrong", assignee: u.me.id });
+    s = await T.state();
+    check(!s.openThread && s.cards.find((c) => c.id === forUma).assignee === "Uma" && !s.cards.find((c) => c.id === forUma).threadId, "tree: a thread for a teammate is made and waits");
+    u = await U.until((x) => x.inbox.some((i) => i.kind === "assigned" && i.id === forUma), 10000, "the thread is in Uma's Inbox");
+    check(await U.exists(`inbox-start-${forUma}`), "tree: the teammate's Inbox has the thread, with Start");
+    await T.openCard(forUma);
+    check((await T.state()).drawer === "Card", "tree: a click on a teammate's thread opens the side panel, never the chat");
   }
 
   // ---- Demo (only with SCENARIOS=demo, never in the full run): one board, a lead (Maya) and a developer (Sam) on two app
@@ -6126,10 +5546,7 @@ setTimeout(() => {
     const cardOf = (x, id) => x.cards.find((c) => c.id === id);
     const notices = (x, id) => cardOf(x, id)?.notices ?? [];
     const mapBy = (x, source) => x.contextMaps.maps.find((mp) => mp.source === source);
-    const select = async (app, id) => {
-      await app.click(`rail-${id}`);
-      await app.until((x) => x.selected === id, 5000, `${id} selected`);
-    };
+    const select = (app, id) => app.details(id);
     const snap = async (app, id, file) => {
       await app.cmd("bounds root");
       if (id) await app.reveal(id);
@@ -6142,33 +5559,13 @@ setTimeout(() => {
       mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
       writeFileSync(path.join(dir, file), text);
     };
-    const connectSource = async (app, menu, srv, source) => {
-      await app.click("view-context");
-      await app.click("board-ctx-add");
-      await app.until((x) => x.contextMenu, 5000, "context menu");
-      await app.click(menu);
-      await app.until((x) => x.sourceConnect?.stage === "signing-in" && x.webview?.current?.startsWith(`${srv.origin}/authorize`), 20000, `${source} sign-in page`);
-      await app.webClick("Approve access", false, "source-connect-view");
-      const x = await app.until((y) => y.connectedSources?.includes(source) && !y.sourceConnect && !y.contextPicker?.loading, 20000, `${source} connected`);
-      if (x.contextPicker) await app.click("ctx-picker-cancel");
-      if ((await app.state()).contextForm) await app.click("ctx-form-cancel");
-    };
-    const buildMap = async (app, url, source, done, what) => {
-      await app.click("view-context");
-      await app.click("map-add");
-      await app.until((x) => x.contextMaps.formOpen, 5000, "map form");
-      await app.type("in-map-url", url);
-      await app.click("map-build");
+    const mapped = async (app, source, done, what) => {
       const x = await app.until((y) => (done(y) && Object.keys(y.contextMaps.busy).length === 0) || Object.keys(y.contextMaps.errors).length > 0, 10 * 60000, what);
       check(Object.keys(x.contextMaps.errors).length === 0, `demo: ${what} (${JSON.stringify(x.contextMaps.errors)})`);
       return mapBy(x, source);
     };
     const launchOn = async (app, dir, cardId) => {
-      await select(app, cardId);
-      check(await app.exists("board-project-fixed"), `demo: ${app.name}'s launch follows the board's T3 Code project`);
-      await app.click("pick-model");
-      await app.click(`model-opt-${(await app.state()).modelKeys.indexOf(MODEL)}`);
-      await app.click("launch");
+      await app.openCard(cardId);
       const x = await app.until((y) => cardOf(y, cardId)?.threadId, 30000, `${cardId} launched`);
       const threadId = cardOf(x, cardId).threadId;
       extraThreadsToArchive.push({ dataDir: dir, threadId });
@@ -6187,6 +5584,9 @@ setTimeout(() => {
     let m = await M.until((x) => x.screen === "board" && x.live && x.sharingMode === "stored", 20000, "board open");
     check(m.cards.length === 0, "demo 1: Maya's new board is empty");
     await snap(M, null, "01-maya-empty-board.png");
+    const root = await M.newThread("Car quote app", { goal: "Ship the car quote flow" });
+    await connectByPaste(M, tree.rootUrl, "Notion", demoNotion);
+    await connectByPaste(M, fig.fileUrl, "Figma", demoFigma);
     m = await connectT3(M);
     check(m.questions.model === MODEL, `demo: Maya's helper jobs run on ${MODEL} (${m.questions.model})`);
     // The board's own T3 Code project, so no shot shows the owner's project list.
@@ -6195,31 +5595,32 @@ setTimeout(() => {
     await M.until((x) => x.boardProject === "No project", 10000, "board project set");
 
     console.log("demo 2: Maya adds the Notion spec tree and the Figma file");
-    await connectSource(M, "ctx-menu-notion", demoNotion, "notion");
-    const nMap = await buildMap(M, tree.rootUrl, "Notion", (y) => mapBy(y, "Notion")?.items.length === tree.list().length, "Notion map built");
-    await connectSource(M, "ctx-menu-figma", demoFigma, "figma");
-    const fMap = await buildMap(M, fig.fileUrl, "Figma", (y) => mapBy(y, "Figma")?.items.length === 4, "Figma frame map built");
+    await mapPages(M, tree.rootUrl);
+    const nMap = await mapped(M, "Notion", (y) => mapBy(y, "Notion")?.items.length === tree.list().length, "Notion map built");
+    await M.addLink(fig.fileUrl);
+    const fMap = await mapped(M, "Figma", (y) => mapBy(y, "Figma")?.items.length === 4, "Figma frame map built");
     check(nMap.items.length === 5 && fMap.items.length === 4, `demo 2: the context maps hold ${nMap.items.length} Notion pages and ${fMap.items.length} Figma frames`);
-    await snap(M, `map-${nMap.id}`, "02-maya-context-notion-map.png");
-    await snap(M, `map-${fMap.id}`, "03-maya-context-figma-map.png");
-    await M.click("view-screens");
+    await M.click(`node-map-${nMap.id}`);
+    await snap(M, null, "02-maya-notion-pages.png");
+    await M.click("panel-close");
     await M.until((x) => x.screens.frames.length === 4 && x.screens.frames.every((f) => f.hasImage), 30000, "frames with images");
-    await snap(M, null, "04-maya-screens-from-figma.png");
+    await snap(M, null, "03-maya-screens-from-figma.png");
 
-    console.log("demo 3: Maya plans the cards");
+    console.log("demo 3: Maya plans the threads");
     const quotesApi = tree.idByTitle("Quotes API");
     const rating = tree.idByTitle("Rating factors");
-    const root = await newCard(M, "Car quote app", "Ship the car quote flow");
+    await select(M, root);
     await M.click("spec-edit");
     await M.type("in-spec", "Quotes use the Quotes API. Amounts are in cents.");
     await M.click("spec-save");
     await M.until((x) => cardOf(x, root)?.spec?.version === 1, 10000, "spec v1");
-    const form = await newCard(M, "Quote form", "Plan the vehicle and driver screens. Reply with a three-line plan only; do not edit files.", { parent: root });
-    const service = await newCard(M, "Quote service", "Plan POST /quotes. Reply with a three-line plan only; do not edit files.", { parent: root });
-    await newCard(M, "Payment step", "Card entry and payment", { parent: root });
+    const form = await planThread(M, "Quote form", "Plan the vehicle and driver screens. Reply with a three-line plan only; do not edit files.", { parent: root });
+    const service = await planThread(M, "Quote service", "Plan POST /quotes. Reply with a three-line plan only; do not edit files.", { parent: root });
+    await planThread(M, "Payment step", "Card entry and payment", { parent: root });
     const pickPage = async (cardId, itemId) => {
       await select(M, cardId);
-      if (!(await M.exists(`scope-item-${itemId}`))) await M.click(`scope-pages-${nMap.id}`);
+      if (!(await M.cmd(`bounds scope-map-${nMap.id}`)).ok) await M.click("scope-edit");
+      if (!(await M.cmd(`bounds scope-item-${itemId}`)).ok) await M.click(`scope-pages-${nMap.id}`);
       await M.click(`scope-item-${itemId}`);
       await M.until((x) => cardOf(x, cardId)?.sources.includes(`${nMap.id}/${itemId}`), 10000, "scope saved");
     };
@@ -6236,8 +5637,7 @@ setTimeout(() => {
     await select(M, form);
     await snap(M, "scope", "05-maya-card-scope-and-contract.png");
     await M.click("panel-close");
-    await M.click("view-map");
-    m = await M.until((x) => x.cards.length === 4, 5000, "four cards");
+    m = await M.until((x) => x.cards.length === 4, 5000, "four threads");
     await snap(M, null, "06-maya-cards-on-map.png");
 
     console.log("demo 4: Sam joins from the share link");
@@ -6255,7 +5655,6 @@ setTimeout(() => {
     const samId = s.me.id;
     m = await M.until((x) => x.online.includes("Sam") && x.boardOwner === "Maya", 10000, "Maya sees Sam online");
     check(JSON.stringify(s.cards.map((c) => c.title).sort()) === JSON.stringify(m.cards.map((c) => c.title).sort()), "demo 4: both machines show the same board");
-    await S.click("view-map");
     await snap(S, null, "08-sam-joined-same-board.png");
     await snap(M, null, "09-maya-sees-sam-online.png");
     await select(M, form);
@@ -6265,9 +5664,8 @@ setTimeout(() => {
     s = await S.until((x) => cardOf(x, form)?.assignee === "Sam", 10000, "Sam sees the assignment");
     await snap(M, "assignee-row", "10-maya-assigns-quote-form-to-sam.png");
     s = await connectT3(S);
-    await S.click("view-for-you");
-    await S.until((x) => x.view === "for-you", 5000, "For you");
-    await snap(S, null, "11-sam-for-you-assigned.png");
+    await S.inbox();
+    await snap(S, null, "11-sam-inbox-assigned.png");
 
     console.log("demo 5: Sam starts his card; a real T3 Code thread gets the context");
     // Two PR clones for the collision step; the test build reads card id -> folder in place of a thread's worktree.
@@ -6305,15 +5703,14 @@ setTimeout(() => {
     m = await M.until((x) => ["Working", "Idle"].includes(cardOf(x, form)?.status), 60000, "Maya sees Sam's card start");
     check(true, `demo 6: Maya sees Sam's card as "${cardOf(m, form).status}" without a reload`);
     const serviceThread = await launchOn(M, dataM, service);
-    await M.click("panel-close");
-    await M.click("view-lanes");
-    await M.until((x) => x.view === "lanes" && cardOf(x, service)?.status !== "Not started", 60000, "lanes with both branches started");
-    await snap(M, null, "13-maya-lanes-both-branches-started.png");
+    await M.home();
+    await M.until((x) => cardOf(x, service)?.status !== "Not started", 60000, "both threads started");
+    await snap(M, null, "13-maya-both-threads-started.png");
 
     console.log("demo 7: a question answered from an email screenshot");
     const { files: eml } = makeEmlFixtures(path.join(tmp, "demo-eml"));
     for (const f of [eml.answer, eml.png]) check((await M.cmd(`add-email ${f}`)).ok, `demo 7: Maya adds the email ${path.basename(f)}`);
-    await M.click("view-questions");
+    await M.questions();
     await M.click("q-check");
     m = await M.until((y) => y.questions.checks === 1 && !y.questions.busy, 20 * 60000, "the source check");
     for (let same = 0, prev = JSON.stringify(m.questions.items), t = Date.now(); same < 4 && Date.now() - t < 30000; ) {
@@ -6330,7 +5727,6 @@ setTimeout(() => {
     await snap(M, `q-${fromShot.id}`, "15-maya-answer-from-email-screenshot.png");
 
     console.log("demo 8: the spec changes; Sam resends it to his thread");
-    await M.click("view-map");
     await select(M, root);
     await M.click("spec-edit");
     await M.type("in-spec", " The licence number is asked at the payment step.");
@@ -6353,15 +5749,14 @@ setTimeout(() => {
     m = await M.until((x) => cardOf(x, form)?.collisions.length === 1 && cardOf(x, service)?.collisions.length === 1, 30000, "Maya sees the collision");
     check(cardOf(s, form).collisions[0].with === "Quote service" && cardOf(s, form).collisions[0].files.includes("src/quote.ts"), `demo 9: Sam's card warns that Quote service also changes src/quote.ts (${JSON.stringify(cardOf(s, form).collisions)})`);
     await select(S, form);
-    check((await S.exists("notice-collision-0")) && (await S.exists("collision-0")), "demo 9: Sam sees the warning in his panel and inbox");
+    check(await S.exists("notice-collision-0"), "demo 9: Sam sees the warning in his panel");
     await snap(S, "notice-collision-0", "17-sam-collision-notice.png");
-    await M.click("view-lanes");
+    await M.home();
     m = await M.until((x) => cardOf(x, form)?.status === "In review", 180000, "Sam's branch in review");
     check(true, `demo 9: Maya sees Sam's open PR as "In review" (her own branch: "${cardOf(m, service).status}")`);
-    await snap(M, null, "18-maya-lanes-in-review.png");
+    await snap(M, null, "18-maya-in-review.png");
 
     console.log("demo 10: must review blocks done until Sam pulls it");
-    await S.click("view-map");
     await select(S, form);
     await S.click("proposal-new");
     await S.until((x) => x.proposalForm === form, 5000, "proposal form");
@@ -6378,7 +5773,6 @@ setTimeout(() => {
     s = await S.until((x) => (x.proposals ?? []).some((p) => p.from === form && p.state !== "draft"), 10000, "proposal sent");
     const prop = s.proposals.find((p) => p.from === form);
     check(prop.state === "open" && prop.to === root, `demo 10: Sam's proposal is open on the root card (${prop.state} ${prop.check ?? ""})`);
-    await M.click("view-map");
     await select(M, root);
     await M.until((x) => (x.proposals ?? []).some((p) => p.id === prop.id && p.state === "open"), 10000, "Maya sees the proposal");
     await M.click(`proposal-approve-${prop.id}`);
@@ -6404,8 +5798,8 @@ setTimeout(() => {
     m = await M.until((x) => cardOf(x, form)?.status === "Done", 10000, "Maya sees it done");
     check(true, "demo 10: Sam marks Quote form done; Maya sees it done");
     await snap(S, null, "21-sam-card-done.png");
-    await M.click("view-lanes");
-    await snap(M, null, "22-maya-lanes-quote-form-done.png");
+    await M.home();
+    await snap(M, null, "22-maya-quote-form-done.png");
 
     console.log("demo: every helper thread is archived");
     const all = [...m.questions.jobThreads, ...m.contextMaps.jobThreads];
@@ -6420,12 +5814,158 @@ setTimeout(() => {
     check(archivedErr === "ok", `demo: all ${all.length} helper threads are archived (${archivedErr}); the two card threads are archived at the end`);
   }
 
+  // ---- engine: a person with nothing else installed. The app starts its own engine, signs itself in, asks once for the
+  // code folder and runs a real thread; the engine outlives the window, comes back after a crash and serves two windows.
+  // COLLABCORE_ENGINE names an engine; without it, the one engine.lock names is used. ----
+  if (runs("engine")) {
+    console.log("scenario engine: first launch, a real thread, relaunch, crash, a missing engine");
+    const bin = process.env.COLLABCORE_ENGINE || path.join(execFileSync(path.join(NATIVE, "engine.sh"), { encoding: "utf8" }).trim(), "collabcore-engine");
+    const data = path.join(tmp, "engine-data");
+    const code = path.join(tmp, "engine-code");
+    extraDirs.push(data);
+    mkdirSync(data);
+    mkdirSync(code);
+    writeFileSync(path.join(code, "README.md"), "# Engine check\n");
+    const env = { COLLABCORE_ROOM_URL: roomUrl, COLLABCORE_ENGINE: bin, T3_ORIGIN: undefined };
+    const shots = process.env.ENGINE_SHOTS_DIR;
+    const snap = async (app, name) => shots && (await app.snapTo(shots, name, true));
+    const open = (name, extra = {}) => {
+      const app = new App(name, data, { ...env, ...extra });
+      apps.push(app);
+      app.start();
+      return app;
+    };
+    const alive = (pid) => {
+      try {
+        return execFileSync("/bin/ps", ["-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf8" }).includes(" serve --host 127.0.0.1");
+      } catch {
+        return false;
+      }
+    };
+    const enginesHere = () => execFileSync("/bin/ps", ["-axww", "-o", "pid=,command="], { encoding: "utf8" }).split("\n").filter((l) => l.includes(`${bin} serve --host 127.0.0.1`)).map((l) => parseInt(l, 10));
+    const before = new Set(enginesHere());
+    const mine = () => enginesHere().filter((p) => !before.has(p));
+    try {
+      let t = Date.now();
+      let E = open("Eng1");
+      let e = await E.until((s) => s.screen === "name", 20000, "first run");
+      check(e.engine.own && e.engine.state === "starting", "engine: the first screen is there while the engine starts");
+      const twin = open("Eng1twin");
+      await E.type("in-name", "Ava");
+      await E.click("continue");
+      await E.type("in-board", `Engine board ${TAG}`);
+      await E.click("create-board");
+      e = await E.until((s) => s.screen === "board" && s.live, 20000, "board open");
+      check(true, `engine: the board is usable ${((Date.now() - t) / 1000).toFixed(1)} s after launch (engine ${e.engine.state})`);
+      await snap(E, "engine-starting.png");
+      e = await E.until((s) => s.engine.state !== "starting", 240000, "engine ready");
+      check(e.engine.state === "ready" && e.t3 === "connected", `engine: ready ${((Date.now() - t) / 1000).toFixed(1)} s after the first launch, with no click (${e.engine.reason ?? "ok"})`);
+      const other = await twin.until((s) => s.engine.state !== "starting", 240000, "engine ready in the second window");
+      check(other.engine.pid === e.engine.pid && mine().length === 1, `engine: a second window started at the same time shares the one engine (pid ${e.engine.pid})`);
+      await twin.stop();
+      check(alive(e.engine.pid), "engine: closing one window leaves it running");
+      check(e.engine.registered, "engine: threads can read the board without a button");
+      e = await E.until((s) => s.engine.web !== "Busy", 60000, "web view signed in");
+      check(e.engine.web === "Done", "engine: the web view is signed in");
+      const settings = JSON.parse(readFileSync(path.join(data, "engine/userdata/settings.json"), "utf8"));
+      check(settings.providerInstances.claudeAgent.config.launchArgs === "--chrome", "engine: Claude starts with --chrome");
+
+      e = await E.until((s) => s.modelKeys.includes(MODEL), 90000, "Claude's models");
+      const child = await E.newThread(CHILD, { goal: CHILD_GOAL });
+      e = await E.state();
+      const newest = (word) => e.modelKeys.filter((k) => k.startsWith(`claudeAgent/claude-${word}-`)).sort((a, b) => a.localeCompare(b, "en", { numeric: true })).at(-1);
+      check(e.chosenModel === newest("opus"), `engine: Auto takes the newest strong model for an open question (${e.chosenModel})`);
+      await E.click("pick-model");
+      await E.click(`model-opt-${e.modelKeys.indexOf(MODEL)}`);
+      await E.cmd("key escape");
+      await E.openCard(child);
+      e = await E.until((s) => s.engine.folderAsked, 10000, "the app asks for the code folder");
+      check(!E.card(e, CHILD).threadId, "engine: the first thread of a board asks for its code folder");
+      await E.cmd(`folder ${code}`);
+      e = await E.until((s) => E.card(s, CHILD).threadId || s.toast, 60000, "thread started after the folder");
+      check(E.card(e, CHILD).threadId, `engine: with the folder chosen the thread starts by itself (${e.toast ?? "ok"})`);
+      check(E.card(e, CHILD).link.includes(e.engine.env) && !(await E.exists("open-in-t3")), "engine: the card links to this engine, with no way out to T3 Code");
+      await snap(E, "engine-launch.png");
+      const page = () => `${e.engine.origin}/${e.engine.env}/${E.card(e, CHILD).threadId}`;
+      e = await E.until((s) => s.webview?.shown && s.webview.current === `${s.engine.origin}/${s.engine.env}/${E.card(s, CHILD).threadId}`, 30000, "thread page shown");
+      e = await E.until((s) => /\bOK\b/.test(E.card(s, CHILD).latest ?? ""), 180000, "the thread's answer");
+      check(true, `engine: a real thread answered "${E.card(e, CHILD).latest}" and its page is open (${page()})`);
+      const shows = (what) =>
+        waitFor(async () => {
+          const { text } = await E.cmd("web-text");
+          return text?.includes(CHILD_GOAL) && /\nOK\n/.test(text) && text;
+        }, 30000, what).catch(async (err) => {
+          throw new Error(`${err.message}: ${JSON.stringify(await E.cmd("web-text"))}`);
+        });
+      const text = await shows("the chat on the thread page").catch(async (err) => {
+        await snap(E, "engine-thread-blank.png");
+        throw err;
+      });
+      check(true, `engine: the thread page shows the chat (${text.length} characters)`);
+      await snap(E, "engine-thread.png");
+      check(!text.includes("[hidden]"), "engine: the page is live, not paused behind other windows");
+      const written = [path.join(data, "engine/engine.log"), path.join(tmp, "Eng1.log")].map((f) => readFileSync(f, "utf8")).join("\n");
+      check(!/#token=(?!\(hidden\))|pairingUrl|Bearer /.test(written) && !written.includes(JSON.parse(readFileSync(path.join(data, "engine/auth.json"), "utf8")).tokens.access_token), "engine: no pairing link or token in the logs");
+
+      const { pid } = e.engine;
+      await E.stop();
+      await sleep(1000);
+      check(alive(pid), "engine: it keeps running when the window closes");
+      t = Date.now();
+      E = open("Eng2");
+      e = await E.until((s) => s.engine.state === "ready", 60000, "relaunch ready");
+      check(e.engine.pid === pid, `engine: a relaunch is ready after ${((Date.now() - t) / 1000).toFixed(1)} s on the same engine`);
+      e = await E.until((s) => s.live && E.card(s, CHILD), 20000, "board after relaunch");
+      await E.click(`card-${E.card(e, CHILD).id}`);
+      e = await E.until((s) => s.webview?.shown && s.webview.current === `${s.engine.origin}/${s.engine.env}/${E.card(s, CHILD).threadId}`, 60000, "thread page after relaunch");
+      await shows("the chat after a relaunch");
+      check(true, "engine: the thread opens again without a sign-in");
+
+      process.kill(pid, "SIGKILL");
+      e = await E.until((s) => s.engine.pid !== pid && s.engine.state === "ready", 120000, "engine back after a crash");
+      check(alive(e.engine.pid) && mine().length === 1, "engine: a killed engine is back by itself");
+      e = await E.until((s) => s.t3 === "connected" && s.webview?.shown, 60000, "thread page after the crash");
+      await shows("the chat after the crash");
+      check(true, "engine: the thread page is back too");
+      await E.stop();
+
+      const dataX = path.join(tmp, "engine-missing");
+      extraDirs.push(dataX);
+      mkdirSync(dataX);
+      const X = new App("EngX", dataX, { ...env, COLLABCORE_ENGINE: path.join(tmp, "no-such-engine") });
+      apps.push(X);
+      X.start();
+      e = await X.until((s) => s.engine.state === "failed", 15000, "a missing engine fails");
+      check(e.engine.reason === "The coding engine is missing from this copy of CollabCore. Install CollabCore again.", `engine: a missing engine says "${e.engine.reason}"`);
+      await X.type("in-name", "Ava");
+      await X.click("continue");
+      await X.type("in-board", `No engine ${TAG}`);
+      await X.click("create-board");
+      await X.until((s) => s.screen === "board" && s.live, 20000, "board without an engine");
+      check(await X.exists("engine-retry"), "engine: the board works without an engine and offers Try again");
+      await snap(X, "engine-missing.png");
+      writeFileSync(path.join(tmp, "no-such-engine"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      await X.click("engine-retry");
+      e = await X.until((s) => s.engine.reason?.includes("can't run"), 30000, "Try again starts over");
+      check(true, `engine: Try again tries again, and an engine that can't run says "${e.engine.reason}"`);
+      await X.stop();
+    } finally {
+      for (const p of mine()) {
+        try {
+          process.kill(-p, "SIGTERM");
+        } catch {}
+      }
+      await waitFor(() => mine().length === 0, 20000, "the test's engine stopped").catch((err) => console.log(err.message));
+    }
+  }
+
   // ---- update: an installed .app finds a newer release, replaces its own bundle on disk and relaunches from it ----
-  if (runs("update")) {
+  // Once with the engine the installed app has (only the small download is taken), once with another engine.
+  for (const same of runs("update") ? [true, false] : []) {
     const root = mkdtempSync(path.join(os.tmpdir(), "cc-update-"));
     const shots = process.env.UPDATE_SHOTS_DIR;
     // A bundle around this run's automation binary; only Info.plist carries the version under test.
-    const makeBundle = (dir, version) => {
+    const makeBundle = (dir, version, engine) => {
       const app = path.join(dir, "CollabCore.app");
       mkdirSync(path.join(app, "Contents/MacOS"), { recursive: true });
       execFileSync("/bin/cp", [BIN, path.join(app, "Contents/MacOS/CollabCore")]);
@@ -6443,24 +5983,39 @@ setTimeout(() => {
 </dict></plist>
 `,
       );
+      mkdirSync(path.join(app, "Contents/Resources/engine"), { recursive: true });
+      writeFileSync(path.join(app, "Contents/Resources/engine/marker"), engine);
+      writeFileSync(path.join(app, "Contents/Resources/engine.lock"), `version=${engine}\n`);
       execFileSync("codesign", ["--force", "--sign", "-", app]);
       return app;
     };
     const plistVersion = (app) => execFileSync("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", path.join(app, "Contents/Info.plist")], { encoding: "utf8" }).trim();
-    const installed = makeBundle(path.join(root, "Applications"), "0.0.1");
+    const installed = makeBundle(path.join(root, "Applications"), "0.0.1", "one");
     const exe = path.join(installed, "Contents/MacOS/CollabCore");
-    const released = makeBundle(path.join(root, "release"), "9.9.9");
+    const released = makeBundle(path.join(root, "release"), "9.9.9", same ? "one" : "two");
     const zip = path.join(root, "CollabCore-arm64.zip");
     execFileSync("ditto", ["-c", "-k", "--keepParent", released, zip]);
+    const lock = readFileSync(path.join(released, "Contents/Resources/engine.lock"));
+    const lightZip = path.join(root, "CollabCore-arm64-no-engine.zip");
+    rmSync(path.join(released, "Contents/Resources/engine"), { recursive: true });
+    execFileSync("ditto", ["-c", "-k", "--keepParent", released, lightZip]);
+    const marker = path.join(installed, "Contents/Resources/engine/marker");
+    const inode = statSync(marker).ino;
+    const taken = [];
     const agents = [];
     const server = http.createServer((req, res) => {
       agents.push(req.headers["user-agent"]);
       const port = server.address().port;
+      taken.push(req.url);
       if (req.url === "/latest") {
         res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify({ tag_name: "v9.9.9", assets: [{ name: "CollabCore-arm64.zip", browser_download_url: `http://127.0.0.1:${port}/CollabCore-arm64.zip` }] }));
+        res.end(JSON.stringify({ tag_name: "v9.9.9", assets: ["CollabCore-arm64.zip", "CollabCore-arm64-no-engine.zip", "engine.lock"].map((name) => ({ name, browser_download_url: `http://127.0.0.1:${port}/${name}` })) }));
       } else if (req.url === "/CollabCore-arm64.zip") {
         res.end(readFileSync(zip));
+      } else if (req.url === "/CollabCore-arm64-no-engine.zip") {
+        res.end(readFileSync(lightZip));
+      } else if (req.url === "/engine.lock") {
+        res.end(lock);
       } else {
         res.statusCode = 404;
         res.end();
@@ -6476,7 +6031,7 @@ setTimeout(() => {
     };
     let fresh = [];
     try {
-      const dataU = path.join(tmp, "pupdate");
+      const dataU = path.join(tmp, same ? "pupdate" : "pupdate2");
       mkdirSync(dataU, { recursive: true });
       const U = new App("Upd", dataU, { COLLABCORE_ROOM_URL: roomUrl, T3_ORIGIN: `http://127.0.0.1:${deadT3}`, COLLABCORE_UPDATE_URL: `http://127.0.0.1:${server.address().port}/latest` });
       U.bin = exe;
@@ -6492,6 +6047,10 @@ setTimeout(() => {
       await Promise.race([U.exited, sleep(60000)]);
       check(U.proc.exitCode !== null || U.proc.signalCode !== null, "update: the old process quits after the swap");
       check(plistVersion(installed) === "9.9.9", "update: the bundle on disk is now 9.9.9");
+      const full = taken.includes("/CollabCore-arm64.zip");
+      check(full !== same && readFileSync(marker, "utf8") === (same ? "one" : "two") && (statSync(marker).ino === inode) === same, `update: ${same ? "the same engine stays in place and only the small zip is downloaded" : "another engine comes with the full zip"}`);
+      execFileSync("codesign", ["--verify", "--strict", installed]);
+      check(true, "update: the new bundle's signature is good");
       check(!readdirSync(path.dirname(installed)).some((f) => f.startsWith(".CollabCore-update-")), "update: the staging folder is cleaned up");
       fresh = await waitFor(() => {
         const p = pidsOf().filter((p) => p !== oldPid);
@@ -6540,6 +6099,7 @@ setTimeout(() => {
   if (driveMcp19) await driveMcp19.close().catch(() => {});
   if (fakeT319) await fakeT319.close().catch(() => {});
   if (figmaMcp20) await figmaMcp20.close().catch(() => {});
+  if (figmaMcp24) await figmaMcp24.close().catch(() => {});
   if (linearMcp20) await linearMcp20.close().catch(() => {});
   if (demoNotion) await demoNotion.close().catch(() => {});
   if (demoFigma) await demoFigma.close().catch(() => {});

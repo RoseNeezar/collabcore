@@ -196,7 +196,7 @@ impl CollabCore {
     pub fn submit_proposal(&mut self, card_id: &str, change: &str, reason: &str, target: ProposalTarget, cx: &mut Context<Self>) -> Result<String, String> {
         let card = self.card(card_id).ok_or_else(|| format!("No card {card_id}."))?;
         if !self.can_propose(&card) {
-            return Err("Only the person building this branch, or who made it, can propose from it, and it needs a parent card.".into());
+            return Err("Only the person building this thread, or who made it, can propose from it, and it must be under another thread.".into());
         }
         let (change, reason, tid) = (change.trim(), reason.trim(), target.id.trim());
         if change.is_empty() || reason.is_empty() {
@@ -338,10 +338,9 @@ impl CollabCore {
     }
 
     /// Opens the card a decision's proposal was sent to.
-    pub fn open_proposal_card(&mut self, proposal_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_proposal_card(&mut self, proposal_id: &str, cx: &mut Context<Self>) {
         let Some(to) = self.board.as_ref().and_then(|b| b.proposals.get(proposal_id)).map(|p| p.to.clone()) else { return };
-        self.set_view(crate::app::BoardView::Map, cx);
-        self.select(Some(to), Some(window), cx);
+        self.show_card(to, cx);
     }
 
     /// Contract names (endpoints, fields, inputs) this branch builds against. Creator or board owner.

@@ -1,7 +1,7 @@
-//! Import from T3 Code: the offer on the Boards screen, the import sheet, and the sync line on a board.
+//! Import from T3 Code: the import sheet, and the sync line in the board menu.
 use crate::app::*;
-use crate::import::{Offer, chats_word, status_word};
-use crate::ui::{GROUND, Kind, LINE, MUTED, PANEL, RAISED, TEXT, WARN, ago, button, c, modal_card, scroll_box, text_input};
+use crate::import::{chats_word, status_word};
+use crate::ui::{GROUND, Kind, LINE, MUTED, RAISED, TEXT, WARN, ago, button, c, link, modal_card, scroll_box, text_input};
 use gpui_kit::TestSupportExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -48,56 +48,27 @@ fn row(id: String, enabled: bool) -> Stateful<Div> {
 }
 
 impl CollabCore {
-    /// The question on the Boards screen: bring T3 Code's chats in?
-    pub fn render_import_offer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let offer = self.import_offer()?;
-        let text = match offer {
-            Offer::Count(n) => format!("You have {} in T3 Code. Bring them into CollabCore?", chats_word(n)),
-            Offer::Connect => "Bring your T3 Code chats into CollabCore? First, connect T3 Code.".into(),
-        };
-        Some(
-            div()
-                .id("import-offer")
-                .w(px(480.))
-                .flex_none()
-                .mb(px(14.))
-                .p(px(18.))
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .bg(c(PANEL))
-                .border_1()
-                .border_color(c(LINE))
-                .rounded(px(12.))
-                .child(div().id("import-offer-text").text_size(px(14.)).child(text).test_support())
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(button("import-offer-go", "Import", Kind::Primary, false, cx.listener(|s, _, window, cx| s.open_import(window, cx))))
-                        .child(button("import-offer-later", "Not now", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.import_not_now(cx)))),
-                )
-                .test_support()
-                .into_any_element(),
-        )
-    }
-
-    /// On a board with a project: how many chats are new in T3 Code, and the Sync button.
+    /// The person's own T3 Code only (test builds): bring its chats in, and on a board with a project, the new ones.
     pub fn render_import_sync(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let board = self.board.as_ref()?;
-        board.project.as_ref()?;
-        if !self.connection.connected() {
+        if self.run.cli.is_some() || !self.connection.connected() {
             return None;
         }
+        let project = self.board.as_ref()?.project.is_some();
         let n = self.new_here().len();
         Some(
             div()
                 .flex()
-                .flex_col()
-                .gap(px(6.))
-                .pt(px(8.))
-                .when(n > 0, |d| d.child(div().id("imp-sync-line").text_size(px(12.)).text_color(c(MUTED)).child(if n == 1 { "1 new chat in T3 Code".to_string() } else { format!("{n} new chats in T3 Code") }).test_support()))
-                .child(div().flex().child(button("imp-sync", "Sync with T3 Code", Kind::Secondary, self.imp.run.is_some(), cx.listener(|s, _, window, cx| s.open_sync(window, cx)))))
+                .items_center()
+                .gap(px(10.))
+                .child(link("import-open", "Bring in T3 Code chats", cx.listener(|s, _, window, cx| {
+                    s.nav.board_menu = false;
+                    s.open_import(window, cx)
+                })))
+                .when(project, |d| d.child(link("imp-sync", "Sync", cx.listener(|s, _, window, cx| {
+                    s.nav.board_menu = false;
+                    s.open_sync(window, cx)
+                }))))
+                .when(project && n > 0, |d| d.child(div().id("imp-sync-line").text_size(px(12.)).text_color(c(MUTED)).child(format!("{} new", chats_word(n))).test_support()))
                 .into_any_element(),
         )
     }

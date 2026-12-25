@@ -660,8 +660,8 @@ fn new_item(id: String, ask: Proof, board: &Board, region: Option<String>, scope
 }
 
 fn run_job(runner: &JobRunner, title: &str, prompt: &str, schema: &Value, images: &[(String, Vec<u8>)]) -> Result<Value, String> {
-    let out = job_error(runner.run(title, prompt, schema, 600, false, images).map_err(|e| e.plain())?, "T3 Code").map_err(|e| e.plain())?;
-    if let Some(e) = status_error(&out, "T3 Code") {
+    let out = job_error(runner.run(title, prompt, schema, 600, false, images).map_err(|e| e.plain())?, "source").map_err(|e| e.plain())?;
+    if let Some(e) = status_error(&out, "source") {
         return Err(e.plain());
     }
     Ok(out)
@@ -846,7 +846,7 @@ pub fn run_check(mut job: CheckJob) -> CheckResult {
     // 2. Model steps, only when something is new.
     if !fresh.is_empty() {
         match &job.target {
-            None => res.errors.push("Connect T3 Code first: new messages are read by your own agent.".into()),
+            None => res.errors.push("The coding engine is still starting. Your own agent reads new messages.".into()),
             Some(target) => {
                 let cancel = AtomicBool::new(false);
                 let runner = JobRunner { t3: &job.t3, target, rungs: &job.rungs, cancel: &cancel, started: job.started.clone(), threads: job.threads.clone() };
@@ -1250,7 +1250,7 @@ impl CollabCore {
         AgentTarget {
             provider_instance_id: model.instance_id.clone(),
             model: model.model.clone(),
-            project_id: self.board.as_ref().and_then(|b| b.project.as_ref()).map(|p| p.id.clone()),
+            project_id: self.board_project_id(),
             display_name: t3::agent_display_name(&model.instance_id),
             ..Default::default()
         }
@@ -1495,7 +1495,7 @@ impl CollabCore {
         if proposal {
             let board = self.board.as_ref();
             let card = item.scope.iter().filter_map(|c| self.card(c)).find(|c| self.drives(c)).map(|c| c.id);
-            let Some(card) = card else { return self.toast("Send it as a proposal from a branch you build whose scope holds this question", cx) };
+            let Some(card) = card else { return self.toast("Send it as a proposal from a thread you build that works on this question", cx) };
             let target = match item.region_id.clone().filter(|r| board.is_some_and(|b| b.regions.contains_key(r))) {
                 Some(r) => ProposalTarget { kind: TargetKind::Region, id: r },
                 None => return self.toast("Only a question on a screen region can go as a proposal", cx),
@@ -1523,11 +1523,11 @@ impl CollabCore {
     pub fn send_item_to_thread(&mut self, id: String, card_id: String, cx: &mut Context<Self>) {
         let (Some(item), Some(card)) = (self.item(&id), self.card(&card_id)) else { return };
         if !self.drives(&card) {
-            return self.toast("Only the person building this branch can send it to its thread", cx);
+            return self.toast("Only the person building this thread can send it", cx);
         }
-        let Some(t3_ref) = card.t3.clone() else { return self.toast("This branch has no T3 Code thread yet", cx) };
+        let Some(t3_ref) = card.t3.clone() else { return self.toast("This thread is not started yet", cx) };
         if !self.can_send_to_agent() {
-            return self.toast("Connect T3 Code first", cx);
+            return self.toast("The coding engine is still starting", cx);
         }
         let mut msg = format!("Open question from the board ({}):\n\"{}\"\n{}, {}, {}", shown(&item).word(), item.ask.quote, item.ask.author, day(&item.ask.at), source_word(item.ask.source));
         if !item.ask.url.is_empty() {
@@ -1553,7 +1553,7 @@ impl CollabCore {
             let _ = this.update(cx, |s, cx| {
                 s.questions.sending = false;
                 match res {
-                    Ok(()) => s.toast("Sent to the branch's thread", cx),
+                    Ok(()) => s.toast("Sent to the thread", cx),
                     Err(e) => s.toast(e.to_string(), cx),
                 }
             });
@@ -1565,7 +1565,7 @@ impl CollabCore {
     pub fn read_again(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(item) = self.item(&id) else { return };
         let strong = t3::newest(&self.models, "sonnet").or_else(|| t3::newest(&self.models, "opus")).cloned().or_else(|| self.models.first().cloned());
-        let (Some(model), true) = (strong, self.can_send_to_agent()) else { return self.toast("Connect T3 Code first", cx) };
+        let (Some(model), true) = (strong, self.can_send_to_agent()) else { return self.toast("The coding engine is still starting", cx) };
         let local = self.questions_local().clone();
         let answer_side = item.answer.as_ref().is_some_and(|a| a.proof.attachment.is_some());
         let key = local.refs.iter().find(|(k, _)| {

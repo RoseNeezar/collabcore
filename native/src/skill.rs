@@ -1,10 +1,9 @@
-// The agent skill: a SKILL.md that tells Claude Code and Codex how to use a CollabCore board, offered once
-// T3 Code connects. Written to ~/.claude/skills/collabcore and ~/.agents/skills/collabcore (Codex's skills
+// The agent skill: a SKILL.md that tells Claude Code and Codex how to use a CollabCore board, offered in
+// the board menu. Written to ~/.claude/skills/collabcore and ~/.agents/skills/collabcore (Codex's skills
 // folder). The last line records the version and a hash of the text, so an update replaces only a file the
 // person has not edited. COLLABCORE_AGENT_HOME stands in for the home folder (the e2e uses a temp folder).
 use crate::app::CollabCore;
-use crate::ui::{Kind, LINE, MUTED, PANEL, button, c};
-use gpui_kit::TestSupportExt;
+use crate::ui::link;
 use gpui_kit::*;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -68,24 +67,14 @@ fn file_state(path: &Path) -> FileState {
     }
 }
 
-#[derive(Default)]
-pub struct SkillUi {
-    pub not_now: bool,
-    pub added: bool,
-}
-
-fn not_now_marker(cx_dir: &Path) -> PathBuf {
-    cx_dir.join("skill-not-now")
-}
-
 impl CollabCore {
     pub fn skill_states(&self) -> Vec<FileState> {
         skill_paths().iter().map(|p| file_state(p)).collect()
     }
 
-    /// The banner shows when T3 Code is connected, a file is missing or outdated, and the person did not say Not now.
+    /// Whether a skill file is missing (false) or outdated (true).
     fn skill_offer(&self) -> Option<bool> {
-        if !self.connection.connected() || self.board.is_none() || self.skill.not_now || not_now_marker(&self.cfg.data_dir).exists() {
+        if !self.connection.connected() || self.board.is_none() {
             return None;
         }
         let states = self.skill_states();
@@ -110,20 +99,13 @@ impl CollabCore {
                 wrote += 1;
             }
         }
-        self.skill.added = true;
         if wrote > 0 {
             self.toast("Added the CollabCore skill for Claude Code and Codex", cx);
         }
         // The skill reads the board through the pull server, so register it for the board's project too.
         if self.board.as_ref().is_some_and(|b| b.project.is_some()) && !self.maps.registered {
-            self.register_pull_server(true, cx);
+            self.register_pull_server(cx);
         }
-        cx.notify();
-    }
-
-    pub fn skill_not_now(&mut self, cx: &mut Context<Self>) {
-        self.skill.not_now = true;
-        let _ = std::fs::write(not_now_marker(&self.cfg.data_dir), b"");
         cx.notify();
     }
 
@@ -134,39 +116,16 @@ impl CollabCore {
         })
     }
 
-    pub fn render_skill_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let update = self.skill_offer()?;
-        let line = if update {
-            "Skill update available".to_string()
-        } else {
-            "Teach Claude Code and Codex to read this board".to_string()
-        };
+    /// A line in the board menu, while an agent on this machine has no skill or an old one.
+    pub fn render_skill_line(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let act = if self.skill_offer()? { "Update" } else { "Add" };
         Some(
             div()
-                .id("skill-banner")
-                .mx(px(10.))
-                .mb(px(10.))
                 .flex()
-                .flex_col()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(10.))
-                .text_size(px(12.5))
-                .rounded(px(9.))
-                .bg(c(PANEL))
-                .border_1()
-                .border_color(c(LINE))
-                .child(div().flex().flex_col().gap(px(2.)).child(line).child(
-                    div().text_size(px(11.)).text_color(c(MUTED)).child(format!("Skill {VERSION} · {} · to ~/.claude and ~/.agents", hash(BODY))),
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(button("skill-add", if update { "Update" } else { "Add skill" }, Kind::Primary, false, cx.listener(|s, _, _, cx| s.add_skill(cx))))
-                        .child(button("skill-not-now", "Not now", Kind::Ghost, false, cx.listener(|s, _, _, cx| s.skill_not_now(cx)))),
-                )
-                .test_support()
+                .items_center()
+                .gap(px(6.))
+                .child(div().flex_1().min_w_0().child("Skill for Claude Code and Codex"))
+                .child(link("skill-add", act, cx.listener(|s, _, _, cx| s.add_skill(cx))))
                 .into_any_element(),
         )
     }
